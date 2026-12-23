@@ -354,6 +354,183 @@ def help_message(role: str | None = None) -> dict[str, Any]:
             "✂️ ตัดสต็อก: ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]",
             "   เช่น  ตัด SKU-101 คลัง2 5",
             "   หรือ  ตัดสต็อก SKU-101 WH-02 5 SO-1234",
-            "   ระบบจะส่งการ์ดให้กดยืนยันก่อนตัดจริง",
+            "",
+            "📥 รับเข้าสต็อก: รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร> [หมายเหตุ]",
+            "   เช่น  รับเข้า SKU-101 คลัง2 10 PO-001",
+            "   (เลขที่เอกสารจำเป็นต้องระบุ)",
+            "   ระบบจะส่งการ์ดให้กดยืนยันก่อนบันทึกจริง",
+        ]
+    if role == "admin":
+        lines += [
+            "",
+            "🧮 ปรับยอดคงเหลือ (ผู้ดูแลระบบ): ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร> [หมายเหตุ]",
+            "   เช่น  ปรับยอด SKU-101 คลัง2 95 CC-2569-01",
         ]
     return text_message("\n".join(lines))
+
+
+# ------------------------------------------------------------------ receive / adjust cards
+BLUE = "#2563EB"
+
+
+def _signed_delta(n: int) -> str:
+    return f"+{n:,}" if n > 0 else f"{n:,}"
+
+
+def _confirm_footer(confirm_data: str, confirm_label: str, cancel_data: str, cancel_text: str) -> dict[str, Any]:
+    return {
+        "type": "box",
+        "layout": "horizontal",
+        "spacing": "sm",
+        "contents": [
+            {
+                "type": "button",
+                "style": "secondary",
+                "action": {"type": "postback", "label": "ยกเลิก", "data": cancel_data, "displayText": cancel_text},
+            },
+            {
+                "type": "button",
+                "style": "primary",
+                "color": BRAND,
+                "action": {"type": "postback", "label": confirm_label, "data": confirm_data,
+                           "displayText": confirm_label},
+            },
+        ],
+    }
+
+
+def receive_confirm_card(
+    product: dict[str, Any],
+    warehouse: dict[str, Any],
+    qty: int,
+    on_hand_before: int,
+    confirm_token: str,
+    ref_no: str,
+    note: str | None = None,
+) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    after = on_hand_before + qty
+    body: list[dict[str, Any]] = [
+        _txt("📥 ยืนยันการรับเข้าสต็อก", weight="bold", size="lg", color=DARK),
+        _txt(product.get("name", "-"), size="md", margin="md"),
+        _kv_row("SKU", str(product.get("sku", "-"))),
+        _kv_row("คลัง", str(warehouse.get("name") or warehouse.get("code"))),
+        _kv_row("เลขที่เอกสาร", ref_no, bold=True),
+        _kv_row("จำนวนรับเข้า", f"+{_fmt_qty(qty)} {unit}", bold=True, color=BRAND),
+        {"type": "separator", "margin": "md"},
+        _kv_row("คงเหลือปัจจุบัน", f"{_fmt_qty(on_hand_before)} {unit}"),
+        _kv_row("คงเหลือหลังรับเข้า", f"{_fmt_qty(after)} {unit}", bold=True, color=BRAND),
+    ]
+    if note:
+        body.append(_kv_row("หมายเหตุ", note))
+    body.append(_txt("กรุณากดยืนยันภายในเวลาที่กำหนด", size="xs", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": _confirm_footer(urlencode({"a": "cs", "t": confirm_token}), "ยืนยันรับเข้า",
+                                  urlencode({"a": "xs", "k": "r"}), "ยกเลิกการรับเข้า"),
+    }
+    hero = _hero(product_image(product))
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"ยืนยันรับเข้า {product.get('sku')} จำนวน {qty} {unit} (เอกสาร {ref_no})?", bubble)
+
+
+def adjust_confirm_card(
+    product: dict[str, Any],
+    warehouse: dict[str, Any],
+    new_on_hand: int,
+    on_hand_before: int,
+    reserved: int,
+    confirm_token: str,
+    ref_no: str,
+    note: str | None = None,
+) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    delta = new_on_hand - on_hand_before
+    body: list[dict[str, Any]] = [
+        _txt("🧮 ยืนยันการปรับยอดคงเหลือ", weight="bold", size="lg", color=DARK),
+        _txt(product.get("name", "-"), size="md", margin="md"),
+        _kv_row("SKU", str(product.get("sku", "-"))),
+        _kv_row("คลัง", str(warehouse.get("name") or warehouse.get("code"))),
+        _kv_row("เลขที่เอกสาร", ref_no, bold=True),
+        {"type": "separator", "margin": "md"},
+        _kv_row("คงเหลือปัจจุบัน", f"{_fmt_qty(on_hand_before)} {unit}"),
+        _kv_row("ยอดใหม่ (นับจริง)", f"{_fmt_qty(new_on_hand)} {unit}", bold=True, color=BLUE),
+        _kv_row("ส่วนต่าง", f"{_signed_delta(delta)} {unit}", bold=True,
+                color=BRAND if delta > 0 else (DANGER if delta < 0 else MUTED)),
+    ]
+    if reserved:
+        body.append(_kv_row("ถูกจองไว้", f"{_fmt_qty(reserved)} {unit}"))
+    if note:
+        body.append(_kv_row("หมายเหตุ", note))
+    body.append(_txt("กรุณากดยืนยันภายในเวลาที่กำหนด", size="xs", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": _confirm_footer(urlencode({"a": "cs", "t": confirm_token}), "ยืนยันปรับยอด",
+                                  urlencode({"a": "xs", "k": "j"}), "ยกเลิกการปรับยอด"),
+    }
+    hero = _hero(product_image(product))
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"ยืนยันปรับยอด {product.get('sku')} เป็น {new_on_hand} {unit} (เอกสาร {ref_no})?", bubble)
+
+
+def _stock_result_card(
+    kind: str,
+    success: bool,
+    message: str,
+    *,
+    product: dict[str, Any] | None,
+    warehouse: dict[str, Any] | None,
+    ref_no: str | None,
+    on_hand_before: int | None,
+    on_hand_after: int | None,
+    available_after: int | None,
+    qty_change: int | None,
+    already_done: bool = False,
+) -> dict[str, Any]:
+    label = "รับเข้าสต็อก" if kind == "receive" else "ปรับยอดสต็อก"
+    if success and already_done:
+        title = f"ℹ️ {label}: รายการนี้บันทึกไปแล้ว"
+    elif success:
+        title = f"✅ {label}สำเร็จ"
+    else:
+        title = f"❌ {label}ไม่สำเร็จ"
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="lg", color=(BRAND if success else DANGER)),
+        _txt(message, size="sm", color=MUTED, margin="sm"),
+    ]
+    if product:
+        body.append(_txt(product.get("name", "-"), size="md", margin="md"))
+        body.append(_kv_row("SKU", str(product.get("sku", "-"))))
+    if warehouse:
+        body.append(_kv_row("คลัง", str(warehouse.get("name") or warehouse.get("code"))))
+    if ref_no:
+        body.append(_kv_row("เลขที่เอกสาร", ref_no, bold=True))
+    unit = (product or {}).get("unit") or "ชิ้น"
+    if success:
+        if on_hand_before is not None and on_hand_after is not None:
+            body.append(_kv_row("คงเหลือ", f"{_fmt_qty(on_hand_before)} → {_fmt_qty(on_hand_after)} {unit}", bold=True))
+        elif on_hand_after is not None:
+            body.append(_kv_row("คงเหลือ", f"{_fmt_qty(on_hand_after)} {unit}", bold=True))
+        if qty_change is not None:
+            body.append(_kv_row("ส่วนต่าง", f"{_signed_delta(int(qty_change))} {unit}",
+                                color=BRAND if qty_change > 0 else (DANGER if qty_change < 0 else MUTED)))
+        if available_after is not None:
+            body.append(_kv_row("พร้อมขาย", f"{_fmt_qty(available_after)} {unit}"))
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if product:
+        hero = _hero(product_image(product))
+        if hero:
+            bubble["hero"] = hero
+    return _flex(f"{title}: {message}", bubble)
+
+
+def receive_result_card(success: bool, message: str, **kw: Any) -> dict[str, Any]:
+    return _stock_result_card("receive", success, message, **kw)
+
+
+def adjust_result_card(success: bool, message: str, **kw: Any) -> dict[str, Any]:
+    return _stock_result_card("adjust", success, message, **kw)

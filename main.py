@@ -18,11 +18,14 @@ from pydantic import BaseModel, Field
 from app import db, flex
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineClient
-from app.parser import parse_message
+from app.parser import parse_message, validate_ref_no
 from app.security import (
     DUMMY_PASSWORD_HASH,
     ActionTokenError,
     ActionTokenExpired,
+    ActionTokenTooLong,
+    create_stock_token,
+    verify_stock_token,
     create_deduct_token,
     generate_session_token,
     hash_password,
@@ -351,6 +354,64 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                secure=_request_is_https(request))
         return resp
 
+
+    # ---------------------------------------------------------- web admin: stock receive / adjust / history
+    @app.get("/admin/stock", response_class=HTMLResponse)
+    async def admin_stock_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-stock.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/products")
+    async def admin_products(request: Request, search: str | None = None, limit: int = 200) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_products_for_stock(search, limit)
+        return JSONResponse({"ok": True, "products": [
+            {"id": p["id"], "sku": p["sku"], "name": p["name"], "unit": p["unit"]} for p in rows
+        ]}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/inventory")
+    async def admin_inventory(request: Request, search: str | None = None, warehouse_code: str | None = None,
+                              limit: int = 500) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_inventory_items(search, warehouse_code, limit)
+        return JSONResponse({"ok": True, "items": [_inventory_item(r) for r in rows]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stock/receive")
+    async def admin_stock_receive(payload: AdminReceiveRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        sku, wh = _validate_sku_wh(payload.sku, payload.warehouse_code)
+        qty = _validate_int(payload.qty, "จำนวนรับเข้า", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
+        result = await db.receive_stock(me["id"], sku, wh, qty, ref_no, note, key)
+        return _stock_result_response(result, key)
+
+    @app.post("/api/admin/stock/adjust")
+    async def admin_stock_adjust(payload: AdminAdjustRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        sku, wh = _validate_sku_wh(payload.sku, payload.warehouse_code)
+        new_on_hand = _validate_int(payload.new_on_hand, "ยอดใหม่", minimum=0)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
+        result = await db.adjust_stock(me["id"], sku, wh, new_on_hand, ref_no, note, key)
+        return _stock_result_response(result, key)
+
+    @app.get("/api/admin/stock/movements")
+    async def admin_stock_movements(request: Request, search: str | None = None, warehouse_code: str | None = None,
+                                    movement_type: str | None = None, ref_no: str | None = None,
+                                    limit: int = 100) -> JSONResponse:
+        await require_admin(request)
+        if movement_type and movement_type.strip() and movement_type.strip().upper() not in db.MOVEMENT_TYPES:
+            raise _admin_error(400, "ประเภทความเคลื่อนไหวไม่ถูกต้อง")
+        rows = await db.list_stock_movements(search, warehouse_code, movement_type, ref_no, limit)
+        return JSONResponse({"ok": True, "movements": [_movement_item(r) for r in rows]},
+                            headers={"Cache-Control": "no-store"})
+
     return app
 
 
@@ -483,6 +544,113 @@ def _db_admin_error(exc: db.AdminUserError) -> HTTPException:
     return _admin_error(status, exc.message)
 
 
+# ------------------------------------------------------------------ web admin: stock helpers
+def _validate_sku_wh(sku: Any, wh: Any) -> tuple[str, str]:
+    sku_s = str(sku or "").strip()
+    wh_s = str(wh or "").strip()
+    if not sku_s or len(sku_s) > 64:
+        raise _admin_error(400, "กรุณาระบุรหัสสินค้า (SKU)")
+    if not wh_s or len(wh_s) > 32:
+        raise _admin_error(400, "กรุณาระบุคลัง")
+    return sku_s, wh_s
+
+
+def _validate_int(v: Any, label: str, minimum: int) -> int:
+    if isinstance(v, bool) or v is None:
+        raise _admin_error(400, f"{label}ต้องเป็นจำนวนเต็ม")
+    if isinstance(v, float) and not v.is_integer():
+        raise _admin_error(400, f"{label}ต้องเป็นจำนวนเต็ม")
+    try:
+        n = int(str(v).strip()) if isinstance(v, str) else int(v)
+    except (TypeError, ValueError):
+        raise _admin_error(400, f"{label}ต้องเป็นจำนวนเต็ม") from None
+    if n < minimum:
+        raise _admin_error(400, f"{label}ต้อง{'มากกว่า 0' if minimum == 1 else 'ไม่ติดลบ'}")
+    if n > 1_000_000:
+        raise _admin_error(400, f"{label}มากเกินไป (ไม่เกิน 1,000,000)")
+    return n
+
+
+def _validate_ref_no(v: Any) -> str:
+    ref, err = validate_ref_no(v if isinstance(v, str) or v is None else str(v))
+    if err or ref is None:
+        raise _admin_error(400, (err or "กรุณาระบุเลขที่เอกสาร") + " (เลขที่เอกสารจำเป็นสำหรับรับเข้าและปรับยอด)")
+    return ref
+
+
+def _validate_note(v: Any) -> str | None:
+    if v is None:
+        return None
+    note = str(v).strip()
+    if len(note) > 500:
+        raise _admin_error(400, "หมายเหตุยาวเกิน 500 ตัวอักษร")
+    if any(ord(ch) < 32 and ch not in "\n\t" for ch in note):
+        raise _admin_error(400, "หมายเหตุมีอักขระที่ไม่อนุญาต")
+    return note or None
+
+
+def _validate_idem_key(v: Any) -> str | None:
+    if v is None:
+        return None
+    key = str(v).strip()
+    if not key:
+        return None
+    if len(key) > 128 or not re.fullmatch(r"[A-Za-z0-9._:\-]+", key):
+        raise _admin_error(400, "idempotency_key ไม่ถูกต้อง")
+    return key
+
+
+def _iso(v: Any) -> str | None:
+    return v.isoformat() if hasattr(v, "isoformat") else (str(v) if v else None)
+
+
+def _inventory_item(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "product_id": r["product_id"], "sku": r["sku"], "name": r["name"], "unit": r["unit"],
+        "min_stock_level": r.get("min_stock_level"),
+        "warehouse_code": r["warehouse_code"], "warehouse_name": r["warehouse_name"],
+        "on_hand_qty": int(r["on_hand_qty"]), "reserved_qty": int(r["reserved_qty"]),
+        "incoming_qty": int(r["incoming_qty"]), "available_qty": int(r["available_qty"]),
+        "has_inventory_row": bool(r["has_inventory_row"]), "has_image": bool(r["has_image"]),
+        "updated_at": _iso(r.get("updated_at")),
+    }
+
+
+def _movement_item(r: dict[str, Any]) -> dict[str, Any]:
+    return {
+        "id": r["id"], "created_at": _iso(r["created_at"]), "movement_type": r["movement_type"],
+        "qty_change": int(r["qty_change"]), "ref_no": r["ref_no"], "note": r["note"],
+        "sku": r["sku"], "product_name": r["product_name"], "unit": r["unit"],
+        "warehouse_code": r["warehouse_code"], "warehouse_name": r["warehouse_name"],
+        "username": r["username"], "full_name": r["full_name"],
+    }
+
+
+def _stock_result_response(result: dict[str, Any], key: str) -> JSONResponse:
+    msg = str(result.get("message") or "")
+    if not result.get("success"):
+        status = 403 if ("ไม่มีสิทธิ์" in msg or "เฉพาะผู้ดูแล" in msg) else 400
+        if "กำลังถูกประมวลผล" in msg:
+            status = 409
+        raise _admin_error(status, msg or "บันทึกไม่สำเร็จ")
+    body = {
+        "ok": True,
+        "message": msg,
+        "sku": result.get("sku"),
+        "warehouse_code": result.get("warehouse_code"),
+        "ref_no": result.get("ref_no"),
+        "on_hand_before": result.get("on_hand_before"),
+        "on_hand_after": result.get("on_hand_after"),
+        "available_after": result.get("available_after"),
+        "qty_change": result.get("qty_change"),
+        "already_done": bool(result.get("already_done")),
+        "unchanged": bool(result.get("unchanged")),
+        "movement_id": result.get("movement_id"),
+        "idempotency_key": key,
+    }
+    return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
 # ------------------------------------------------------------------ bot logic
 async def handle_event(event: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
     etype = event.get("type")
@@ -534,6 +702,9 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "empty":
         return [flex.help_message(user["role"])]
+
+    if cmd.kind in ("receive", "adjust"):
+        return await handle_stock_request(cmd, text, user, line_user_id, s)
 
     if cmd.kind == "deduct":
         return await handle_deduct_request(cmd, text, user, line_user_id, s)
@@ -630,6 +801,15 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
         return [flex.text_message("ยกเลิกการตัดสต็อกแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
 
+    if action == "xs":
+        kind = (params.get("k") or [""])[0]
+        label = "การรับเข้าสต็อก" if kind == "r" else ("การปรับยอด" if kind == "j" else "รายการ")
+        await _log("[postback] stock cancel", user, line_user_id, None, "stock_cancelled")
+        return [flex.text_message(f"ยกเลิก{label}แล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+
+    if action == "cs":
+        return await handle_stock_postback((params.get("t") or [""])[0], user, line_user_id, s)
+
     if action != "confirm":
         return []
 
@@ -703,6 +883,171 @@ class AdminActiveRequest(BaseModel):
 
 class AdminPasswordRequest(BaseModel):
     password: str = Field(default="", max_length=256)
+
+
+
+# ------------------------------------------------------------------ LINE: receive (IN) / adjust (ADJUST)
+RECEIVE_ROLES = ("admin", "warehouse")
+STOCK_TOKEN_TOO_LONG_MSG = (
+    "เลขที่เอกสาร/หมายเหตุ/รหัสสินค้ายาวเกินไปสำหรับปุ่มยืนยันใน LINE "
+    "กรุณาใช้เลขที่เอกสารที่สั้นลง หรือทำรายการผ่านหน้าเว็บแอดมิน จัดการสต็อก"
+)
+
+
+async def _line_stock_permission(kind: str, user: dict[str, Any], warehouse: dict[str, Any]) -> str | None:
+    if kind == "adjust":
+        if user["role"] != "admin":
+            return "การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"
+        return None
+    if user["role"] not in RECEIVE_ROLES:
+        return "บัญชีของคุณไม่มีสิทธิ์รับเข้าสต็อก (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
+    if user["role"] != "admin":
+        perms = await db.get_user_warehouse_permissions(user["id"])
+        if not any(p["code"] == warehouse["code"] and p["can_receive"] for p in perms):
+            return f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{warehouse['name']} ({warehouse['code']})"
+    return None
+
+
+async def handle_stock_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                               s: Settings) -> list[dict[str, Any]]:
+    kind = cmd.kind  # receive | adjust
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, f"{kind}_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+
+    product = await db.find_product_exact(cmd.sku) or await db.get_product_by_sku(cmd.sku)
+    if product is None:
+        await _log(raw, user, line_user_id, None, f"{kind}_product_not_found")
+        return [flex.text_message(f"ไม่พบรหัสสินค้า \"{cmd.sku}\"")]
+    warehouse = await db.get_warehouse_by_code(cmd.warehouse_code)
+    if warehouse is None:
+        await _log(raw, user, line_user_id, product["id"], f"{kind}_wh_not_found")
+        return [flex.text_message(f"ไม่พบคลัง {cmd.warehouse_code}")]
+
+    denied = await _line_stock_permission(kind, user, warehouse)
+    if denied:
+        await _log(raw, user, line_user_id, product["id"], f"{kind}_forbidden")
+        return [flex.text_message(denied)]
+
+    ref_no, err = validate_ref_no(cmd.ref_no)
+    if err or not ref_no:
+        await _log(raw, user, line_user_id, product["id"], f"{kind}_bad_ref")
+        return [flex.text_message("⚠️ " + (err or "กรุณาระบุเลขที่เอกสาร"))]
+
+    stock = await db.get_stock_by_warehouse(product["id"])
+    row = next((r for r in stock if r["code"] == warehouse["code"]), None)
+    on_hand = int(row["on_hand_qty"]) if row else 0
+    reserved = int(row["reserved_qty"]) if row else 0
+
+    if kind == "adjust":
+        if cmd.qty < reserved:
+            await _log(raw, user, line_user_id, product["id"], "adjust_below_reserved")
+            return [flex.adjust_result_card(
+                False,
+                f"ปรับยอดไม่ได้: ยอดใหม่ {cmd.qty} น้อยกว่ายอดที่ถูกจองไว้ {reserved} (คงเหลือปัจจุบัน {on_hand})",
+                product=product, warehouse=warehouse, ref_no=ref_no, on_hand_before=None, on_hand_after=None,
+                available_after=None, qty_change=None)]
+        if cmd.qty == on_hand:
+            await _log(raw, user, line_user_id, product["id"], "adjust_unchanged")
+            return [flex.adjust_result_card(
+                True, "ยอดคงเหลือตรงกับที่ระบุอยู่แล้ว ไม่มีการเปลี่ยนแปลง",
+                product=product, warehouse=warehouse, ref_no=ref_no, on_hand_before=on_hand, on_hand_after=on_hand,
+                available_after=on_hand - reserved, qty_change=0)]
+
+    try:
+        token = create_stock_token(
+            s.action_signing_secret,
+            action=kind,
+            sku=product["sku"],
+            warehouse_code=warehouse["code"],
+            qty=cmd.qty,
+            user_id=user["id"],
+            idempotency_key=new_idempotency_key(),
+            ref_no=ref_no,
+            note=cmd.note,
+            ttl_seconds=s.action_token_ttl_seconds,
+        )
+    except ActionTokenTooLong:
+        await _log(raw, user, line_user_id, product["id"], f"{kind}_token_too_long")
+        return [flex.text_message("⚠️ " + STOCK_TOKEN_TOO_LONG_MSG)]
+
+    await _log(raw, user, line_user_id, product["id"], f"{kind}_confirm_prompt")
+    if kind == "receive":
+        return [flex.receive_confirm_card(product, warehouse, cmd.qty, on_hand, token, ref_no, cmd.note)]
+    return [flex.adjust_confirm_card(product, warehouse, cmd.qty, on_hand, reserved, token, ref_no, cmd.note)]
+
+
+async def handle_stock_postback(token: str, user: dict[str, Any], line_user_id: str | None,
+                                s: Settings) -> list[dict[str, Any]]:
+    try:
+        act = verify_stock_token(s.action_signing_secret, token)
+    except ActionTokenExpired:
+        await _log("[postback] stock confirm expired", user, line_user_id, None, "stock_token_expired")
+        return [flex.text_message("⌛ รายการยืนยันนี้หมดอายุแล้ว กรุณาพิมพ์คำสั่งใหม่อีกครั้ง")]
+    except ActionTokenError:
+        await _log("[postback] stock confirm invalid", user, line_user_id, None, "stock_token_invalid")
+        return [flex.text_message("รายการยืนยันไม่ถูกต้อง กรุณาพิมพ์คำสั่งใหม่อีกครั้ง")]
+
+    kind = act.action
+    card = flex.receive_result_card if kind == "receive" else flex.adjust_result_card
+
+    if act.user_id != user["id"]:
+        await _log("[postback] stock confirm wrong user", user, line_user_id, None, f"{kind}_token_wrong_user")
+        return [flex.text_message("รายการยืนยันนี้ไม่ใช่ของคุณ")]
+
+    product = await db.get_product_by_sku(act.sku)
+    warehouse = await db.get_warehouse_by_code(act.warehouse_code)
+    if warehouse is None:
+        return [flex.text_message(f"ไม่พบคลัง {act.warehouse_code}")]
+
+    # Re-check permissions at confirmation time (role / warehouse rights may have changed)
+    denied = await _line_stock_permission(kind, user, warehouse)
+    if denied:
+        await _log("[postback] stock confirm forbidden", user, line_user_id, None, f"{kind}_forbidden")
+        return [flex.text_message(denied)]
+    ref_no, err = validate_ref_no(act.ref_no)
+    if err or not ref_no:
+        return [flex.text_message("รายการยืนยันไม่ถูกต้อง (เลขที่เอกสารไม่ถูกต้อง)")]
+
+    if kind == "receive":
+        result = await db.receive_stock(user["id"], act.sku, act.warehouse_code, act.qty, ref_no,
+                                        act.note or "รับเข้าผ่าน LINE OA", act.idempotency_key)
+    else:
+        result = await db.adjust_stock(user["id"], act.sku, act.warehouse_code, act.qty, ref_no,
+                                       act.note, act.idempotency_key)
+    success = bool(result.get("success"))
+    await _log(f"[postback] {kind} confirm {act.sku} {act.warehouse_code} {act.qty} {ref_no}", user, line_user_id,
+               product["id"] if product else None, f"{kind}_{'success' if success else 'failed'}")
+    return [card(
+        success,
+        str(result.get("message") or ""),
+        product=product,
+        warehouse=warehouse,
+        ref_no=ref_no,
+        on_hand_before=result.get("on_hand_before"),
+        on_hand_after=result.get("on_hand_after"),
+        available_after=result.get("available_after"),
+        qty_change=result.get("qty_change"),
+        already_done=bool(result.get("already_done")),
+    )]
+
+
+class AdminReceiveRequest(BaseModel):
+    sku: str = Field(default="", max_length=128)
+    warehouse_code: str = Field(default="", max_length=64)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=300)
+    note: str | None = Field(default=None, max_length=2000)
+    idempotency_key: str | None = Field(default=None, max_length=300)
+
+
+class AdminAdjustRequest(BaseModel):
+    sku: str = Field(default="", max_length=128)
+    warehouse_code: str = Field(default="", max_length=64)
+    new_on_hand: Any = None
+    ref_no: str | None = Field(default=None, max_length=300)
+    note: str | None = Field(default=None, max_length=2000)
+    idempotency_key: str | None = Field(default=None, max_length=300)
 
 
 app = create_app()

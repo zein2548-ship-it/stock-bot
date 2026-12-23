@@ -165,3 +165,122 @@ def verify_deduct_token(secret: str, token: str, now: int | None = None) -> Dedu
 
 def new_idempotency_key() -> str:
     return secrets.token_hex(12)
+
+
+# ---------------------------------------------------------------- signed stock action tokens (receive / adjust)
+LINE_POSTBACK_MAX_CHARS = 300
+_STOCK_ACTION_CODES = {"r": "receive", "j": "adjust"}
+_STOCK_ACTION_LETTERS = {v: k for k, v in _STOCK_ACTION_CODES.items()}
+
+
+class ActionTokenTooLong(ActionTokenError):
+    """Signed token would exceed LINE's postback data limit."""
+
+
+@dataclass(frozen=True)
+class StockAction:
+    action: str  # receive | adjust
+    sku: str
+    warehouse_code: str
+    qty: int  # receive: quantity to add; adjust: new on-hand count
+    user_id: int
+    exp: int
+    idempotency_key: str
+    ref_no: str
+    note: str | None = None
+
+
+def _postback_len(token: str, action_code: str) -> int:
+    from urllib.parse import urlencode
+
+    return len(urlencode({"a": action_code, "t": token}))
+
+
+def create_stock_token(
+    secret: str,
+    *,
+    action: str,
+    sku: str,
+    warehouse_code: str,
+    qty: int,
+    user_id: int,
+    idempotency_key: str,
+    ref_no: str,
+    note: str | None = None,
+    ttl_seconds: int = 600,
+    now: int | None = None,
+    postback_action: str = "cs",
+) -> str:
+    """Compact, zlib-compressed, signed token for receive/adjust confirmations (fits LINE postback <= 300 chars)."""
+    if action not in _STOCK_ACTION_LETTERS:
+        raise ValueError("unknown stock action")
+    import zlib
+
+    now = int(time.time()) if now is None else now
+    payload = [
+        _STOCK_ACTION_LETTERS[action],
+        sku,
+        warehouse_code,
+        int(qty),
+        int(user_id),
+        now + int(ttl_seconds),
+        idempotency_key,
+        ref_no,
+        note or "",
+    ]
+    raw = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    payload_b64 = _b64e(b"z" + zlib.compress(raw, 9))
+    token = f"{payload_b64}.{_sign(secret, payload_b64)}"
+    if _postback_len(token, postback_action) > LINE_POSTBACK_MAX_CHARS:
+        raise ActionTokenTooLong("postback data too long")
+    return token
+
+
+def verify_stock_token(secret: str, token: str, now: int | None = None) -> StockAction:
+    import zlib
+
+    now = int(time.time()) if now is None else now
+    if not token or len(token) > 1000 or token.count(".") != 1:
+        raise ActionTokenError("malformed token")
+    payload_b64, sig = token.split(".", 1)
+    try:
+        expected = _sign(secret, payload_b64)
+    except UnicodeEncodeError as exc:
+        raise ActionTokenError("malformed token") from exc
+    if not hmac.compare_digest(expected, sig):
+        raise ActionTokenError("bad signature")
+    try:
+        blob = _b64d(payload_b64)
+        if not blob.startswith(b"z"):
+            raise ActionTokenError("wrong action")
+        d = zlib.decompressobj()
+        raw = d.decompress(blob[1:], 4096)
+        if d.unconsumed_tail:
+            raise ActionTokenError("payload too large")
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, list) or len(payload) != 9 or payload[0] not in _STOCK_ACTION_CODES:
+            raise ActionTokenError("wrong action")
+        act = StockAction(
+            action=_STOCK_ACTION_CODES[payload[0]],
+            sku=str(payload[1]),
+            warehouse_code=str(payload[2]),
+            qty=int(payload[3]),
+            user_id=int(payload[4]),
+            exp=int(payload[5]),
+            idempotency_key=str(payload[6]),
+            ref_no=str(payload[7]),
+            note=str(payload[8]) or None,
+        )
+    except ActionTokenError:
+        raise
+    except (ValueError, TypeError, IndexError, zlib.error) as exc:
+        raise ActionTokenError("malformed payload") from exc
+    if not act.sku or not act.warehouse_code or not act.idempotency_key or not act.ref_no:
+        raise ActionTokenError("invalid payload values")
+    if act.action == "receive" and act.qty <= 0:
+        raise ActionTokenError("invalid payload values")
+    if act.action == "adjust" and act.qty < 0:
+        raise ActionTokenError("invalid payload values")
+    if act.exp < now:
+        raise ActionTokenExpired("token expired")
+    return act

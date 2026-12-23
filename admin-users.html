@@ -37,6 +37,14 @@
     .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
     .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
 
+    /* admin nav tabs */
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 16px; display: flex; gap: 4px; }
+    .adminnav a { display: inline-block; padding: 11px 14px; font-size: 14px; font-weight: 700; color: var(--muted);
+                  text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    .adminnav a:hover { color: var(--dark); }
+
     /* dashboard */
     .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
     .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
@@ -135,6 +143,12 @@
         <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
       </div>
     </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/users" class="active" aria-current="page">👥 จัดการผู้ใช้</a>
+        <a href="/admin/stock">📦 จัดการสต็อก &amp; ประวัติ</a>
+      </div>
+    </nav>
     <main class="page">
       <div class="pills">
         <span class="pill">ผู้ใช้ทั้งหมด<b id="countAll">0</b></span>

@@ -1,0 +1,856 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>จัดการสต็อก &amp; ประวัติ | ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --blue: #2563eb; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
+           background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--green-dark); }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    textarea { resize: vertical; min-height: 64px; }
+    input:focus, select:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    input[readonly] { background: #f9fafb; color: var(--muted); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 6px; }
+    .req { color: var(--danger); }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent;
+                 color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+
+    /* login */
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.warn { background: #fff7ed; color: #9a3412; border-color: #fed7aa; }
+
+    /* dashboard */
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 16px; display: flex; gap: 4px; }
+    .adminnav a { display: inline-block; padding: 11px 14px; font-size: 14px; font-weight: 700; color: var(--muted);
+                  text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    .adminnav a:hover { color: var(--dark); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+
+    .tabs { display: flex; gap: 8px; margin-bottom: 12px; }
+    .tabs button { flex: 1 1 0; border: 1px solid var(--border); background: #fff; border-radius: 12px; padding: 11px 10px; font-weight: 700; font-size: 14px; color: var(--muted); }
+    .tabs button.active { background: var(--green); border-color: var(--green); color: #fff; }
+
+    .filters { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+    .filters input, .filters select { flex: 1 1 160px; width: auto; }
+    .filters .btn { white-space: nowrap; }
+
+    .table-wrap { background: #fff; border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: #f9fafb; font-size: 13px; color: var(--muted); white-space: nowrap; }
+    td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    tr:last-child td { border-bottom: 0; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .empty { text-align: center; color: var(--muted); padding: 28px 12px; }
+    .cards { display: none; gap: 10px; }
+    .icard { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .icard-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+    .sku { font-weight: 700; font-size: 15px; word-break: break-all; }
+    .pname { color: var(--muted); font-size: 14px; }
+    .qtygrid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 6px; margin: 10px 0 12px; text-align: center; }
+    .qtygrid div { background: #f9fafb; border-radius: 10px; padding: 8px 4px; }
+    .qtygrid .lbl { font-size: 12px; color: var(--muted); }
+    .qtygrid .val { font-size: 18px; font-weight: 700; }
+    .low { color: var(--danger); }
+    .kv { display: grid; grid-template-columns: 100px 1fr; gap: 5px 8px; margin: 8px 0 10px; font-size: 14px; }
+    .kv .k { color: var(--muted); }
+    .wrap { word-break: break-word; }
+
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .badge.wh { background: #f3f4f6; color: #374151; }
+    .badge.IN { background: #dcfce7; color: #166534; }
+    .badge.OUT { background: #fee2e2; color: #991b1b; }
+    .badge.ADJUST { background: #dbeafe; color: #1e40af; }
+    .badge.RESERVE, .badge.RELEASE, .badge.TRANSFER { background: #fef3c7; color: #92400e; }
+    .pos { color: #166534; font-weight: 700; }
+    .neg { color: var(--danger); font-weight: 700; }
+
+    /* modal */
+    dialog { border: 0; border-radius: 16px; padding: 0; width: calc(100% - 24px); max-width: 480px; box-shadow: 0 16px 40px rgba(0,0,0,.2); color: var(--dark); }
+    dialog::backdrop { background: rgba(17,24,39,.5); }
+    .modal-body { padding: 20px 18px 18px; max-height: 88vh; overflow-y: auto; }
+    .modal-body h2 { margin: 0 0 6px; font-size: 19px; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    .form-error { margin-top: 12px; }
+    .preview { margin-top: 14px; background: #f0fdf4; border: 1px solid #bbf7d0; border-radius: 12px; padding: 12px; text-align: center; font-size: 15px; }
+    .preview.adjust { background: #eff6ff; border-color: #bfdbfe; }
+    .preview.bad { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+    .preview .big { font-size: 20px; font-weight: 700; }
+    .preview .delta { font-weight: 700; margin-left: 6px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid2 label { margin-top: 12px; }
+
+    /* toasts */
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+
+    @media (max-width: 820px) {
+      .table-wrap { display: none; }
+      .cards { display: grid; }
+      .topbar h1 { font-size: 16px; flex-basis: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <!-- ======================= LOGIN ======================= -->
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>🔐 จัดการสต็อก &amp; ประวัติ</h1>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชีผู้ดูแลระบบ (admin)</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" autocomplete="on" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ======================= DASHBOARD ======================= -->
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>📦 จัดการสต็อก &amp; ประวัติ</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/users">👥 จัดการผู้ใช้</a>
+        <a href="/admin/stock" class="active" aria-current="page">📦 จัดการสต็อก &amp; ประวัติ</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div class="tabs" role="tablist">
+        <button id="tabInv" type="button" role="tab" class="active" aria-selected="true">📊 สต็อกคงเหลือ</button>
+        <button id="tabMov" type="button" role="tab" aria-selected="false">🧾 ประวัติความเคลื่อนไหว</button>
+      </div>
+
+      <!-- ---------- inventory ---------- -->
+      <section id="invSection">
+        <div class="filters">
+          <input id="invSearch" type="search" placeholder="ค้นหา SKU / ชื่อสินค้า / บาร์โค้ด" aria-label="ค้นหาสินค้า" />
+          <select id="invWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
+          <button id="openReceiveBtn" type="button" class="btn primary">+ รับเข้าสต็อก</button>
+          <button id="openAdjustBtn" type="button" class="btn blue">ปรับยอด</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>SKU</th><th>สินค้า</th><th>คลัง</th><th class="num">คงเหลือ</th><th class="num">จอง</th>
+                <th class="num">พร้อมขาย</th><th>จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="invRows"></tbody>
+          </table>
+          <div id="invTableEmpty" class="empty" hidden>ไม่พบรายการสต็อก</div>
+        </div>
+        <div id="invCards" class="cards"></div>
+        <div id="invCardsEmpty" class="empty" hidden>ไม่พบรายการสต็อก</div>
+      </section>
+
+      <!-- ---------- movements ---------- -->
+      <section id="movSection" hidden>
+        <div class="filters">
+          <input id="movSearch" type="search" placeholder="ค้นหา SKU / ชื่อสินค้า" aria-label="ค้นหาประวัติ" />
+          <input id="movRef" type="search" placeholder="เลขที่เอกสาร (ref_no)" aria-label="กรองตามเลขที่เอกสาร" />
+          <select id="movWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
+          <select id="movType" aria-label="กรองตามประเภท">
+            <option value="">ทุกประเภท</option>
+            <option value="IN">รับเข้า (IN)</option>
+            <option value="OUT">ตัดสต็อก (OUT)</option>
+            <option value="ADJUST">ปรับยอด (ADJUST)</option>
+            <option value="RESERVE">จอง (RESERVE)</option>
+            <option value="RELEASE">ยกเลิกจอง (RELEASE)</option>
+            <option value="TRANSFER">โอนย้าย (TRANSFER)</option>
+          </select>
+          <button id="movFilterBtn" type="button" class="btn primary">ค้นหา</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>วันเวลา</th><th>ประเภท</th><th>สินค้า</th><th>คลัง</th><th class="num">จำนวน (+/-)</th>
+                <th>เลขที่เอกสาร</th><th>หมายเหตุ</th><th>ผู้ทำรายการ</th>
+              </tr>
+            </thead>
+            <tbody id="movRows"></tbody>
+          </table>
+          <div id="movTableEmpty" class="empty" hidden>ไม่พบประวัติความเคลื่อนไหว</div>
+        </div>
+        <div id="movCards" class="cards"></div>
+        <div id="movCardsEmpty" class="empty" hidden>ไม่พบประวัติความเคลื่อนไหว</div>
+      </section>
+    </main>
+  </section>
+
+  <!-- ======================= RECEIVE MODAL ======================= -->
+  <dialog id="receiveDialog" aria-labelledby="receiveTitle">
+    <form id="receiveForm" class="modal-body" novalidate>
+      <h2 id="receiveTitle">📥 รับเข้าสต็อก (IN)</h2>
+      <div class="grid2">
+        <div>
+          <label for="rSku">สินค้า (SKU)</label>
+          <select id="rSku"></select>
+        </div>
+        <div>
+          <label for="rWh">คลัง</label>
+          <select id="rWh"></select>
+        </div>
+      </div>
+      <label for="rQty">จำนวนรับเข้า <span class="req">*</span></label>
+      <input id="rQty" type="number" inputmode="numeric" min="1" max="1000000" step="1" />
+      <label for="rRef">เลขที่เอกสาร (ref_no) <span class="req">*</span></label>
+      <input id="rRef" type="text" maxlength="64" autocomplete="off" placeholder="เช่น PO-001 หรือ ใบรับ/2569-01" />
+      <p class="hint">จำเป็นต้องระบุ · ไทย/อังกฤษ/ตัวเลข และ - _ / . · ไม่เกิน 64 ตัว</p>
+      <label for="rNote">หมายเหตุ (ไม่บังคับ)</label>
+      <textarea id="rNote" maxlength="500"></textarea>
+      <div id="rPreview" class="preview" aria-live="polite"></div>
+      <div id="rError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="receiveDialog">ยกเลิก</button>
+        <button id="rSaveBtn" type="submit" class="btn primary">บันทึกรับเข้า</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= ADJUST MODAL ======================= -->
+  <dialog id="adjustDialog" aria-labelledby="adjustTitle">
+    <form id="adjustForm" class="modal-body" novalidate>
+      <h2 id="adjustTitle">🧮 ปรับยอดคงเหลือ (ADJUST)</h2>
+      <p class="hint">ระบุยอดคงเหลือจริงที่นับได้ ระบบจะคำนวณส่วนต่างให้ · เฉพาะผู้ดูแลระบบ</p>
+      <div class="grid2">
+        <div>
+          <label for="aSku">สินค้า (SKU)</label>
+          <select id="aSku"></select>
+        </div>
+        <div>
+          <label for="aWh">คลัง</label>
+          <select id="aWh"></select>
+        </div>
+      </div>
+      <label for="aNew">ยอดคงเหลือใหม่ (นับจริง) <span class="req">*</span></label>
+      <input id="aNew" type="number" inputmode="numeric" min="0" max="1000000" step="1" />
+      <label for="aRef">เลขที่เอกสาร (ref_no) <span class="req">*</span></label>
+      <input id="aRef" type="text" maxlength="64" autocomplete="off" placeholder="เช่น CC-2569-01" />
+      <p class="hint">จำเป็นต้องระบุ · ไทย/อังกฤษ/ตัวเลข และ - _ / . · ไม่เกิน 64 ตัว</p>
+      <label for="aNote">หมายเหตุ (ไม่บังคับ)</label>
+      <textarea id="aNote" maxlength="500" placeholder="ถ้าเว้นว่าง ระบบจะบันทึก เช่น ปรับจาก 10 เป็น 8"></textarea>
+      <div id="aPreview" class="preview adjust" aria-live="polite"></div>
+      <div id="aError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="adjustDialog">ยกเลิก</button>
+        <button id="aSaveBtn" type="submit" class="btn primary">บันทึกปรับยอด</button>
+      </div>
+    </form>
+  </dialog>
+
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var REF_RE = /^[A-Za-z0-9\u0E00-\u0E7F._\/\-]+$/;
+      var TYPE_LABELS = { IN: "รับเข้า", OUT: "ตัดสต็อก", ADJUST: "ปรับยอด", RESERVE: "จอง", RELEASE: "ยกเลิกจอง", TRANSFER: "โอนย้าย" };
+
+      var state = {
+        me: null, warehouses: [], products: [], inventory: [], movements: [], tab: "inv",
+        receiveKey: null, adjustKey: null, invTimer: null, busy: false
+      };
+
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined && text !== null) e.textContent = String(text);
+        return e;
+      }
+      function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+      function fmt(n) { try { return Number(n).toLocaleString("th-TH"); } catch (e) { return String(n); } }
+      function signed(n) { n = Number(n) || 0; return (n > 0 ? "+" : "") + fmt(n); }
+
+      function newKey() {
+        try {
+          if (window.crypto && crypto.randomUUID) return "web-" + crypto.randomUUID();
+        } catch (e) {}
+        return "web-" + Date.now().toString(36) + "-" + Math.random().toString(36).slice(2, 12);
+      }
+
+      // ---------------------------------------------------------- API
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(opts.body);
+        }
+        var res;
+        try {
+          res = await fetch(path, init);
+        } catch (e) {
+          var netErr = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ");
+          netErr.status = 0;
+          throw netErr;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var detail = data && data.detail;
+          if (Array.isArray(detail)) detail = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(detail || ("เกิดข้อผิดพลาด (" + res.status + ")"));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function qs(params) {
+        var p = new URLSearchParams();
+        Object.keys(params).forEach(function (k) {
+          var v = params[k];
+          if (v !== undefined && v !== null && String(v).trim() !== "") p.set(k, String(v).trim());
+        });
+        var s = p.toString();
+        return s ? "?" + s : "";
+      }
+
+      // ---------------------------------------------------------- toast / banner
+      function toast(text, kind) {
+        var t = el("div", "toast " + (kind === "err" ? "err" : "ok"), text);
+        $("toasts").appendChild(t);
+        setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 4000);
+      }
+      function showBanner(id, text, warn) {
+        var b = $(id);
+        b.textContent = text || "";
+        b.className = "banner" + (warn ? " warn" : "") + (id === "rError" || id === "aError" ? " form-error" : "");
+        b.hidden = !text;
+      }
+
+      // ---------------------------------------------------------- views
+      function showLogin(message) {
+        state.me = null;
+        $("dashView").hidden = true;
+        $("loginView").hidden = false;
+        showBanner("loginError", message || "");
+        $("loginPassword").value = "";
+        setTimeout(function () { $("loginUsername").focus(); }, 0);
+      }
+      function showDash() {
+        $("loginView").hidden = true;
+        $("dashView").hidden = false;
+        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+      }
+      function handleApiError(err, bannerId) {
+        if (err.status === 401 && state.me) {
+          closeAllDialogs();
+          showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+          return;
+        }
+        if (bannerId) showBanner(bannerId, err.message);
+        else toast(err.message, "err");
+      }
+
+      // ---------------------------------------------------------- data
+      function fillWarehouseSelect(sel, includeAll) {
+        var current = sel.value;
+        clear(sel);
+        if (includeAll) {
+          var o = el("option", "", "ทุกคลัง"); o.value = ""; sel.appendChild(o);
+        }
+        state.warehouses.forEach(function (w) {
+          var op = el("option", "", w.code + (w.name && w.name !== w.code ? " — " + w.name : ""));
+          op.value = w.code;
+          sel.appendChild(op);
+        });
+        if (current) sel.value = current;
+      }
+      function fillProductSelect(sel) {
+        var current = sel.value;
+        clear(sel);
+        state.products.forEach(function (p) {
+          var op = el("option", "", p.sku + " — " + p.name);
+          op.value = p.sku;
+          sel.appendChild(op);
+        });
+        if (current) sel.value = current;
+      }
+
+      async function loadBase() {
+        var wh = await api("/api/admin/warehouses");
+        state.warehouses = wh.warehouses || [];
+        var pr = await api("/api/admin/products?limit=1000");
+        state.products = pr.products || [];
+        ["invWh", "movWh"].forEach(function (id) { fillWarehouseSelect($(id), true); });
+        ["rWh", "aWh"].forEach(function (id) { fillWarehouseSelect($(id), false); });
+        ["rSku", "aSku"].forEach(function (id) { fillProductSelect($(id)); });
+      }
+
+      async function loadInventory() {
+        var data = await api("/api/admin/inventory" + qs({ search: $("invSearch").value, warehouse_code: $("invWh").value, limit: 1000 }));
+        state.inventory = data.items || [];
+        renderInventory();
+      }
+
+      async function loadMovements() {
+        var data = await api("/api/admin/stock/movements" + qs({
+          search: $("movSearch").value, ref_no: $("movRef").value, warehouse_code: $("movWh").value,
+          movement_type: $("movType").value, limit: 200
+        }));
+        state.movements = data.movements || [];
+        renderMovements();
+      }
+
+      function fmtDate(iso) {
+        if (!iso) return "-";
+        var d = new Date(iso);
+        if (isNaN(d.getTime())) return "-";
+        try {
+          return d.toLocaleString("th-TH", { timeZone: "Asia/Bangkok", year: "numeric", month: "short", day: "numeric",
+                                             hour: "2-digit", minute: "2-digit" });
+        } catch (e) { return d.toLocaleString(); }
+      }
+
+      // ---------------------------------------------------------- inventory render
+      function rowButtons(item) {
+        var box = el("div", "actions");
+        var rin = el("button", "btn small primary", "+ รับเข้า");
+        rin.type = "button";
+        rin.addEventListener("click", function () { openReceive(item); });
+        var adj = el("button", "btn small blue", "ปรับยอด");
+        adj.type = "button";
+        adj.addEventListener("click", function () { openAdjust(item); });
+        box.appendChild(rin); box.appendChild(adj);
+        return box;
+      }
+
+      function renderInventory() {
+        var list = state.inventory;
+        var tbody = $("invRows"), cards = $("invCards");
+        clear(tbody); clear(cards);
+        list.forEach(function (it) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "sku", it.sku));
+          var tdName = el("td", "", it.name);
+          if (!it.has_inventory_row) tdName.appendChild(el("div", "hint", "ยังไม่มีรายการสต็อกในคลังนี้"));
+          tr.appendChild(tdName);
+          var tdWh = el("td"); tdWh.appendChild(el("span", "badge wh", it.warehouse_code + " " + (it.warehouse_name || ""))); tr.appendChild(tdWh);
+          tr.appendChild(el("td", "num", fmt(it.on_hand_qty)));
+          tr.appendChild(el("td", "num", fmt(it.reserved_qty)));
+          tr.appendChild(el("td", "num" + (it.available_qty <= 0 ? " low" : ""), fmt(it.available_qty)));
+          var tdA = el("td"); tdA.appendChild(rowButtons(it)); tr.appendChild(tdA);
+          tbody.appendChild(tr);
+
+          var c = el("div", "icard");
+          var head = el("div", "icard-head");
+          var left = el("div");
+          left.appendChild(el("div", "sku", it.sku));
+          left.appendChild(el("div", "pname", it.name));
+          head.appendChild(left);
+          head.appendChild(el("span", "badge wh", it.warehouse_code));
+          c.appendChild(head);
+          if (!it.has_inventory_row) c.appendChild(el("div", "hint", "ยังไม่มีรายการสต็อกในคลังนี้"));
+          var g = el("div", "qtygrid");
+          [["คงเหลือ", it.on_hand_qty, false], ["จอง", it.reserved_qty, false], ["พร้อมขาย", it.available_qty, it.available_qty <= 0]].forEach(function (q) {
+            var d = el("div");
+            d.appendChild(el("div", "lbl", q[0]));
+            d.appendChild(el("div", "val" + (q[2] ? " low" : ""), fmt(q[1])));
+            g.appendChild(d);
+          });
+          c.appendChild(g);
+          c.appendChild(rowButtons(it));
+          cards.appendChild(c);
+        });
+        $("invTableEmpty").hidden = list.length !== 0;
+        $("invCardsEmpty").hidden = list.length !== 0;
+      }
+
+      // ---------------------------------------------------------- movements render
+      function typeBadge(t) { return el("span", "badge " + t, (TYPE_LABELS[t] || t) + " (" + t + ")"); }
+      function changeCell(n) { return el("span", n > 0 ? "pos" : (n < 0 ? "neg" : ""), signed(n)); }
+
+      function renderMovements() {
+        var list = state.movements;
+        var tbody = $("movRows"), cards = $("movCards");
+        clear(tbody); clear(cards);
+        list.forEach(function (m) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", fmtDate(m.created_at)));
+          var tdT = el("td"); tdT.appendChild(typeBadge(m.movement_type)); tr.appendChild(tdT);
+          var tdP = el("td"); tdP.appendChild(el("div", "sku", m.sku)); tdP.appendChild(el("div", "pname", m.product_name)); tr.appendChild(tdP);
+          tr.appendChild(el("td", "", m.warehouse_code));
+          var tdC = el("td", "num"); tdC.appendChild(changeCell(m.qty_change)); tr.appendChild(tdC);
+          tr.appendChild(el("td", "wrap", m.ref_no || "-"));
+          tr.appendChild(el("td", "wrap", m.note || "-"));
+          var tdU = el("td", "", m.full_name || m.username);
+          if (m.full_name && m.username) tdU.appendChild(el("div", "hint", m.username));
+          tr.appendChild(tdU);
+          tbody.appendChild(tr);
+
+          var c = el("div", "icard");
+          var head = el("div", "icard-head");
+          var left = el("div");
+          left.appendChild(el("div", "sku", m.sku));
+          left.appendChild(el("div", "pname", m.product_name));
+          head.appendChild(left);
+          head.appendChild(typeBadge(m.movement_type));
+          c.appendChild(head);
+          var kv = el("div", "kv");
+          function kvRow(k, v) { kv.appendChild(el("div", "k", k)); if (typeof v === "string") kv.appendChild(el("div", "wrap", v)); else kv.appendChild(v); }
+          kvRow("วันเวลา", fmtDate(m.created_at));
+          kvRow("คลัง", m.warehouse_code + " " + (m.warehouse_name || ""));
+          var ch = el("div"); ch.appendChild(changeCell(m.qty_change)); kvRow("จำนวน (+/-)", ch);
+          kvRow("เลขที่เอกสาร", m.ref_no || "-");
+          kvRow("หมายเหตุ", m.note || "-");
+          kvRow("ผู้ทำรายการ", (m.full_name || "") + (m.username ? " (" + m.username + ")" : ""));
+          c.appendChild(kv);
+          cards.appendChild(c);
+        });
+        $("movTableEmpty").hidden = list.length !== 0;
+        $("movCardsEmpty").hidden = list.length !== 0;
+      }
+
+      // ---------------------------------------------------------- tabs
+      function setTab(tab) {
+        state.tab = tab;
+        $("invSection").hidden = tab !== "inv";
+        $("movSection").hidden = tab !== "mov";
+        $("tabInv").classList.toggle("active", tab === "inv");
+        $("tabMov").classList.toggle("active", tab === "mov");
+        $("tabInv").setAttribute("aria-selected", tab === "inv" ? "true" : "false");
+        $("tabMov").setAttribute("aria-selected", tab === "mov" ? "true" : "false");
+        if (tab === "mov") loadMovements().catch(handleApiError);
+        else loadInventory().catch(handleApiError);
+      }
+
+      // ---------------------------------------------------------- dialogs
+      function openDialog(id) {
+        var d = $(id);
+        if (typeof d.showModal === "function") { if (!d.open) d.showModal(); }
+        else d.setAttribute("open", "");
+      }
+      function closeDialog(id) {
+        var d = $(id);
+        if (typeof d.close === "function") { if (d.open) d.close(); }
+        else d.removeAttribute("open");
+      }
+      function closeAllDialogs() { ["receiveDialog", "adjustDialog"].forEach(closeDialog); }
+
+      function findItem(sku, wh) {
+        return state.inventory.filter(function (x) { return x.sku === sku && x.warehouse_code === wh; })[0] || null;
+      }
+
+      async function currentStock(sku, wh) {
+        var local = findItem(sku, wh);
+        try {
+          var data = await api("/api/admin/inventory" + qs({ search: sku, warehouse_code: wh, limit: 50 }));
+          var exact = (data.items || []).filter(function (x) { return x.sku === sku && x.warehouse_code === wh; })[0];
+          if (exact) return exact;
+        } catch (e) { /* fall back to cached row */ }
+        return local || { sku: sku, warehouse_code: wh, on_hand_qty: 0, reserved_qty: 0, available_qty: 0 };
+      }
+
+      function ensureOption(sel, value) {
+        if (!value) return;
+        var exists = Array.prototype.some.call(sel.options, function (o) { return o.value === value; });
+        if (!exists) { var op = el("option", "", value); op.value = value; sel.appendChild(op); }
+        sel.value = value;
+      }
+
+      async function openReceive(item) {
+        state.receiveKey = newKey();
+        $("receiveForm").reset();
+        showBanner("rError", "");
+        var sku = item ? item.sku : (state.products[0] && state.products[0].sku);
+        var wh = item ? item.warehouse_code : ($("invWh").value || (state.warehouses[0] && state.warehouses[0].code));
+        ensureOption($("rSku"), sku);
+        ensureOption($("rWh"), wh);
+        $("rQty").value = "";
+        $("rRef").value = "";
+        $("rNote").value = "";
+        await updateReceivePreview();
+        openDialog("receiveDialog");
+        setTimeout(function () { $("rQty").focus(); }, 0);
+      }
+
+      async function openAdjust(item) {
+        state.adjustKey = newKey();
+        $("adjustForm").reset();
+        showBanner("aError", "");
+        var sku = item ? item.sku : (state.products[0] && state.products[0].sku);
+        var wh = item ? item.warehouse_code : ($("invWh").value || (state.warehouses[0] && state.warehouses[0].code));
+        ensureOption($("aSku"), sku);
+        ensureOption($("aWh"), wh);
+        $("aNew").value = "";
+        $("aRef").value = "";
+        $("aNote").value = "";
+        await updateAdjustPreview();
+        openDialog("adjustDialog");
+        setTimeout(function () { $("aNew").focus(); }, 0);
+      }
+
+      function parseIntOrNull(v) {
+        v = String(v == null ? "" : v).trim();
+        if (!/^\d+$/.test(v)) return null;
+        return parseInt(v, 10);
+      }
+
+      async function updateReceivePreview() {
+        var box = $("rPreview");
+        var sku = $("rSku").value, wh = $("rWh").value;
+        clear(box);
+        if (!sku || !wh) { box.appendChild(el("div", "", "เลือกสินค้าและคลัง")); return; }
+        var st = await currentStock(sku, wh);
+        if ($("rSku").value !== sku || $("rWh").value !== wh) return;
+        box.dataset.onHand = String(st.on_hand_qty);
+        var qty = parseIntOrNull($("rQty").value);
+        var line = el("div", "big");
+        line.appendChild(document.createTextNode("ยอดปัจจุบัน " + fmt(st.on_hand_qty) + " → ยอดใหม่ "));
+        line.appendChild(document.createTextNode(qty !== null ? fmt(st.on_hand_qty + qty) : "?"));
+        if (qty !== null) line.appendChild(el("span", "delta pos", "(+" + fmt(qty) + ")"));
+        box.appendChild(line);
+        box.appendChild(el("div", "hint", sku + " · " + wh + " · จอง " + fmt(st.reserved_qty) + " · พร้อมขาย " + fmt(st.available_qty)));
+      }
+
+      async function updateAdjustPreview() {
+        var box = $("aPreview");
+        var sku = $("aSku").value, wh = $("aWh").value;
+        clear(box);
+        box.className = "preview adjust";
+        if (!sku || !wh) { box.appendChild(el("div", "", "เลือกสินค้าและคลัง")); return; }
+        var st = await currentStock(sku, wh);
+        if ($("aSku").value !== sku || $("aWh").value !== wh) return;
+        var nv = parseIntOrNull($("aNew").value);
+        var line = el("div", "big");
+        line.appendChild(document.createTextNode("ยอดปัจจุบัน " + fmt(st.on_hand_qty) + " → ยอดใหม่ "));
+        line.appendChild(document.createTextNode(nv !== null ? fmt(nv) : "?"));
+        if (nv !== null) {
+          var d = nv - st.on_hand_qty;
+          line.appendChild(el("span", "delta " + (d > 0 ? "pos" : (d < 0 ? "neg" : "")), "(" + signed(d) + ")"));
+        }
+        box.appendChild(line);
+        box.appendChild(el("div", "hint", sku + " · " + wh + " · จอง " + fmt(st.reserved_qty) + " · พร้อมขาย " + fmt(st.available_qty)));
+        if (nv !== null && nv < st.reserved_qty) {
+          box.className = "preview bad";
+          box.appendChild(el("div", "", "⚠️ ยอดใหม่น้อยกว่ายอดที่ถูกจองไว้ " + fmt(st.reserved_qty) + " บันทึกไม่ได้"));
+        } else if (nv !== null && nv === st.on_hand_qty) {
+          box.appendChild(el("div", "hint", "ยอดตรงกับปัจจุบัน จะไม่มีการเปลี่ยนแปลง"));
+        }
+      }
+
+      function checkRef(ref) {
+        ref = String(ref || "").trim();
+        if (!ref) return "กรุณาระบุเลขที่เอกสาร (จำเป็น)";
+        if (ref.length > 64) return "เลขที่เอกสารยาวเกิน 64 ตัวอักษร";
+        if (!REF_RE.test(ref)) return "เลขที่เอกสารใช้ได้เฉพาะตัวอักษรไทย/อังกฤษ ตัวเลข และ - _ / . (ห้ามมีช่องว่าง)";
+        return null;
+      }
+
+      async function afterSaved(message) {
+        toast(message, "ok");
+        try {
+          await loadInventory();
+          if (state.tab === "mov") await loadMovements();
+        } catch (e) { /* ignore refresh errors */ }
+      }
+
+      // ---------------------------------------------------------- events
+      document.addEventListener("click", function (ev) {
+        var t = ev.target;
+        if (!(t instanceof Element)) return;
+        var tg = t.closest("[data-toggle]");
+        if (tg) {
+          var inp = $(tg.getAttribute("data-toggle"));
+          var show = inp.type === "password";
+          inp.type = show ? "text" : "password";
+          tg.textContent = show ? "ซ่อน" : "แสดง";
+          return;
+        }
+        var cl = t.closest("[data-close]");
+        if (cl) closeDialog(cl.getAttribute("data-close"));
+      });
+
+      $("loginForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        var username = $("loginUsername").value.trim();
+        var password = $("loginPassword").value;
+        showBanner("loginError", "");
+        if (!username || !password) { showBanner("loginError", "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน"); return; }
+        $("loginBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
+          state.me = data.user;
+          $("loginPassword").value = "";
+          showDash();
+          await loadBase();
+          setTab("inv");
+        } catch (err) {
+          showBanner("loginError", err.message);
+        } finally {
+          $("loginBtn").disabled = false;
+        }
+      });
+
+      $("logoutBtn").addEventListener("click", async function () {
+        try { await api("/api/admin/logout", { method: "POST", body: {} }); } catch (e) {}
+        showLogin("");
+        toast("ออกจากระบบแล้ว", "ok");
+      });
+
+      $("refreshBtn").addEventListener("click", async function () {
+        try {
+          await loadBase();
+          if (state.tab === "mov") await loadMovements(); else await loadInventory();
+          toast("รีเฟรชข้อมูลแล้ว", "ok");
+        } catch (err) { handleApiError(err); }
+      });
+
+      $("tabInv").addEventListener("click", function () { setTab("inv"); });
+      $("tabMov").addEventListener("click", function () { setTab("mov"); });
+
+      $("invSearch").addEventListener("input", function () {
+        clearTimeout(state.invTimer);
+        state.invTimer = setTimeout(function () { loadInventory().catch(handleApiError); }, 300);
+      });
+      $("invWh").addEventListener("change", function () { loadInventory().catch(handleApiError); });
+      $("movFilterBtn").addEventListener("click", function () { loadMovements().catch(handleApiError); });
+      ["movWh", "movType"].forEach(function (id) {
+        $(id).addEventListener("change", function () { loadMovements().catch(handleApiError); });
+      });
+      ["movSearch", "movRef"].forEach(function (id) {
+        $(id).addEventListener("keydown", function (ev) { if (ev.key === "Enter") { ev.preventDefault(); loadMovements().catch(handleApiError); } });
+      });
+
+      $("openReceiveBtn").addEventListener("click", function () { openReceive(null); });
+      $("openAdjustBtn").addEventListener("click", function () { openAdjust(null); });
+
+      ["rSku", "rWh", "rQty"].forEach(function (id) {
+        $(id).addEventListener(id === "rQty" ? "input" : "change", function () { updateReceivePreview(); });
+      });
+      ["aSku", "aWh", "aNew"].forEach(function (id) {
+        $(id).addEventListener(id === "aNew" ? "input" : "change", function () { updateAdjustPreview(); });
+      });
+
+      $("receiveForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        showBanner("rError", "");
+        var sku = $("rSku").value, wh = $("rWh").value;
+        var qty = parseIntOrNull($("rQty").value);
+        var ref = $("rRef").value.trim();
+        if (!sku || !wh) { showBanner("rError", "กรุณาเลือกสินค้าและคลัง"); return; }
+        if (qty === null || qty <= 0) { showBanner("rError", "จำนวนรับเข้าต้องเป็นจำนวนเต็มมากกว่า 0"); return; }
+        if (qty > 1000000) { showBanner("rError", "จำนวนมากเกินไป (ไม่เกิน 1,000,000)"); return; }
+        var refErr = checkRef(ref);
+        if (refErr) { showBanner("rError", refErr); return; }
+        if (state.busy) return;
+        state.busy = true;
+        $("rSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/stock/receive", { method: "POST", body: {
+            sku: sku, warehouse_code: wh, qty: qty, ref_no: ref, note: $("rNote").value.trim() || null,
+            idempotency_key: state.receiveKey
+          } });
+          closeDialog("receiveDialog");
+          var msg = data.already_done ? data.message
+            : "รับเข้า " + sku + " " + wh + " +" + fmt(qty) + " สำเร็จ (คงเหลือ " + fmt(data.on_hand_before) + " → " + fmt(data.on_hand_after) + ")";
+          await afterSaved(msg);
+        } catch (err) {
+          handleApiError(err, "rError");
+        } finally {
+          state.busy = false;
+          $("rSaveBtn").disabled = false;
+        }
+      });
+
+      $("adjustForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        showBanner("aError", "");
+        var sku = $("aSku").value, wh = $("aWh").value;
+        var nv = parseIntOrNull($("aNew").value);
+        var ref = $("aRef").value.trim();
+        if (!sku || !wh) { showBanner("aError", "กรุณาเลือกสินค้าและคลัง"); return; }
+        if (nv === null) { showBanner("aError", "ยอดใหม่ต้องเป็นจำนวนเต็ม 0 ขึ้นไป"); return; }
+        if (nv > 1000000) { showBanner("aError", "จำนวนมากเกินไป (ไม่เกิน 1,000,000)"); return; }
+        var refErr = checkRef(ref);
+        if (refErr) { showBanner("aError", refErr); return; }
+        var st = await currentStock(sku, wh);
+        if (nv < st.reserved_qty) {
+          showBanner("aError", "ปรับยอดไม่ได้: ยอดใหม่ " + fmt(nv) + " น้อยกว่ายอดที่ถูกจองไว้ " + fmt(st.reserved_qty));
+          return;
+        }
+        if (state.busy) return;
+        state.busy = true;
+        $("aSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/stock/adjust", { method: "POST", body: {
+            sku: sku, warehouse_code: wh, new_on_hand: nv, ref_no: ref, note: $("aNote").value.trim() || null,
+            idempotency_key: state.adjustKey
+          } });
+          closeDialog("adjustDialog");
+          var msg = (data.unchanged || data.already_done) ? data.message
+            : "ปรับยอด " + sku + " " + wh + " สำเร็จ (" + fmt(data.on_hand_before) + " → " + fmt(data.on_hand_after) + ", " + signed(data.qty_change) + ")";
+          await afterSaved(msg);
+        } catch (err) {
+          handleApiError(err, "aError");
+        } finally {
+          state.busy = false;
+          $("aSaveBtn").disabled = false;
+        }
+      });
+
+      // ---------------------------------------------------------- boot
+      (async function boot() {
+        try {
+          var data = await api("/api/admin/me");
+          state.me = data.user;
+          showDash();
+          await loadBase();
+          setTab("inv");
+        } catch (err) {
+          showLogin(err.status === 403 ? err.message : "");
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

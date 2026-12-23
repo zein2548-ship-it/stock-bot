@@ -499,3 +499,385 @@ async def get_web_session_user(token_hash: str) -> dict[str, Any] | None:
         """,
         (token_hash,),
     )
+
+
+# ------------------------------------------------------------------ stock receive (IN) / adjust (ADJUST) / history
+MAX_STOCK_QTY = 1_000_000
+
+
+def _stock_fail(message: str, **extra: Any) -> dict[str, Any]:
+    base = {"success": False, "message": message, "on_hand_before": None, "on_hand_after": None,
+            "available_after": None, "already_done": False, "movement_id": None}
+    base.update(extra)
+    return base
+
+
+def _clean_idem_key(key: str | None) -> str | None:
+    key = (key or "").strip()
+    return key[:128] or None
+
+
+async def _movement_by_key(conn: Any, key: str) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        SELECT m.id, m.movement_type, m.qty_change, m.ref_no, p.sku, w.code AS warehouse_code,
+               COALESCE(i.on_hand_qty, 0) AS on_hand, COALESCE(i.available_qty, 0) AS available
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        JOIN warehouses w ON w.id = m.warehouse_id
+        LEFT JOIN inventory i ON i.product_id = m.product_id AND i.warehouse_id = m.warehouse_id
+        WHERE m.idempotency_key = %s
+        """,
+        (key,),
+    )
+    return await cur.fetchone()
+
+
+def _already_done_result(prev: dict[str, Any], movement_type: str) -> dict[str, Any]:
+    if prev["movement_type"] != movement_type:
+        return _stock_fail("รหัสกันทำซ้ำนี้ถูกใช้กับรายการประเภทอื่นแล้ว", qty_change=None)
+    after = int(prev["on_hand"])
+    change = int(prev["qty_change"])
+    return {
+        "success": True,
+        "message": "รายการนี้ถูกบันทึกไปแล้วก่อนหน้านี้ (ไม่บันทึกซ้ำ)",
+        "on_hand_before": after - change,
+        "on_hand_after": after,
+        "available_after": int(prev["available"]),
+        "already_done": True,
+        "movement_id": int(prev["id"]),
+        "qty_change": change,
+        "sku": prev["sku"],
+        "warehouse_code": prev["warehouse_code"],
+        "ref_no": prev["ref_no"],
+    }
+
+
+async def _lock_inventory(conn: Any, product_id: int, warehouse_id: int) -> tuple[int, int]:
+    """Ensure the inventory row exists, then lock it (SELECT ... FOR UPDATE). Returns (on_hand, reserved)."""
+    await conn.execute(
+        """
+        INSERT INTO inventory (product_id, warehouse_id, on_hand_qty, reserved_qty, incoming_qty)
+        VALUES (%s, %s, 0, 0, 0)
+        ON CONFLICT (product_id, warehouse_id) DO NOTHING
+        """,
+        (product_id, warehouse_id),
+    )
+    cur = await conn.execute(
+        "SELECT on_hand_qty, reserved_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s FOR UPDATE",
+        (product_id, warehouse_id),
+    )
+    row = await cur.fetchone()
+    return int(row["on_hand_qty"]), int(row["reserved_qty"])
+
+
+async def _resolve_stock_target(
+    conn: Any, user_id: int, sku: str, warehouse_code: str, movement_type: str
+) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+    """Check user/permission/product/warehouse. Returns (error_result, target)."""
+    cur = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,))
+    u = await cur.fetchone()
+    if not u:
+        return _stock_fail("ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"), None
+    role = u["role"]
+    if movement_type == "ADJUST":
+        if role != "admin":
+            return _stock_fail("การปรับยอดทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"), None
+    elif role not in ("admin", "warehouse"):
+        return _stock_fail("บัญชีนี้ไม่มีสิทธิ์รับเข้าสต็อก"), None
+
+    cur = await conn.execute(
+        "SELECT id, sku, name, unit FROM products WHERE upper(sku) = upper(%s) AND is_active = TRUE",
+        ((sku or "").strip(),),
+    )
+    product = await cur.fetchone()
+    if not product:
+        return _stock_fail(f"ไม่พบรหัสสินค้า {sku}"), None
+    cur = await conn.execute(
+        "SELECT id, code, name FROM warehouses WHERE upper(code) = upper(%s) AND is_active = TRUE",
+        ((warehouse_code or "").strip(),),
+    )
+    wh = await cur.fetchone()
+    if not wh:
+        return _stock_fail(f"ไม่พบรหัสคลัง {warehouse_code}"), None
+
+    if movement_type == "IN" and role != "admin":
+        cur = await conn.execute(
+            "SELECT can_receive FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
+            (user_id, wh["id"]),
+        )
+        perm = await cur.fetchone()
+        if not perm or not perm["can_receive"]:
+            return _stock_fail(f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{wh['name']} ({wh['code']})"), None
+    return None, {"product": product, "warehouse": wh}
+
+
+async def _apply_stock_change(
+    *,
+    movement_type: str,
+    user_id: int,
+    sku: str,
+    warehouse_code: str,
+    value: int,
+    ref_no: str,
+    note: str | None,
+    idempotency_key: str | None,
+) -> dict[str, Any]:
+    from psycopg.errors import UniqueViolation
+
+    ref_no = (ref_no or "").strip()
+    if not ref_no:
+        return _stock_fail("กรุณาระบุเลขที่เอกสาร (ref_no)", qty_change=None)
+    if len(ref_no) > 64:
+        return _stock_fail("เลขที่เอกสารยาวเกิน 64 ตัวอักษร", qty_change=None)
+    note = (note or "").strip() or None
+    if note and len(note) > 500:
+        note = note[:500]
+    key = _clean_idem_key(idempotency_key)
+
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                err, target = await _resolve_stock_target(conn, user_id, sku, warehouse_code, movement_type)
+                if err:
+                    err["qty_change"] = None
+                    return err
+                product, wh = target["product"], target["warehouse"]
+
+                if key:
+                    prev = await _movement_by_key(conn, key)
+                    if prev:
+                        return _already_done_result(prev, movement_type)
+
+                before, reserved = await _lock_inventory(conn, product["id"], wh["id"])
+
+                # Re-check after acquiring the row lock: a concurrent request with the same key
+                # may have committed while we were waiting for the lock.
+                if key:
+                    prev = await _movement_by_key(conn, key)
+                    if prev:
+                        return _already_done_result(prev, movement_type)
+
+                if movement_type == "IN":
+                    after = before + value
+                    if after > MAX_STOCK_QTY * 10:
+                        return _stock_fail("ยอดคงเหลือหลังรับเข้าสูงเกินกว่าที่ระบบรองรับ", qty_change=None)
+                    change = value
+                    message = "รับเข้าสต็อกเรียบร้อย"
+                else:
+                    after = value
+                    if after < reserved:
+                        return _stock_fail(
+                            f"ปรับยอดไม่ได้: ยอดใหม่ {after} น้อยกว่ายอดที่ถูกจองไว้ {reserved} "
+                            f"(คงเหลือปัจจุบัน {before}) กรุณายกเลิกการจองก่อน หรือระบุยอดใหม่อย่างน้อย {reserved}",
+                            on_hand_before=before, qty_change=None,
+                        )
+                    change = after - before
+                    if change == 0:
+                        return {
+                            "success": True,
+                            "message": "ยอดคงเหลือตรงกับที่ระบุอยู่แล้ว ไม่มีการเปลี่ยนแปลง",
+                            "on_hand_before": before,
+                            "on_hand_after": before,
+                            "available_after": before - reserved,
+                            "already_done": False,
+                            "movement_id": None,
+                            "qty_change": 0,
+                            "unchanged": True,
+                            "sku": product["sku"],
+                            "warehouse_code": wh["code"],
+                            "ref_no": ref_no,
+                        }
+                    if note is None:
+                        note = f"ปรับจาก {before} เป็น {after}"
+                    message = "ปรับยอดสต็อกเรียบร้อย"
+
+                await conn.execute(
+                    "UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() "
+                    "WHERE product_id = %s AND warehouse_id = %s",
+                    (after, product["id"], wh["id"]),
+                )
+                cur = await conn.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        product_id, warehouse_id, movement_type, qty_change,
+                        ref_no, note, created_by, idempotency_key
+                    ) VALUES (%s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (product["id"], wh["id"], movement_type, change, ref_no, note, user_id, key),
+                )
+                mv = await cur.fetchone()
+    except UniqueViolation:
+        # concurrent request with the same idempotency key won the race; ours was rolled back
+        if key:
+            prev = await fetch_one_movement(key)
+            if prev:
+                return _already_done_result(prev, movement_type)
+        return _stock_fail("รายการนี้กำลังถูกประมวลผล กรุณาลองใหม่อีกครั้ง", qty_change=None)
+
+    return {
+        "success": True,
+        "message": message,
+        "on_hand_before": before,
+        "on_hand_after": after,
+        "available_after": after - reserved,
+        "already_done": False,
+        "movement_id": int(mv["id"]),
+        "qty_change": change,
+        "unchanged": False,
+        "sku": product["sku"],
+        "warehouse_code": wh["code"],
+        "ref_no": ref_no,
+    }
+
+
+async def fetch_one_movement(key: str) -> dict[str, Any] | None:
+    async with _get_pool().connection() as conn:
+        return await _movement_by_key(conn, key)
+
+
+async def receive_stock(
+    user_id: int,
+    sku: str,
+    warehouse_code: str,
+    qty: int,
+    ref_no: str,
+    note: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Atomically add qty to on_hand and log an 'IN' movement (idempotent by idempotency_key)."""
+    try:
+        qty = int(qty)
+    except (TypeError, ValueError):
+        return _stock_fail("จำนวนรับเข้าต้องเป็นจำนวนเต็ม", qty_change=None)
+    if qty <= 0:
+        return _stock_fail("จำนวนรับเข้าต้องมากกว่า 0", qty_change=None)
+    if qty > MAX_STOCK_QTY:
+        return _stock_fail("จำนวนมากเกินไป", qty_change=None)
+    return await _apply_stock_change(movement_type="IN", user_id=user_id, sku=sku, warehouse_code=warehouse_code,
+                                     value=qty, ref_no=ref_no, note=note, idempotency_key=idempotency_key)
+
+
+async def adjust_stock(
+    user_id: int,
+    sku: str,
+    warehouse_code: str,
+    new_on_hand: int,
+    ref_no: str,
+    note: str | None = None,
+    idempotency_key: str | None = None,
+) -> dict[str, Any]:
+    """Atomically set on_hand to the counted value and log an 'ADJUST' movement (admin only)."""
+    try:
+        new_on_hand = int(new_on_hand)
+    except (TypeError, ValueError):
+        return _stock_fail("ยอดใหม่ต้องเป็นจำนวนเต็ม", qty_change=None)
+    if new_on_hand < 0:
+        return _stock_fail("ยอดใหม่ต้องไม่ติดลบ", qty_change=None)
+    if new_on_hand > MAX_STOCK_QTY:
+        return _stock_fail("จำนวนมากเกินไป", qty_change=None)
+    return await _apply_stock_change(movement_type="ADJUST", user_id=user_id, sku=sku, warehouse_code=warehouse_code,
+                                     value=new_on_hand, ref_no=ref_no, note=note, idempotency_key=idempotency_key)
+
+
+def _like_pattern(q: str) -> str:
+    return "%" + q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+
+
+def _clamp_limit(limit: int, default: int = 100, maximum: int = 500) -> int:
+    try:
+        limit = int(limit)
+    except (TypeError, ValueError):
+        return default
+    return max(1, min(limit, maximum))
+
+
+async def list_products_for_stock(search: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"limit": _clamp_limit(limit, maximum=1000)}
+    where = "p.is_active"
+    if search and search.strip():
+        where += " AND (p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\' OR p.barcode = %(q)s)"
+        params["like"] = _like_pattern(search.strip())
+        params["q"] = search.strip()
+    return await fetch_all(
+        f"SELECT p.id, p.sku, p.name, p.unit FROM products p WHERE {where} ORDER BY p.sku LIMIT %(limit)s", params
+    )
+
+
+async def list_inventory_items(
+    search: str | None = None, warehouse_code: str | None = None, limit: int = 100
+) -> list[dict[str, Any]]:
+    """Every active product x active warehouse; missing inventory rows show 0."""
+    params: dict[str, Any] = {"limit": _clamp_limit(limit, maximum=2000)}
+    conds = ["p.is_active", "w.is_active"]
+    if search and search.strip():
+        conds.append("(p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\' OR p.barcode = %(q)s)")
+        params["like"] = _like_pattern(search.strip())
+        params["q"] = search.strip()
+    if warehouse_code and warehouse_code.strip():
+        conds.append("upper(w.code) = upper(%(wh)s)")
+        params["wh"] = warehouse_code.strip()
+    return await fetch_all(
+        f"""
+        SELECT p.id AS product_id, p.sku, p.name, p.unit, p.min_stock_level,
+               w.code AS warehouse_code, w.name AS warehouse_name,
+               COALESCE(i.on_hand_qty, 0)   AS on_hand_qty,
+               COALESCE(i.reserved_qty, 0)  AS reserved_qty,
+               COALESCE(i.incoming_qty, 0)  AS incoming_qty,
+               COALESCE(i.available_qty, 0) AS available_qty,
+               (i.id IS NOT NULL) AS has_inventory_row,
+               EXISTS (SELECT 1 FROM product_images pi WHERE pi.product_id = p.id) AS has_image,
+               i.updated_at
+        FROM products p
+        CROSS JOIN warehouses w
+        LEFT JOIN inventory i ON i.product_id = p.id AND i.warehouse_id = w.id
+        WHERE {" AND ".join(conds)}
+        ORDER BY p.sku, w.code
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+
+
+MOVEMENT_TYPES = ("IN", "OUT", "ADJUST", "RESERVE", "RELEASE", "TRANSFER")
+
+
+async def list_stock_movements(
+    search: str | None = None,
+    warehouse_code: str | None = None,
+    movement_type: str | None = None,
+    ref_no: str | None = None,
+    limit: int = 100,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"limit": _clamp_limit(limit, maximum=1000)}
+    conds = ["TRUE"]
+    if search and search.strip():
+        conds.append("(p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\' "
+                     "OR m.ref_no ILIKE %(like)s ESCAPE '\\')")
+        params["like"] = _like_pattern(search.strip())
+    if warehouse_code and warehouse_code.strip():
+        conds.append("upper(w.code) = upper(%(wh)s)")
+        params["wh"] = warehouse_code.strip()
+    if movement_type and movement_type.strip():
+        conds.append("m.movement_type = %(mt)s")
+        params["mt"] = movement_type.strip().upper()
+    if ref_no and ref_no.strip():
+        conds.append("m.ref_no ILIKE %(ref)s ESCAPE '\\'")
+        params["ref"] = _like_pattern(ref_no.strip())
+    return await fetch_all(
+        f"""
+        SELECT m.id, m.created_at, m.movement_type, m.qty_change, m.ref_no, m.note,
+               p.sku, p.name AS product_name, p.unit,
+               w.code AS warehouse_code, w.name AS warehouse_name,
+               u.username, u.full_name
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        JOIN warehouses w ON w.id = m.warehouse_id
+        JOIN users u ON u.id = m.created_by
+        WHERE {" AND ".join(conds)}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
