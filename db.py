@@ -1466,3 +1466,64 @@ async def list_stock_movements_line(
         """,
         tuple(params),
     )
+
+
+async def list_stock_movements_grouped_by_sku(
+    warehouse_ids: list[int] | None = None,
+    per_sku: int = 5,
+    max_skus: int = 12,
+) -> tuple[list[dict[str, Any]], int]:
+    """Latest movements grouped per product for the overall LINE report.
+
+    Each product keeps its own latest per_sku rows (ROW_NUMBER per product), so one busy
+    product cannot crowd the others out. Products are ordered by their latest movement
+    (created_at DESC, id DESC); only the max_skus most recently active products are returned.
+    Returns (rows, total number of products that have movements in scope).
+    warehouse_ids=None means all warehouses; an empty list means no warehouse is allowed.
+    """
+    per_sku = max(1, min(int(per_sku or 5), 10))
+    max_skus = max(1, min(int(max_skus or 12), 12))
+    where = ["TRUE"]
+    params: list[Any] = []
+    if warehouse_ids is not None:
+        if not warehouse_ids:
+            return [], 0
+        where.append("m.warehouse_id = ANY(%s)")
+        params.append(list(warehouse_ids))
+    params.extend([per_sku, max_skus])
+    where_sql = " AND ".join(where)
+    rows = await fetch_all(
+        f"""
+        WITH scoped AS (
+            SELECT m.id, m.product_id, m.movement_type, m.qty_change, m.ref_no, m.note, m.created_at,
+                   p.sku, p.name AS product_name, p.unit,
+                   w.code AS warehouse_code, w.name AS warehouse_name,
+                   u.full_name AS staff_name, u.username AS staff_username
+            FROM stock_movements m
+            JOIN products p ON p.id = m.product_id
+            JOIN warehouses w ON w.id = m.warehouse_id
+            LEFT JOIN users u ON u.id = m.created_by
+            WHERE {where_sql}
+        ),
+        ranked AS (
+            SELECT s.*,
+                   ROW_NUMBER() OVER (PARTITION BY s.product_id ORDER BY s.created_at DESC, s.id DESC) AS rn,
+                   COUNT(*) OVER (PARTITION BY s.product_id) AS sku_total,
+                   FIRST_VALUE(s.created_at) OVER (PARTITION BY s.product_id ORDER BY s.created_at DESC, s.id DESC) AS sku_latest_at,
+                   FIRST_VALUE(s.id) OVER (PARTITION BY s.product_id ORDER BY s.created_at DESC, s.id DESC) AS sku_latest_id
+            FROM scoped s
+        ),
+        sku_ranked AS (
+            SELECT r.*,
+                   DENSE_RANK() OVER (ORDER BY r.sku_latest_at DESC, r.sku_latest_id DESC) AS sku_rank,
+                   COUNT(*) FILTER (WHERE r.rn = 1) OVER () AS total_skus
+            FROM ranked r
+        )
+        SELECT * FROM sku_ranked
+        WHERE rn <= %s AND sku_rank <= %s
+        ORDER BY sku_rank, rn
+        """,
+        tuple(params),
+    )
+    total = int(rows[0]["total_skus"]) if rows else 0
+    return rows, total

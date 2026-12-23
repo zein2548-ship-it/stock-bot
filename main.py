@@ -1912,10 +1912,58 @@ async def report_messages(user: dict[str, Any], line_user_id: str | None, sku: s
         if not product:
             await _log(raw or "[report] " + sku, user, line_user_id, None, "report_not_found")
             return [flex.text_message(f"ไม่พบสินค้า \"{sku}\" 🔍\nลองพิมพ์เช่น  รายงาน 63695  หรือพิมพ์  รายงาน  เพื่อดูทุกสินค้า")]
-    rows = await db.list_stock_movements_line(product_id=int(product["id"]) if product else None,
-                                              warehouse_ids=wh_ids, limit=10)
-    await _log(raw or "[report]", user, line_user_id, int(product["id"]) if product else None, "report")
+    if product is None:
+        return await grouped_report_messages(user, line_user_id, wh_ids, scope, raw)
+    rows = await db.list_stock_movements_line(product_id=int(product["id"]), warehouse_ids=wh_ids, limit=10)
+    await _log(raw or "[report]", user, line_user_id, int(product["id"]), "report")
     return [flex.movement_report_card(rows, product=product, warehouse_scope=scope)]
+
+
+REPORT_GROUP_MAX_BYTES = 28_000  # LINE Flex carousel JSON limit is 50 KB; keep a safe margin
+
+
+async def grouped_report_messages(user: dict[str, Any], line_user_id: str | None, wh_ids: list[int] | None,
+                                  scope: str, raw: str = "") -> list[dict[str, Any]]:
+    """Overall report (no SKU): one carousel bubble per SKU, most recently active SKU first."""
+    import json as _json
+
+    rows, total_skus = await db.list_stock_movements_grouped_by_sku(warehouse_ids=wh_ids, per_sku=5, max_skus=12)
+    await _log(raw or "[report]", user, line_user_id, None, "report")
+    if not rows:
+        return [flex.movement_report_card([], product=None, warehouse_scope=scope)]
+    groups: list[dict[str, Any]] = []
+    by_pid: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        pid = int(r["product_id"])
+        g = by_pid.get(pid)
+        if g is None:
+            g = {"sku": r.get("sku"), "name": r.get("product_name"), "rows": [], "total": int(r.get("sku_total") or 0)}
+            by_pid[pid] = g
+            groups.append(g)
+        g["rows"].append(r)
+    def build(gs: list[dict[str, Any]], compact: int) -> dict[str, Any]:
+        return flex.grouped_movement_report_carousel(gs, warehouse_scope=scope, compact=compact)
+
+    def size(m: dict[str, Any]) -> int:
+        return len(_json.dumps(m, ensure_ascii=False).encode("utf-8"))
+
+    # Keep the payload safely below LINE's Flex size limit: first drop note lines, then use
+    # single-line rows, and only then drop the least recently active SKU bubbles.
+    compact = 0
+    msg = build(groups, compact)
+    while size(msg) > REPORT_GROUP_MAX_BYTES and compact < 1:
+        compact += 1
+        msg = build(groups, compact)
+    while size(msg) > REPORT_GROUP_MAX_BYTES and len(groups) > 1:
+        groups = groups[:-1]
+        msg = build(groups, compact)
+    messages = [msg]
+    shown = len(groups)
+    if total_skus > shown:
+        messages.append(flex.text_message(
+            f"แสดง {shown} SKU ที่มีการเคลื่อนไหวล่าสุด (จากทั้งหมด {total_skus} SKU) "
+            f'พิมพ์ "รายงาน <SKU>" เพื่อดูเฉพาะตัวครับ'))
+    return messages
 
 
 async def handle_report_postback(params: dict[str, list[str]], user: dict[str, Any], line_user_id: str | None,

@@ -828,3 +828,87 @@ def menu_card(
             ],
         }
     return _flex(f"เมนูคำสั่งและสิทธิ์ของ {name}", bubble)
+
+
+REPORT_BUBBLE_ROWS = 5
+REPORT_MAX_BUBBLES = 12
+
+
+def _t(text: str, **kw: Any) -> dict[str, Any]:
+    """Text component without the default wrap flag (smaller JSON for carousel bubbles)."""
+    base: dict[str, Any] = {"type": "text", "text": str(text) if str(text) else "-"}
+    base.update(kw)
+    return base
+
+
+def _movement_row(r: dict[str, Any], compact: int = 0) -> dict[str, Any]:
+    """Compact one-movement block for a per-SKU report bubble.
+
+    Normal mode: a bold movement/qty line plus one detail line
+    (warehouse · ref · staff · Bangkok time, with the note appended).
+    compact >= 1: a single detail line (movement, qty, warehouse, time).
+    """
+    mtype = str(r.get("movement_type") or "")
+    change = int(r.get("qty_change") or 0)
+    unit = r.get("unit") or "ชิ้น"
+    label = MOVEMENT_LABELS.get(mtype, mtype)
+    color = BRAND if change > 0 else (DANGER if change < 0 else DARK)
+    wh = str(r.get("warehouse_name") or r.get("warehouse_code") or "-")
+    when = _bangkok_time(r.get("created_at"))
+    if compact >= 1:
+        return _t(_short_text(f"{label} {_signed_delta(change)} · {when} · {wh}", 60), size="xs", weight="bold",
+                  color=color, wrap=True, margin="sm")
+    parts = [_short_text(wh, 24)]
+    if r.get("ref_no"):
+        parts.append("เอกสาร " + _short_text(r["ref_no"], 20))
+    staff = r.get("staff_name") or r.get("staff_username")
+    if staff:
+        parts.append("โดย " + _short_text(staff, 16))
+    parts.append(when)
+    detail = " · ".join(parts)
+    if r.get("note"):
+        detail += " · 📝 " + _short_text(r["note"], 30)
+    return {"type": "box", "layout": "vertical", "margin": "sm", "contents": [
+        _t(f"{label}  {_signed_delta(change)} {_short_text(unit, 10)}", size="sm", weight="bold", color=color),
+        _t(_short_text(detail, 110), size="xs", color=MUTED, wrap=True),
+    ]}
+
+
+def grouped_movement_report_carousel(groups: list[dict[str, Any]], *, warehouse_scope: str,
+                                     compact: int = 0) -> dict[str, Any]:
+    """Swipeable carousel: one bubble per SKU.
+
+    groups: [{"sku", "name", "rows": [...latest first...], "total": int}] ordered by latest movement DESC.
+    """
+    bubbles: list[dict[str, Any]] = []
+    for g in groups[:REPORT_MAX_BUBBLES]:
+        sku = str(g.get("sku") or "-")
+        rows = list(g.get("rows") or [])[:REPORT_BUBBLE_ROWS]
+        total = int(g.get("total") or len(rows))
+        badge = f"แสดง {len(rows)} จาก {total} รายการ" if total > len(rows) else f"{len(rows)} รายการล่าสุด"
+        body: list[dict[str, Any]] = [
+            _t(_short_text(sku, 64), weight="bold", size="lg", color=DARK, margin="xs", wrap=True),
+            _t(_short_text(g.get("name") or "-", 50), size="sm", margin="xs", wrap=True),
+            _t(f"คลัง: {_short_text(warehouse_scope, 60)} · {badge}", size="xs", color=MUTED, wrap=True),
+            {"type": "separator", "margin": "md"},
+        ]
+        if not rows:
+            body.append(_txt("ยังไม่มีประวัติเข้า-ออก", size="sm", color=MUTED, margin="md"))
+        body += [_movement_row(r, compact) for r in rows]
+        bubbles.append({
+            "type": "bubble",
+            "size": "mega",
+            "body": {"type": "box", "layout": "vertical", "contents": body},
+            "footer": {
+                "type": "box", "layout": "vertical", "spacing": "sm",
+                "contents": [
+                    {"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "message", "label": "ดูประวัติเพิ่ม (10)", "text": f"รายงาน {sku}"[:300]}},
+                    {"type": "button", "height": "sm",
+                     "action": {"type": "message", "label": "เช็กสต็อก", "text": sku[:300]}},
+                ],
+            },
+        })
+    contents: dict[str, Any] = ({"type": "carousel", "contents": bubbles} if len(bubbles) > 1
+                                else bubbles[0])
+    return _flex(f"รายงานเข้า-ออกแยกตาม SKU ({len(bubbles)} SKU) เลื่อนดูได้", contents)
