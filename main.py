@@ -1,6 +1,8 @@
 """FastAPI application: LINE webhook + LIFF login API + web admin user management."""
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import re
@@ -8,6 +10,7 @@ import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
+from decimal import Decimal, InvalidOperation
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
@@ -15,7 +18,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
 from pydantic import BaseModel, Field
 
-from app import db, flex
+from app import db, flex, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineClient
 from app.parser import parse_message, validate_ref_no
@@ -270,7 +273,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user = await require_admin(request)
         return JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
-                                  "full_name": user["full_name"], "role": user["role"]}},
+                                  "full_name": user["full_name"], "role": user["role"]},
+             "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -411,6 +415,150 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rows = await db.list_stock_movements(search, warehouse_code, movement_type, ref_no, limit)
         return JSONResponse({"ok": True, "movements": [_movement_item(r) for r in rows]},
                             headers={"Cache-Control": "no-store"})
+
+
+    # ---------------------------------------------------------- web admin: product master + photos
+    @app.get("/admin/products", response_class=HTMLResponse)
+    async def admin_products_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-products.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PRODUCTS_PAGE_HEADERS)
+
+    @app.get("/api/admin/categories")
+    async def admin_categories(request: Request) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_categories()
+        return JSONResponse({"ok": True, "categories": [
+            {"id": c["id"], "name": c["name"], "product_count": int(c.get("product_count") or 0)} for c in rows
+        ]}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/categories")
+    async def admin_create_category(payload: AdminCategoryRequest, request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        name = _clean_text(payload.name, "ชื่อหมวดหมู่", 150, required=True) or ""
+        cat = await db.create_category(name)
+        return JSONResponse({"ok": True, "category": {"id": cat["id"], "name": cat["name"]},
+                             "created": bool(cat.get("created"))},
+                            status_code=201 if cat.get("created") else 200, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/catalog")
+    async def admin_catalog_list(request: Request, search: str | None = None, category_id: int | None = None,
+                                 missing_image: bool = False, include_inactive: bool = True,
+                                 limit: int = 500) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        await require_admin(request)
+        rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
+        counts = await db.count_products_admin()
+        return JSONResponse({"ok": True, "products": [_catalog_item(p) for p in rows], "counts": counts,
+                             "storageUploadEnabled": s.storage_upload_enabled, "maxUploadMb": s.max_upload_mb},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/catalog/{product_id}")
+    async def admin_catalog_get(product_id: int, request: Request) -> JSONResponse:
+        await require_admin(request)
+        product = await db.get_product_admin(product_id)
+        if not product:
+            raise _admin_error(404, "ไม่พบสินค้านี้")
+        return _catalog_response(product)
+
+    @app.post("/api/admin/catalog")
+    async def admin_catalog_create(payload: AdminProductRequest, request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        fields = _product_fields(payload)
+        try:
+            product = await db.create_product(**fields)
+        except db.CatalogError as exc:
+            raise _catalog_error(exc) from exc
+        return _catalog_response(product, 201)
+
+    @app.put("/api/admin/catalog/{product_id}")
+    async def admin_catalog_update(product_id: int, payload: AdminProductRequest, request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        fields = _product_fields(payload)
+        try:
+            product = await db.update_product(product_id, **fields)
+        except db.CatalogError as exc:
+            raise _catalog_error(exc) from exc
+        return _catalog_response(product)
+
+    @app.post("/api/admin/catalog/{product_id}/images/upload")
+    async def admin_catalog_upload_image(product_id: int, payload: AdminImageUploadRequest,
+                                         request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        await require_admin(request)
+        _check_admin_csrf(request)
+        if not s.storage_upload_enabled:
+            raise _admin_error(503, STORAGE_NOT_CONFIGURED_MSG)
+        product = await db.get_product_admin(product_id)
+        if not product:
+            raise _admin_error(404, "ไม่พบสินค้านี้")
+        max_bytes = s.max_upload_bytes
+        if len(payload.data_base64) > (max_bytes * 4) // 3 + 1024:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        data = _decode_base64_image(payload.data_base64)
+        if not data:
+            raise _admin_error(400, "ไม่พบข้อมูลรูป")
+        if len(data) > max_bytes:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        if storage.detect_image_type(data) is None:
+            raise _admin_error(400, "ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+        alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
+        try:
+            url = await storage.upload_product_image(s, product["sku"], data)
+        except storage.StorageError as exc:
+            raise _admin_error(502, exc.message) from exc
+        try:
+            added = await db.add_product_image(product_id, url, alt_text, bool(payload.is_primary))
+        except db.CatalogError as exc:
+            await storage.delete_product_image_if_owned(s, url)
+            raise _catalog_error(exc) from exc
+        except Exception:
+            await storage.delete_product_image_if_owned(s, url)
+            raise
+        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
+
+    @app.post("/api/admin/catalog/{product_id}/images")
+    async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
+                                          request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        url = _validate_https_url(payload.image_url)
+        alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
+        try:
+            added = await db.add_product_image(product_id, url, alt_text, bool(payload.is_primary))
+        except db.CatalogError as exc:
+            raise _catalog_error(exc) from exc
+        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
+
+    @app.post("/api/admin/catalog/{product_id}/images/{image_id}/primary")
+    async def admin_catalog_set_primary(product_id: int, image_id: int, request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            product = await db.set_primary_product_image(product_id, image_id)
+        except db.CatalogError as exc:
+            raise _catalog_error(exc) from exc
+        if product is None:
+            raise _admin_error(404, "ไม่พบรูปนี้ของสินค้า")
+        return _catalog_response(product)
+
+    @app.delete("/api/admin/catalog/{product_id}/images/{image_id}")
+    async def admin_catalog_delete_image(product_id: int, image_id: int, request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        await require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            deleted = await db.delete_product_image(product_id, image_id)
+        except db.CatalogError as exc:
+            raise _catalog_error(exc) from exc
+        if deleted is None:
+            raise _admin_error(404, "ไม่พบรูปนี้ของสินค้า")
+        await storage.delete_product_image_if_owned(s, deleted["image_url"])
+        if deleted.get("thumbnail_url") and deleted["thumbnail_url"] != deleted["image_url"]:
+            await storage.delete_product_image_if_owned(s, deleted["thumbnail_url"])
+        return _catalog_response(deleted["product"])
 
     return app
 
@@ -649,6 +797,142 @@ def _stock_result_response(result: dict[str, Any], key: str) -> JSONResponse:
         "idempotency_key": key,
     }
     return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+
+# ------------------------------------------------------------------ web admin: product master + photos
+ADMIN_PRODUCTS_PAGE_HEADERS = {
+    **ADMIN_PAGE_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' https: data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'self'"
+    ),
+}
+STORAGE_NOT_CONFIGURED_MSG = (
+    "ยังไม่ได้ตั้งค่าอัปโหลดรูปจากเครื่อง: กรุณาเพิ่ม SUPABASE_URL และ SUPABASE_SERVICE_ROLE_KEY "
+    "ใน Environment ของ Render ก่อน (ระหว่างนี้ใช้วิธีวางลิงก์รูป https:// ได้)"
+)
+SKU_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,64}$")
+
+
+def _catalog_error(exc: db.CatalogError) -> HTTPException:
+    status = {"duplicate_sku": 409, "duplicate_barcode": 409, "not_found": 404}.get(exc.code, 400)
+    return _admin_error(status, exc.message)
+
+
+def _clean_text(v: Any, label: str, max_len: int, required: bool = False) -> str | None:
+    s = "" if v is None else str(v)
+    s = "".join(ch for ch in s if ch in "\n\t" or ord(ch) >= 32).strip()
+    if required and not s:
+        raise _admin_error(400, f"กรุณากรอก{label}")
+    if len(s) > max_len:
+        raise _admin_error(400, f"{label}ยาวเกิน {max_len} ตัวอักษร")
+    return s or None
+
+
+def _validate_sku(v: Any) -> str:
+    sku = str(v or "").strip()
+    if not sku:
+        raise _admin_error(400, "กรุณากรอกรหัสสินค้า (SKU)")
+    if not SKU_RE.match(sku):
+        raise _admin_error(400, "รหัสสินค้า (SKU) ต้องยาวไม่เกิน 64 ตัว และไม่มีช่องว่าง")
+    return sku
+
+
+def _validate_price(v: Any) -> Decimal:
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return Decimal("0")
+    if isinstance(v, bool):
+        raise _admin_error(400, "ราคาขายต้องเป็นตัวเลข")
+    try:
+        d = Decimal(str(v).strip().replace(",", ""))
+    except (InvalidOperation, ValueError):
+        raise _admin_error(400, "ราคาขายต้องเป็นตัวเลข") from None
+    if not d.is_finite() or d < 0:
+        raise _admin_error(400, "ราคาขายต้องไม่ติดลบ")
+    if d > Decimal("9999999999.99"):
+        raise _admin_error(400, "ราคาขายสูงเกินไป")
+    return d.quantize(Decimal("0.01"))
+
+
+def _validate_category_id(v: Any) -> int | None:
+    if v is None or v == "":
+        return None
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        raise _admin_error(400, "หมวดหมู่ไม่ถูกต้อง") from None
+    return n if n > 0 else None
+
+
+def _validate_https_url(v: Any) -> str:
+    url = str(v or "").strip()
+    if not url.lower().startswith("https://") or len(url) > 2000 or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        raise _admin_error(400, "ลิงก์รูปต้องขึ้นต้นด้วย https:// และไม่มีช่องว่าง")
+    parsed = urlparse(url)
+    if not parsed.netloc:
+        raise _admin_error(400, "ลิงก์รูปไม่ถูกต้อง")
+    return url
+
+
+def _product_fields(payload: Any) -> dict[str, Any]:
+    return {
+        "sku": _validate_sku(payload.sku),
+        "name": _clean_text(payload.name, "ชื่อสินค้า", 255, required=True),
+        "barcode": _clean_text(payload.barcode, "บาร์โค้ด", 64),
+        "brand": _clean_text(payload.brand, "แบรนด์", 120),
+        "category_id": _validate_category_id(payload.category_id),
+        "unit": _clean_text(payload.unit, "หน่วยนับ", 32) or "ชิ้น",
+        "sale_price": _validate_price(payload.sale_price),
+        "min_stock_level": _validate_int(payload.min_stock_level if payload.min_stock_level is not None else 0,
+                                         "จุดแจ้งเตือนสต็อกต่ำ", minimum=0),
+        "search_keywords": _clean_text(payload.search_keywords, "คำค้นหาเพิ่มเติม", 2000) or "",
+        "is_active": bool(payload.is_active),
+    }
+
+
+def _num(v: Any) -> float | None:
+    return float(v) if v is not None else None
+
+
+def _image_item(r: dict[str, Any]) -> dict[str, Any]:
+    return {"id": r["id"], "image_url": r["image_url"], "thumbnail_url": r.get("thumbnail_url"),
+            "alt_text": r.get("alt_text"), "is_primary": bool(r["is_primary"]),
+            "sort_order": r.get("sort_order"), "created_at": _iso(r.get("created_at"))}
+
+
+def _catalog_item(p: dict[str, Any]) -> dict[str, Any]:
+    out = {
+        "id": p["id"], "sku": p["sku"], "barcode": p.get("barcode"), "name": p["name"], "brand": p.get("brand"),
+        "search_keywords": p.get("search_keywords") or "", "category_id": p.get("category_id"),
+        "category_name": p.get("category_name"), "unit": p.get("unit"), "sale_price": _num(p.get("sale_price")),
+        "min_stock_level": p.get("min_stock_level"), "is_active": bool(p["is_active"]),
+        "image_count": int(p.get("image_count") or 0), "primary_image_url": p.get("primary_image_url"),
+        "total_on_hand": int(p.get("total_on_hand") or 0),
+        "created_at": _iso(p.get("created_at")), "updated_at": _iso(p.get("updated_at")),
+    }
+    if "images" in p:
+        out["images"] = [_image_item(i) for i in p["images"]]
+    return out
+
+
+def _catalog_response(product: dict[str, Any] | None, status: int = 200, **extra: Any) -> JSONResponse:
+    return JSONResponse({"ok": True, "product": _catalog_item(product) if product else None, **extra},
+                        status_code=status, headers={"Cache-Control": "no-store"})
+
+
+def _decode_base64_image(v: Any) -> bytes:
+    s = str(v or "").strip()
+    if s.startswith("data:"):
+        comma = s.find(",")
+        if comma == -1 or ";base64" not in s[:comma]:
+            raise _admin_error(400, "ข้อมูลรูปไม่ถูกต้อง")
+        s = s[comma + 1:]
+    s = "".join(s.split())
+    try:
+        return base64.b64decode(s, validate=True)
+    except (binascii.Error, ValueError):
+        raise _admin_error(400, "ข้อมูลรูปไม่ถูกต้อง (base64)") from None
 
 
 # ------------------------------------------------------------------ bot logic
@@ -1048,6 +1332,37 @@ class AdminAdjustRequest(BaseModel):
     ref_no: str | None = Field(default=None, max_length=300)
     note: str | None = Field(default=None, max_length=2000)
     idempotency_key: str | None = Field(default=None, max_length=300)
+
+
+
+class AdminCategoryRequest(BaseModel):
+    name: str = Field(default="", max_length=300)
+
+
+class AdminProductRequest(BaseModel):
+    sku: str = Field(default="", max_length=128)
+    name: str = Field(default="", max_length=500)
+    barcode: str | None = Field(default=None, max_length=128)
+    brand: str | None = Field(default=None, max_length=300)
+    category_id: Any = None
+    unit: str | None = Field(default=None, max_length=64)
+    sale_price: Any = None
+    min_stock_level: Any = 0
+    search_keywords: str | None = Field(default=None, max_length=4000)
+    is_active: bool = True
+
+
+class AdminImageUrlRequest(BaseModel):
+    image_url: str = Field(default="", max_length=4000)
+    alt_text: str | None = Field(default=None, max_length=500)
+    is_primary: bool = False
+
+
+class AdminImageUploadRequest(BaseModel):
+    filename: str | None = Field(default=None, max_length=300)
+    data_base64: str = Field(default="")
+    alt_text: str | None = Field(default=None, max_length=500)
+    is_primary: bool = False
 
 
 app = create_app()

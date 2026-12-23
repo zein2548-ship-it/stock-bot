@@ -1,0 +1,920 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>สินค้า &amp; รูป | ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --blue: #2563eb; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
+           background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--green-dark); }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    textarea { resize: vertical; min-height: 60px; }
+    input:focus, select:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 6px; }
+    .req { color: var(--danger); }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent;
+                 color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .notice { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin: 10px 0; }
+    .note-ok { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin: 10px 0 0; }
+
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted);
+                  text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    .adminnav a:hover { color: var(--dark); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; padding-bottom: 90px; }
+
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .pill { background: #fff; border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; font-size: 14px; color: var(--dark); }
+    .pill b { margin-left: 6px; }
+    .pill.warn b { color: #b45309; }
+    .pill.off b { color: var(--danger); }
+    .pill.toggle { cursor: pointer; }
+    .pill.toggle.active { background: #fef3c7; border-color: #f59e0b; color: #92400e; font-weight: 700; }
+
+    .toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; align-items: center; }
+    .toolbar input, .toolbar select { flex: 1 1 160px; width: auto; }
+    .toolbar .btn { white-space: nowrap; }
+
+    .thumb { width: 56px; height: 56px; border-radius: 10px; object-fit: cover; background: #f3f4f6; border: 1px solid var(--border); display: block; }
+    .thumb.ph { display: flex; align-items: center; justify-content: center; color: #9ca3af; font-size: 11px; text-align: center; }
+
+    .table-wrap { background: #fff; border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+    th { background: #f9fafb; font-size: 13px; color: var(--muted); white-space: nowrap; }
+    td.num, th.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+    tr:last-child td { border-bottom: 0; }
+    tr.inactive td { color: var(--muted); }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .empty { text-align: center; color: var(--muted); padding: 28px 12px; }
+    .cards { display: none; gap: 10px; }
+    .pcard { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 12px; display: flex; gap: 12px; }
+    .pcard.inactive { background: #fafafa; }
+    .pcard .thumb { width: 76px; height: 76px; flex: 0 0 76px; }
+    .pcard-body { flex: 1 1 auto; min-width: 0; }
+    .sku { font-weight: 700; font-size: 15px; word-break: break-all; }
+    .pname { font-size: 14px; word-break: break-word; }
+    .meta { color: var(--muted); font-size: 13px; margin-top: 2px; }
+    .pcard .actions { margin-top: 8px; }
+
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .badge.on { background: #dcfce7; color: #166534; }
+    .badge.off { background: #fee2e2; color: #991b1b; }
+    .badge.noimg { background: #fef3c7; color: #92400e; }
+    .badge.primary { background: var(--green); color: #fff; }
+
+    .fab { position: fixed; right: 16px; bottom: 18px; z-index: 20; box-shadow: 0 8px 20px rgba(6,199,85,.35); padding: 14px 18px; border-radius: 999px; font-size: 15px; }
+
+    dialog { border: 0; border-radius: 16px; padding: 0; width: calc(100% - 24px); max-width: 520px; box-shadow: 0 16px 40px rgba(0,0,0,.2); color: var(--dark); }
+    dialog::backdrop { background: rgba(17,24,39,.5); }
+    .modal-body { padding: 20px 18px 18px; max-height: 88vh; overflow-y: auto; }
+    .modal-body h2 { margin: 0 0 6px; font-size: 19px; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
+    .form-error { margin-top: 12px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .inline { display: flex; gap: 6px; }
+    .inline select { flex: 1 1 auto; width: auto; }
+    .switch { display: flex; align-items: center; gap: 8px; margin-top: 14px; font-weight: 600; font-size: 14px; }
+    .switch input { width: 20px; height: 20px; accent-color: var(--green); }
+
+    .gallery { display: grid; grid-template-columns: repeat(auto-fill, minmax(130px, 1fr)); gap: 10px; margin: 10px 0; }
+    .gitem { border: 1px solid var(--border); border-radius: 12px; padding: 8px; background: #fff; position: relative; }
+    .gitem.is-primary { border-color: var(--green); box-shadow: 0 0 0 2px rgba(6,199,85,.2); }
+    .gitem img { width: 100%; aspect-ratio: 1 / 1; object-fit: cover; border-radius: 8px; background: #f3f4f6; display: block; }
+    .gitem .badge.primary { position: absolute; top: 14px; left: 14px; }
+    .gitem .actions { margin-top: 6px; }
+    .gitem .alt { font-size: 12px; color: var(--muted); margin-top: 4px; word-break: break-word; }
+    .photo-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-top: 12px; }
+    .photo-actions .btn { padding: 14px 10px; font-size: 15px; }
+    .uploads { margin-top: 10px; display: grid; gap: 6px; }
+    .uitem { display: flex; gap: 10px; align-items: center; border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; font-size: 13px; }
+    .uitem img { width: 44px; height: 44px; object-fit: cover; border-radius: 8px; background: #f3f4f6; }
+    .uitem .st { margin-left: auto; white-space: nowrap; }
+    .uitem .st.ok { color: var(--green-dark); font-weight: 700; }
+    .uitem .st.err { color: var(--danger); font-weight: 700; }
+    details.urlbox { margin-top: 14px; border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; background: #fafafa; }
+    details.urlbox summary { cursor: pointer; font-weight: 700; font-size: 14px; }
+
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 80px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+
+    @media (max-width: 820px) {
+      .table-wrap { display: none; }
+      .cards { display: grid; }
+      .topbar h1 { font-size: 16px; flex-basis: 100%; }
+      .toolbar .add-desktop { display: none; }
+    }
+    @media (min-width: 821px) { .fab { display: none; } }
+  </style>
+</head>
+<body>
+  <!-- ======================= LOGIN ======================= -->
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>🏷️ สินค้า &amp; รูป</h1>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชีผู้ดูแลระบบ (admin)</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" autocomplete="on" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ======================= DASHBOARD ======================= -->
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🏷️ สินค้า &amp; รูป</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" class="active" aria-current="page">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users">👥 ผู้ใช้</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="storageNotice" class="notice" hidden>
+        📷 การถ่ายรูป/อัปโหลดจากมือถือยังไม่เปิดใช้งาน: ต้องเพิ่ม <b>SUPABASE_URL</b> และ <b>SUPABASE_SERVICE_ROLE_KEY</b> ในหน้า Environment ของ Render ก่อน
+        · ระหว่างนี้ใช้วิธี <b>วางลิงก์รูป https://</b> ในหน้าจัดการรูปได้ทันที
+      </div>
+      <div class="pills">
+        <span class="pill">สินค้าทั้งหมด<b id="countAll">0</b></span>
+        <button id="missingPill" type="button" class="pill warn toggle" aria-pressed="false">📷 ยังไม่มีรูป<b id="countMissing">0</b></button>
+        <span class="pill off">ปิดใช้งาน<b id="countOff">0</b></span>
+      </div>
+      <div class="toolbar">
+        <input id="searchBox" type="search" placeholder="ค้นหา SKU / ชื่อ / บาร์โค้ด / แบรนด์" aria-label="ค้นหาสินค้า" />
+        <select id="catFilter" aria-label="กรองตามหมวดหมู่"><option value="">ทุกหมวดหมู่</option></select>
+        <button id="addBtn" type="button" class="btn primary add-desktop">+ เพิ่มสินค้าใหม่</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>รูป</th><th>SKU</th><th>สินค้า</th><th>หมวดหมู่</th><th class="num">ราคาขาย</th>
+              <th class="num">สต็อกรวม</th><th>สถานะ</th><th>จัดการ</th>
+            </tr>
+          </thead>
+          <tbody id="prodRows"></tbody>
+        </table>
+        <div id="tableEmpty" class="empty" hidden>ไม่พบสินค้า</div>
+      </div>
+      <div id="prodCards" class="cards"></div>
+      <div id="cardsEmpty" class="empty" hidden>ไม่พบสินค้า</div>
+    </main>
+    <button id="fabAdd" type="button" class="btn primary fab">+ เพิ่มสินค้าใหม่</button>
+  </section>
+
+  <!-- ======================= ADD / EDIT PRODUCT ======================= -->
+  <dialog id="productDialog" aria-labelledby="productDialogTitle">
+    <form id="productForm" class="modal-body" novalidate>
+      <h2 id="productDialogTitle">เพิ่มสินค้าใหม่</h2>
+      <div id="createHint" class="note-ok">บันทึกข้อมูลก่อนได้ แล้วค่อยกดถ่ายรูป/อัปโหลดทีหลังครับ</div>
+
+      <div class="grid2">
+        <div>
+          <label for="pSku">รหัสสินค้า (SKU) <span class="req">*</span></label>
+          <input id="pSku" type="text" maxlength="64" autocapitalize="characters" autocomplete="off" />
+        </div>
+        <div>
+          <label for="pBarcode">บาร์โค้ด</label>
+          <input id="pBarcode" type="text" maxlength="64" inputmode="numeric" autocomplete="off" />
+        </div>
+      </div>
+      <label for="pName">ชื่อสินค้า <span class="req">*</span></label>
+      <input id="pName" type="text" maxlength="255" />
+      <div class="grid2">
+        <div>
+          <label for="pBrand">แบรนด์</label>
+          <input id="pBrand" type="text" maxlength="120" />
+        </div>
+        <div>
+          <label for="pUnit">หน่วยนับ</label>
+          <input id="pUnit" type="text" maxlength="32" placeholder="ชิ้น" />
+        </div>
+      </div>
+      <label for="pCategory">หมวดหมู่</label>
+      <div class="inline">
+        <select id="pCategory"><option value="">— ไม่ระบุ —</option></select>
+        <button id="newCatBtn" type="button" class="btn small blue">+ เพิ่มหมวด</button>
+      </div>
+      <div id="newCatBox" class="inline" hidden style="margin-top:8px">
+        <input id="newCatName" type="text" maxlength="150" placeholder="ชื่อหมวดหมู่ใหม่" />
+        <button id="newCatSave" type="button" class="btn small primary">บันทึกหมวด</button>
+      </div>
+      <div class="grid2">
+        <div>
+          <label for="pPrice">ราคาขาย (บาท)</label>
+          <input id="pPrice" type="number" inputmode="decimal" min="0" step="0.01" placeholder="0.00" />
+        </div>
+        <div>
+          <label for="pMin">จุดแจ้งเตือนสต็อกต่ำ</label>
+          <input id="pMin" type="number" inputmode="numeric" min="0" step="1" placeholder="0" />
+        </div>
+      </div>
+      <label for="pKeywords">คำค้นหาเพิ่มเติม (คีย์เวิร์ด)</label>
+      <textarea id="pKeywords" maxlength="2000" placeholder="เช่น น้ำเปล่า water bottle (ช่วยให้ค้นหาใน LINE เจอง่ายขึ้น)"></textarea>
+      <label class="switch"><input id="pActive" type="checkbox" checked /> เปิดใช้งาน</label>
+
+      <div id="productFormError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="productDialog">ยกเลิก</button>
+        <button id="productSaveBtn" type="submit" class="btn primary">บันทึก</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= PHOTO MANAGER ======================= -->
+  <dialog id="photoDialog" aria-labelledby="photoTitle">
+    <div class="modal-body">
+      <h2 id="photoTitle">📷 จัดการรูปสินค้า</h2>
+      <p id="photoSub" class="hint"></p>
+      <div id="photoSavedNotice" class="note-ok" hidden>✅ บันทึกสินค้าแล้ว เพิ่มรูปได้เลย หรือปิดหน้านี้แล้วค่อยเพิ่มทีหลังก็ได้ครับ</div>
+
+      <div id="gallery" class="gallery"></div>
+      <div id="galleryEmpty" class="empty" hidden>ยังไม่มีรูปสินค้านี้</div>
+
+      <div id="storageOffNotice" class="notice" hidden>
+        📷 การถ่ายรูป/อัปโหลดจากมือถือยังไม่เปิดใช้งาน: ต้องเพิ่ม <b>SUPABASE_URL</b> และ <b>SUPABASE_SERVICE_ROLE_KEY</b> ในหน้า Environment ของ Render ก่อน
+        · ระหว่างนี้ใช้ <b>วางลิงก์รูป https://</b> ด้านล่างได้ทันที
+      </div>
+
+      <div id="uploadButtons" class="photo-actions">
+        <button id="cameraBtn" type="button" class="btn primary">📸 ถ่ายรูป</button>
+        <button id="galleryBtn" type="button" class="btn blue">🖼️ เลือกจากอัลบั้ม</button>
+      </div>
+      <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
+      <input id="galleryInput" type="file" accept="image/*" multiple hidden />
+      <p id="uploadHint" class="hint">รูปจะถูกย่ออัตโนมัติ (ด้านยาวสุดไม่เกิน 1280px) เพื่ออัปโหลดเร็วผ่านเน็ตมือถือ</p>
+      <div id="uploadList" class="uploads"></div>
+
+      <details class="urlbox" id="urlBox">
+        <summary>🔗 วางลิงก์รูป https://</summary>
+        <label for="urlInput">ลิงก์รูป (ต้องขึ้นต้นด้วย https://)</label>
+        <input id="urlInput" type="url" inputmode="url" placeholder="https://..." autocomplete="off" />
+        <label for="urlAlt">คำอธิบายรูป (ไม่บังคับ)</label>
+        <input id="urlAlt" type="text" maxlength="255" />
+        <div class="modal-actions">
+          <button id="urlAddBtn" type="button" class="btn primary">เพิ่มรูปจากลิงก์</button>
+        </div>
+      </details>
+
+      <div id="photoError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="photoDialog">ปิด</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- ======================= CONFIRM DELETE ======================= -->
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <div class="modal-body">
+      <h2 id="confirmTitle">ลบรูปนี้?</h2>
+      <p id="confirmText">รูปจะถูกลบออกจากสินค้านี้</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="confirmDialog">ยกเลิก</button>
+        <button id="confirmOk" type="button" class="btn danger">ลบรูป</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var MAX_SIDE = 1280;
+      var JPEG_QUALITY = 0.82;
+
+      var state = {
+        me: null, products: [], categories: [], counts: {}, storageEnabled: false, maxUploadMb: 5,
+        missingOnly: false, editingId: null, photoProduct: null, searchTimer: null, pendingDelete: null, uploading: false
+      };
+
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined && text !== null) e.textContent = String(text);
+        return e;
+      }
+      function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+      function safeImgUrl(u) {
+        if (!u) return null;
+        u = String(u);
+        return /^https:\/\//i.test(u) ? u : null;
+      }
+      function fmtMoney(n) {
+        if (n === null || n === undefined) return "-";
+        try { return Number(n).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); } catch (e) { return String(n); }
+      }
+      function fmtInt(n) { try { return Number(n || 0).toLocaleString("th-TH"); } catch (e) { return String(n); } }
+
+      // ---------------------------------------------------------- API
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(opts.body);
+        }
+        var res;
+        try {
+          res = await fetch(path, init);
+        } catch (e) {
+          var netErr = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ");
+          netErr.status = 0;
+          throw netErr;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var detail = data && data.detail;
+          if (Array.isArray(detail)) detail = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(detail || ("เกิดข้อผิดพลาด (" + res.status + ")"));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+      function qs(params) {
+        var p = new URLSearchParams();
+        Object.keys(params).forEach(function (k) {
+          var v = params[k];
+          if (v !== undefined && v !== null && String(v).trim() !== "") p.set(k, String(v).trim());
+        });
+        var s = p.toString();
+        return s ? "?" + s : "";
+      }
+
+      function toast(text, kind) {
+        var t = el("div", "toast " + (kind === "err" ? "err" : "ok"), text);
+        $("toasts").appendChild(t);
+        setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 4000);
+      }
+      function showBanner(id, text) {
+        var b = $(id);
+        b.textContent = text || "";
+        b.hidden = !text;
+      }
+
+      // ---------------------------------------------------------- views
+      function showLogin(message) {
+        state.me = null;
+        $("dashView").hidden = true;
+        $("loginView").hidden = false;
+        showBanner("loginError", message || "");
+        $("loginPassword").value = "";
+        setTimeout(function () { $("loginUsername").focus(); }, 0);
+      }
+      function showDash() {
+        $("loginView").hidden = true;
+        $("dashView").hidden = false;
+        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+      }
+      function handleApiError(err, bannerId) {
+        if (err.status === 401 && state.me) {
+          closeAllDialogs();
+          showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+          return;
+        }
+        if (bannerId) showBanner(bannerId, err.message);
+        else toast(err.message, "err");
+      }
+
+      // ---------------------------------------------------------- data
+      function fillCategorySelect(sel, includeAll) {
+        var current = sel.value;
+        clear(sel);
+        var first = el("option", "", includeAll ? "ทุกหมวดหมู่" : "— ไม่ระบุ —");
+        first.value = "";
+        sel.appendChild(first);
+        state.categories.forEach(function (c) {
+          var o = el("option", "", c.name);
+          o.value = String(c.id);
+          sel.appendChild(o);
+        });
+        sel.value = current;
+        if (sel.selectedIndex === -1) sel.value = "";
+      }
+
+      async function loadCategories() {
+        var data = await api("/api/admin/categories");
+        state.categories = data.categories || [];
+        fillCategorySelect($("catFilter"), true);
+        fillCategorySelect($("pCategory"), false);
+      }
+
+      async function loadProducts() {
+        var data = await api("/api/admin/catalog" + qs({
+          search: $("searchBox").value, category_id: $("catFilter").value,
+          missing_image: state.missingOnly ? "true" : "", limit: 1000
+        }));
+        state.products = data.products || [];
+        state.counts = data.counts || {};
+        state.storageEnabled = !!data.storageUploadEnabled;
+        state.maxUploadMb = data.maxUploadMb || 5;
+        $("storageNotice").hidden = state.storageEnabled;
+        render();
+      }
+
+      function thumbNode(p, cls) {
+        var url = safeImgUrl(p.primary_image_url);
+        if (!url) return el("div", "thumb ph" + (cls ? " " + cls : ""), "ไม่มีรูป");
+        var img = document.createElement("img");
+        img.className = "thumb" + (cls ? " " + cls : "");
+        img.loading = "lazy";
+        img.alt = p.name || p.sku;
+        img.referrerPolicy = "no-referrer";
+        img.addEventListener("error", function () {
+          var ph = el("div", "thumb ph", "โหลดรูปไม่ได้");
+          if (img.parentNode) img.parentNode.replaceChild(ph, img);
+        });
+        img.src = url;
+        return img;
+      }
+
+      function actionButtons(p) {
+        var box = el("div", "actions");
+        var ph = el("button", "btn small " + (p.image_count ? "blue" : "primary"), p.image_count ? "จัดการรูป" : "+ เพิ่มรูป");
+        ph.type = "button";
+        ph.addEventListener("click", function () { openPhotoManager(p.id, false); });
+        var ed = el("button", "btn small", "แก้ไข");
+        ed.type = "button";
+        ed.addEventListener("click", function () { openProductDialog(p); });
+        box.appendChild(ph); box.appendChild(ed);
+        return box;
+      }
+
+      function render() {
+        var c = state.counts;
+        $("countAll").textContent = fmtInt(c.total);
+        $("countMissing").textContent = fmtInt(c.missing_image);
+        $("countOff").textContent = fmtInt(c.inactive);
+        $("missingPill").classList.toggle("active", state.missingOnly);
+        $("missingPill").setAttribute("aria-pressed", state.missingOnly ? "true" : "false");
+
+        var list = state.products;
+        var tbody = $("prodRows"), cards = $("prodCards");
+        clear(tbody); clear(cards);
+        list.forEach(function (p) {
+          var tr = el("tr", p.is_active ? "" : "inactive");
+          var tdImg = el("td"); tdImg.appendChild(thumbNode(p)); tr.appendChild(tdImg);
+          tr.appendChild(el("td", "sku", p.sku));
+          var tdName = el("td");
+          tdName.appendChild(el("div", "pname", p.name));
+          var sub = [p.brand, p.barcode ? "บาร์โค้ด " + p.barcode : ""].filter(Boolean).join(" · ");
+          if (sub) tdName.appendChild(el("div", "meta", sub));
+          tr.appendChild(tdName);
+          tr.appendChild(el("td", "", p.category_name || "-"));
+          tr.appendChild(el("td", "num", fmtMoney(p.sale_price)));
+          tr.appendChild(el("td", "num", fmtInt(p.total_on_hand) + " " + (p.unit || "")));
+          var tdSt = el("td");
+          tdSt.appendChild(el("span", "badge " + (p.is_active ? "on" : "off"), p.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน"));
+          if (!p.image_count) { tdSt.appendChild(document.createTextNode(" ")); tdSt.appendChild(el("span", "badge noimg", "ยังไม่มีรูป")); }
+          tr.appendChild(tdSt);
+          var tdA = el("td"); tdA.appendChild(actionButtons(p)); tr.appendChild(tdA);
+          tbody.appendChild(tr);
+
+          var card = el("div", "pcard" + (p.is_active ? "" : " inactive"));
+          card.appendChild(thumbNode(p));
+          var body = el("div", "pcard-body");
+          var top = el("div");
+          top.appendChild(el("span", "sku", p.sku));
+          if (!p.is_active) { top.appendChild(document.createTextNode(" ")); top.appendChild(el("span", "badge off", "ปิดใช้งาน")); }
+          if (!p.image_count) { top.appendChild(document.createTextNode(" ")); top.appendChild(el("span", "badge noimg", "ยังไม่มีรูป")); }
+          body.appendChild(top);
+          body.appendChild(el("div", "pname", p.name));
+          var meta = [p.brand, p.category_name, fmtMoney(p.sale_price) + " บาท", "สต็อก " + fmtInt(p.total_on_hand) + " " + (p.unit || "")].filter(Boolean).join(" · ");
+          body.appendChild(el("div", "meta", meta));
+          body.appendChild(actionButtons(p));
+          card.appendChild(body);
+          cards.appendChild(card);
+        });
+        $("tableEmpty").hidden = list.length !== 0;
+        $("cardsEmpty").hidden = list.length !== 0;
+      }
+
+      // ---------------------------------------------------------- dialogs
+      function openDialog(id) {
+        var d = $(id);
+        if (typeof d.showModal === "function") { if (!d.open) d.showModal(); }
+        else d.setAttribute("open", "");
+      }
+      function closeDialog(id) {
+        var d = $(id);
+        if (typeof d.close === "function") { if (d.open) d.close(); }
+        else d.removeAttribute("open");
+      }
+      function closeAllDialogs() { ["productDialog", "photoDialog", "confirmDialog"].forEach(closeDialog); }
+
+      function openProductDialog(p) {
+        state.editingId = p ? p.id : null;
+        $("productForm").reset();
+        showBanner("productFormError", "");
+        $("newCatBox").hidden = true;
+        $("productDialogTitle").textContent = p ? "แก้ไขสินค้า" : "เพิ่มสินค้าใหม่";
+        $("createHint").hidden = !!p;
+        fillCategorySelect($("pCategory"), false);
+        $("pSku").value = p ? p.sku : "";
+        $("pBarcode").value = p && p.barcode ? p.barcode : "";
+        $("pName").value = p ? p.name : "";
+        $("pBrand").value = p && p.brand ? p.brand : "";
+        $("pUnit").value = p ? (p.unit || "ชิ้น") : "ชิ้น";
+        $("pCategory").value = p && p.category_id ? String(p.category_id) : "";
+        $("pPrice").value = p && p.sale_price !== null && p.sale_price !== undefined ? String(p.sale_price) : "";
+        $("pMin").value = p && p.min_stock_level !== null && p.min_stock_level !== undefined ? String(p.min_stock_level) : "0";
+        $("pKeywords").value = p && p.search_keywords ? p.search_keywords : "";
+        $("pActive").checked = p ? !!p.is_active : true;
+        openDialog("productDialog");
+        setTimeout(function () { (p ? $("pName") : $("pSku")).focus(); }, 0);
+      }
+
+      async function openPhotoManager(productId, justCreated) {
+        showBanner("photoError", "");
+        $("uploadList") && clear($("uploadList"));
+        $("urlInput").value = "";
+        $("urlAlt").value = "";
+        try {
+          var data = await api("/api/admin/catalog/" + encodeURIComponent(productId));
+          state.photoProduct = data.product;
+        } catch (err) { handleApiError(err); return; }
+        $("photoSavedNotice").hidden = !justCreated;
+        renderGallery();
+        openDialog("photoDialog");
+      }
+
+      function renderGallery() {
+        var p = state.photoProduct;
+        $("photoSub").textContent = p ? p.sku + " — " + p.name : "";
+        $("storageOffNotice").hidden = state.storageEnabled;
+        $("uploadButtons").hidden = !state.storageEnabled;
+        $("uploadHint").hidden = !state.storageEnabled;
+        if (!state.storageEnabled) $("urlBox").open = true;
+        var g = $("gallery");
+        clear(g);
+        var imgs = (p && p.images) || [];
+        imgs.forEach(function (im) {
+          var item = el("div", "gitem" + (im.is_primary ? " is-primary" : ""));
+          var url = safeImgUrl(im.thumbnail_url) || safeImgUrl(im.image_url);
+          if (url) {
+            var img = document.createElement("img");
+            img.loading = "lazy";
+            img.alt = im.alt_text || (p ? p.name : "");
+            img.referrerPolicy = "no-referrer";
+            img.src = url;
+            item.appendChild(img);
+          } else {
+            item.appendChild(el("div", "thumb ph", "ลิงก์รูปไม่ถูกต้อง"));
+          }
+          if (im.is_primary) item.appendChild(el("span", "badge primary", "รูปหลัก"));
+          if (im.alt_text) item.appendChild(el("div", "alt", im.alt_text));
+          var acts = el("div", "actions");
+          if (!im.is_primary) {
+            var pb = el("button", "btn small blue", "ตั้งเป็นหลัก");
+            pb.type = "button";
+            pb.addEventListener("click", function () { setPrimary(im.id); });
+            acts.appendChild(pb);
+          }
+          var db_ = el("button", "btn small danger", "ลบ");
+          db_.type = "button";
+          db_.addEventListener("click", function () { askDelete(im.id); });
+          acts.appendChild(db_);
+          item.appendChild(acts);
+          g.appendChild(item);
+        });
+        $("galleryEmpty").hidden = imgs.length !== 0;
+      }
+
+      async function setPrimary(imageId) {
+        showBanner("photoError", "");
+        try {
+          var data = await api("/api/admin/catalog/" + state.photoProduct.id + "/images/" + imageId + "/primary", { method: "POST", body: {} });
+          state.photoProduct = data.product;
+          renderGallery();
+          toast("ตั้งเป็นรูปหลักแล้ว", "ok");
+          loadProducts().catch(function () {});
+        } catch (err) { handleApiError(err, "photoError"); }
+      }
+
+      function askDelete(imageId) {
+        state.pendingDelete = imageId;
+        openDialog("confirmDialog");
+      }
+
+      async function doDelete() {
+        var imageId = state.pendingDelete;
+        if (!imageId || !state.photoProduct) return;
+        try {
+          var data = await api("/api/admin/catalog/" + state.photoProduct.id + "/images/" + imageId, { method: "DELETE" });
+          state.photoProduct = data.product;
+          renderGallery();
+          toast("ลบรูปแล้ว", "ok");
+          loadProducts().catch(function () {});
+        } catch (err) { handleApiError(err, "photoError"); }
+        finally { state.pendingDelete = null; closeDialog("confirmDialog"); }
+      }
+
+      // ---------------------------------------------------------- image compression
+      function loadImageElement(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, url: url }); };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("อ่านไฟล์รูปไม่ได้")); };
+          img.src = url;
+        });
+      }
+
+      async function compressImage(file) {
+        // Returns { blob, previewUrl }. Falls back to original file if canvas is unavailable or fails.
+        try {
+          var loaded = await loadImageElement(file);
+          var img = loaded.img;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("no size");
+          var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+          var small = file.size < 300 * 1024 && scale === 1 && /^image\/(jpeg|png|webp)$/.test(file.type);
+          if (small) return { blob: file, previewUrl: loaded.url };
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement("canvas");
+          canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext("2d");
+          if (!ctx) throw new Error("no canvas");
+          ctx.fillStyle = "#ffffff";
+          ctx.fillRect(0, 0, cw, ch);
+          ctx.drawImage(img, 0, 0, cw, ch);
+          var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY); });
+          URL.revokeObjectURL(loaded.url);
+          if (!blob) throw new Error("toBlob failed");
+          return { blob: blob, previewUrl: URL.createObjectURL(blob) };
+        } catch (e) {
+          return { blob: file, previewUrl: URL.createObjectURL(file) };
+        }
+      }
+
+      function blobToBase64(blob) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () {
+            var s = String(r.result || "");
+            var i = s.indexOf(",");
+            resolve(i >= 0 ? s.slice(i + 1) : s);
+          };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่ได้")); };
+          r.readAsDataURL(blob);
+        });
+      }
+
+      async function uploadFiles(fileList) {
+        var files = Array.prototype.slice.call(fileList || []);
+        if (!files.length || !state.photoProduct) return;
+        if (state.uploading) { toast("กำลังอัปโหลดอยู่ กรุณารอสักครู่", "err"); return; }
+        state.uploading = true;
+        showBanner("photoError", "");
+        var list = $("uploadList");
+        var okCount = 0;
+        try {
+          for (var i = 0; i < files.length; i++) {
+            var f = files[i];
+            var row = el("div", "uitem");
+            var status = el("span", "st", "กำลังเตรียมรูป...");
+            var thumb = document.createElement("img");
+            row.appendChild(thumb);
+            row.appendChild(el("span", "", f.name || "รูปภาพ"));
+            row.appendChild(status);
+            list.appendChild(row);
+            try {
+              var c = await compressImage(f);
+              thumb.src = c.previewUrl;
+              if (c.blob.size > state.maxUploadMb * 1024 * 1024) throw new Error("ไฟล์ใหญ่เกิน " + state.maxUploadMb + " MB");
+              status.textContent = "กำลังอัปโหลด...";
+              var b64 = await blobToBase64(c.blob);
+              var data = await api("/api/admin/catalog/" + state.photoProduct.id + "/images/upload", {
+                method: "POST", body: { filename: f.name || "photo.jpg", data_base64: b64, is_primary: false }
+              });
+              state.photoProduct = data.product;
+              status.textContent = "สำเร็จ ✓";
+              status.className = "st ok";
+              okCount++;
+              renderGallery();
+            } catch (err) {
+              status.textContent = "ไม่สำเร็จ";
+              status.className = "st err";
+              if (err.status === 401) { handleApiError(err); break; }
+              showBanner("photoError", err.message);
+            }
+          }
+        } finally {
+          state.uploading = false;
+        }
+        if (okCount) {
+          toast("อัปโหลดรูปสำเร็จ " + okCount + " รูป", "ok");
+          loadProducts().catch(function () {});
+        }
+      }
+
+      // ---------------------------------------------------------- events
+      document.addEventListener("click", function (ev) {
+        var t = ev.target;
+        if (!(t instanceof Element)) return;
+        var tg = t.closest("[data-toggle]");
+        if (tg) {
+          var inp = $(tg.getAttribute("data-toggle"));
+          var show = inp.type === "password";
+          inp.type = show ? "text" : "password";
+          tg.textContent = show ? "ซ่อน" : "แสดง";
+          return;
+        }
+        var cl = t.closest("[data-close]");
+        if (cl) closeDialog(cl.getAttribute("data-close"));
+      });
+
+      $("loginForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        var username = $("loginUsername").value.trim();
+        var password = $("loginPassword").value;
+        showBanner("loginError", "");
+        if (!username || !password) { showBanner("loginError", "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน"); return; }
+        $("loginBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
+          state.me = data.user;
+          $("loginPassword").value = "";
+          showDash();
+          await loadCategories();
+          await loadProducts();
+        } catch (err) {
+          showBanner("loginError", err.message);
+        } finally {
+          $("loginBtn").disabled = false;
+        }
+      });
+
+      $("logoutBtn").addEventListener("click", async function () {
+        try { await api("/api/admin/logout", { method: "POST", body: {} }); } catch (e) {}
+        showLogin("");
+        toast("ออกจากระบบแล้ว", "ok");
+      });
+
+      $("refreshBtn").addEventListener("click", async function () {
+        try { await loadCategories(); await loadProducts(); toast("รีเฟรชข้อมูลแล้ว", "ok"); } catch (err) { handleApiError(err); }
+      });
+
+      $("searchBox").addEventListener("input", function () {
+        clearTimeout(state.searchTimer);
+        state.searchTimer = setTimeout(function () { loadProducts().catch(handleApiError); }, 300);
+      });
+      $("catFilter").addEventListener("change", function () { loadProducts().catch(handleApiError); });
+      $("missingPill").addEventListener("click", function () {
+        state.missingOnly = !state.missingOnly;
+        loadProducts().catch(handleApiError);
+      });
+      $("addBtn").addEventListener("click", function () { openProductDialog(null); });
+      $("fabAdd").addEventListener("click", function () { openProductDialog(null); });
+
+      $("newCatBtn").addEventListener("click", function () {
+        $("newCatBox").hidden = !$("newCatBox").hidden;
+        if (!$("newCatBox").hidden) $("newCatName").focus();
+      });
+      $("newCatSave").addEventListener("click", async function () {
+        var name = $("newCatName").value.trim();
+        if (!name) return;
+        try {
+          var data = await api("/api/admin/categories", { method: "POST", body: { name: name } });
+          await loadCategories();
+          $("pCategory").value = String(data.category.id);
+          $("newCatName").value = "";
+          $("newCatBox").hidden = true;
+          toast(data.created ? "เพิ่มหมวดหมู่แล้ว" : "มีหมวดหมู่นี้อยู่แล้ว เลือกให้แล้ว", "ok");
+        } catch (err) { handleApiError(err, "productFormError"); }
+      });
+
+      $("productForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        showBanner("productFormError", "");
+        var sku = $("pSku").value.trim();
+        var name = $("pName").value.trim();
+        if (!sku) { showBanner("productFormError", "กรุณากรอกรหัสสินค้า (SKU)"); return; }
+        if (/\s/.test(sku)) { showBanner("productFormError", "รหัสสินค้า (SKU) ต้องไม่มีช่องว่าง"); return; }
+        if (!name) { showBanner("productFormError", "กรุณากรอกชื่อสินค้า"); return; }
+        var price = $("pPrice").value.trim();
+        if (price && (isNaN(Number(price)) || Number(price) < 0)) { showBanner("productFormError", "ราคาขายต้องเป็นตัวเลขไม่ติดลบ"); return; }
+        var minv = $("pMin").value.trim();
+        if (minv && !/^\d+$/.test(minv)) { showBanner("productFormError", "จุดแจ้งเตือนสต็อกต่ำต้องเป็นจำนวนเต็ม 0 ขึ้นไป"); return; }
+        var body = {
+          sku: sku, name: name,
+          barcode: $("pBarcode").value.trim() || null,
+          brand: $("pBrand").value.trim() || null,
+          category_id: $("pCategory").value ? Number($("pCategory").value) : null,
+          unit: $("pUnit").value.trim() || "ชิ้น",
+          sale_price: price || 0,
+          min_stock_level: minv ? Number(minv) : 0,
+          search_keywords: $("pKeywords").value.trim(),
+          is_active: $("pActive").checked
+        };
+        var editing = state.editingId !== null;
+        $("productSaveBtn").disabled = true;
+        try {
+          var data = await api(editing ? "/api/admin/catalog/" + encodeURIComponent(state.editingId) : "/api/admin/catalog",
+                               { method: editing ? "PUT" : "POST", body: body });
+          closeDialog("productDialog");
+          toast(editing ? "บันทึกการแก้ไขแล้ว" : "เพิ่มสินค้า " + sku + " แล้ว", "ok");
+          await loadProducts();
+          if (!editing && data.product) openPhotoManager(data.product.id, true);
+        } catch (err) {
+          handleApiError(err, "productFormError");
+        } finally {
+          $("productSaveBtn").disabled = false;
+        }
+      });
+
+      $("cameraBtn").addEventListener("click", function () { $("cameraInput").value = ""; $("cameraInput").click(); });
+      $("galleryBtn").addEventListener("click", function () { $("galleryInput").value = ""; $("galleryInput").click(); });
+      $("cameraInput").addEventListener("change", function (ev) { uploadFiles(ev.target.files); });
+      $("galleryInput").addEventListener("change", function (ev) { uploadFiles(ev.target.files); });
+
+      $("urlAddBtn").addEventListener("click", async function () {
+        showBanner("photoError", "");
+        var url = $("urlInput").value.trim();
+        if (!/^https:\/\/\S+$/i.test(url)) { showBanner("photoError", "ลิงก์รูปต้องขึ้นต้นด้วย https:// และไม่มีช่องว่าง"); return; }
+        $("urlAddBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/catalog/" + state.photoProduct.id + "/images", {
+            method: "POST", body: { image_url: url, alt_text: $("urlAlt").value.trim() || null, is_primary: false }
+          });
+          state.photoProduct = data.product;
+          $("urlInput").value = ""; $("urlAlt").value = "";
+          renderGallery();
+          toast("เพิ่มรูปจากลิงก์แล้ว", "ok");
+          loadProducts().catch(function () {});
+        } catch (err) { handleApiError(err, "photoError"); }
+        finally { $("urlAddBtn").disabled = false; }
+      });
+
+      $("confirmOk").addEventListener("click", function () { doDelete(); });
+
+      // ---------------------------------------------------------- boot
+      (async function boot() {
+        try {
+          var data = await api("/api/admin/me");
+          state.me = data.user;
+          state.storageEnabled = !!data.storageUploadEnabled;
+          showDash();
+          await loadCategories();
+          await loadProducts();
+        } catch (err) {
+          showLogin(err.status === 403 ? err.message : "");
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

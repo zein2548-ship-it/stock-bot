@@ -881,3 +881,297 @@ async def list_stock_movements(
         """,
         params,
     )
+
+
+# ------------------------------------------------------------------ admin: product master + images
+class CatalogError(Exception):
+    """Expected product/category/image errors. code: duplicate_sku, duplicate_barcode, not_found, bad_category, bad_url."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+async def list_categories() -> list[dict[str, Any]]:
+    return await fetch_all(
+        """
+        SELECT c.id, c.name, c.parent_id,
+               (SELECT count(*) FROM products p WHERE p.category_id = c.id) AS product_count
+        FROM categories c ORDER BY lower(c.name), c.id
+        """
+    )
+
+
+async def create_category(name: str) -> dict[str, Any]:
+    """Create a category, or return the existing one with the same name (case-insensitive)."""
+    name = " ".join((name or "").split())
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('categories:' || lower(%s)))", (name,))
+            cur = await conn.execute(
+                "SELECT id, name, parent_id FROM categories WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1", (name,)
+            )
+            row = await cur.fetchone()
+            if row:
+                return {**row, "created": False}
+            cur = await conn.execute(
+                "INSERT INTO categories (name) VALUES (%s) RETURNING id, name, parent_id", (name,)
+            )
+            row = await cur.fetchone()
+            return {**row, "created": True}
+
+
+_PRODUCT_ADMIN_SELECT = """
+SELECT p.id, p.sku, p.barcode, p.name, p.brand, p.search_keywords, p.category_id, c.name AS category_name,
+       p.unit, p.sale_price, p.min_stock_level, p.is_active, p.created_at, p.updated_at,
+       (SELECT count(*) FROM product_images pi WHERE pi.product_id = p.id) AS image_count,
+       (SELECT COALESCE(pi.thumbnail_url, pi.image_url) FROM product_images pi WHERE pi.product_id = p.id
+        ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS primary_image_url,
+       COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand
+FROM products p
+LEFT JOIN categories c ON c.id = p.category_id
+"""
+
+
+async def list_products_admin(
+    search: str | None = None,
+    category_id: int | None = None,
+    missing_image: bool = False,
+    include_inactive: bool = True,
+    limit: int = 200,
+) -> list[dict[str, Any]]:
+    params: dict[str, Any] = {"limit": _clamp_limit(limit, default=200, maximum=2000)}
+    conds = ["TRUE"]
+    if not include_inactive:
+        conds.append("p.is_active")
+    if search and search.strip():
+        conds.append("(p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\' "
+                     "OR p.barcode = %(q)s OR p.barcode ILIKE %(like)s ESCAPE '\\' "
+                     "OR COALESCE(p.brand, '') ILIKE %(like)s ESCAPE '\\' "
+                     "OR COALESCE(p.search_keywords, '') ILIKE %(like)s ESCAPE '\\')")
+        params["like"] = _like_pattern(search.strip())
+        params["q"] = search.strip()
+    if category_id is not None:
+        conds.append("p.category_id = %(cat)s")
+        params["cat"] = int(category_id)
+    if missing_image:
+        conds.append("NOT EXISTS (SELECT 1 FROM product_images pi WHERE pi.product_id = p.id)")
+    return await fetch_all(
+        _PRODUCT_ADMIN_SELECT + f" WHERE {' AND '.join(conds)} ORDER BY p.updated_at DESC, p.sku ASC LIMIT %(limit)s",
+        params,
+    )
+
+
+async def count_products_admin() -> dict[str, int]:
+    row = await fetch_one(
+        """
+        SELECT count(*) AS total,
+               count(*) FILTER (WHERE NOT EXISTS (SELECT 1 FROM product_images pi WHERE pi.product_id = p.id))
+                   AS missing_image,
+               count(*) FILTER (WHERE NOT p.is_active) AS inactive
+        FROM products p
+        """
+    )
+    return {k: int(v or 0) for k, v in (row or {}).items()}
+
+
+async def get_product_admin(product_id: int) -> dict[str, Any] | None:
+    product = await fetch_one(_PRODUCT_ADMIN_SELECT + " WHERE p.id = %s", (product_id,))
+    if not product:
+        return None
+    product["images"] = await fetch_all(
+        """
+        SELECT id, image_url, thumbnail_url, alt_text, is_primary, sort_order, created_at
+        FROM product_images WHERE product_id = %s
+        ORDER BY is_primary DESC, sort_order ASC, id ASC
+        """,
+        (product_id,),
+    )
+    return product
+
+
+async def _check_category(conn: Any, category_id: int | None) -> None:
+    if category_id is None:
+        return
+    cur = await conn.execute("SELECT id FROM categories WHERE id = %s", (category_id,))
+    if not await cur.fetchone():
+        raise CatalogError("bad_category", "ไม่พบหมวดหมู่ที่เลือก")
+
+
+def _catalog_dup_error(exc: Exception) -> CatalogError:
+    name = str(getattr(getattr(exc, "diag", None), "constraint_name", "") or "")
+    if "barcode" in name:
+        return CatalogError("duplicate_barcode", "บาร์โค้ดนี้มีสินค้าอื่นใช้แล้ว")
+    return CatalogError("duplicate_sku", "รหัสสินค้า (SKU) นี้มีอยู่แล้ว")
+
+
+async def create_product(
+    sku: str,
+    name: str,
+    barcode: str | None = None,
+    brand: str | None = None,
+    category_id: int | None = None,
+    unit: str | None = None,
+    sale_price: Any = 0,
+    min_stock_level: int = 0,
+    search_keywords: str | None = None,
+    is_active: bool = True,
+) -> dict[str, Any]:
+    from psycopg.errors import UniqueViolation
+
+    sku = sku.strip()
+    barcode = (barcode or "").strip() or None
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute("SELECT id FROM products WHERE upper(sku) = upper(%s)", (sku,))
+                if await cur.fetchone():
+                    raise CatalogError("duplicate_sku", "รหัสสินค้า (SKU) นี้มีอยู่แล้ว")
+                await _check_category(conn, category_id)
+                cur = await conn.execute(
+                    """
+                    INSERT INTO products (sku, barcode, name, brand, search_keywords, category_id, unit,
+                                          sale_price, min_stock_level, is_active)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)
+                    RETURNING id
+                    """,
+                    (sku, barcode, name.strip(), (brand or "").strip() or None, (search_keywords or "").strip(),
+                     category_id, (unit or "").strip() or "ชิ้น", sale_price or 0, int(min_stock_level or 0),
+                     bool(is_active)),
+                )
+                product_id = int((await cur.fetchone())["id"])
+    except UniqueViolation as exc:
+        raise _catalog_dup_error(exc) from exc
+    return (await get_product_admin(product_id)) or {"id": product_id}
+
+
+async def update_product(
+    product_id: int,
+    sku: str,
+    name: str,
+    barcode: str | None = None,
+    brand: str | None = None,
+    category_id: int | None = None,
+    unit: str | None = None,
+    sale_price: Any = 0,
+    min_stock_level: int = 0,
+    search_keywords: str | None = None,
+    is_active: bool = True,
+) -> dict[str, Any]:
+    from psycopg.errors import UniqueViolation
+
+    sku = sku.strip()
+    barcode = (barcode or "").strip() or None
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute("SELECT id FROM products WHERE id = %s FOR UPDATE", (product_id,))
+                if not await cur.fetchone():
+                    raise CatalogError("not_found", "ไม่พบสินค้านี้")
+                cur = await conn.execute(
+                    "SELECT id FROM products WHERE upper(sku) = upper(%s) AND id <> %s", (sku, product_id)
+                )
+                if await cur.fetchone():
+                    raise CatalogError("duplicate_sku", "รหัสสินค้า (SKU) นี้มีสินค้าอื่นใช้อยู่แล้ว")
+                await _check_category(conn, category_id)
+                await conn.execute(
+                    """
+                    UPDATE products SET sku = %s, barcode = %s, name = %s, brand = %s, search_keywords = %s,
+                           category_id = %s, unit = %s, sale_price = %s, min_stock_level = %s, is_active = %s,
+                           updated_at = NOW()
+                    WHERE id = %s
+                    """,
+                    (sku, barcode, name.strip(), (brand or "").strip() or None, (search_keywords or "").strip(),
+                     category_id, (unit or "").strip() or "ชิ้น", sale_price or 0, int(min_stock_level or 0),
+                     bool(is_active), product_id),
+                )
+    except UniqueViolation as exc:
+        raise _catalog_dup_error(exc) from exc
+    return (await get_product_admin(product_id)) or {"id": product_id}
+
+
+async def _lock_product(conn: Any, product_id: int) -> None:
+    cur = await conn.execute("SELECT id FROM products WHERE id = %s FOR UPDATE", (product_id,))
+    if not await cur.fetchone():
+        raise CatalogError("not_found", "ไม่พบสินค้านี้")
+
+
+async def add_product_image(
+    product_id: int, image_url: str, alt_text: str | None = None, is_primary: bool = False
+) -> dict[str, Any]:
+    """Insert an image. It becomes primary if requested or if the product had no images."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _lock_product(conn, product_id)
+            cur = await conn.execute("SELECT count(*) AS n FROM product_images WHERE product_id = %s", (product_id,))
+            count = int((await cur.fetchone())["n"])
+            make_primary = bool(is_primary) or count == 0
+            if make_primary:
+                # unset the old primary FIRST to respect idx_product_images_one_primary
+                await conn.execute(
+                    "UPDATE product_images SET is_primary = FALSE WHERE product_id = %s AND is_primary = TRUE",
+                    (product_id,),
+                )
+            cur = await conn.execute(
+                "SELECT COALESCE(MAX(sort_order), -1) + 1 AS n FROM product_images WHERE product_id = %s",
+                (product_id,),
+            )
+            sort_order = int((await cur.fetchone())["n"])
+            cur = await conn.execute(
+                """
+                INSERT INTO product_images (product_id, image_url, alt_text, is_primary, sort_order)
+                VALUES (%s, %s, %s, %s, %s)
+                RETURNING id
+                """,
+                (product_id, image_url, (alt_text or "").strip() or None, make_primary, sort_order),
+            )
+            image_id = int((await cur.fetchone())["id"])
+            await conn.execute("UPDATE products SET updated_at = NOW() WHERE id = %s", (product_id,))
+    product = await get_product_admin(product_id)
+    return {"image_id": image_id, "product": product}
+
+
+async def set_primary_product_image(product_id: int, image_id: int) -> dict[str, Any] | None:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _lock_product(conn, product_id)
+            cur = await conn.execute(
+                "SELECT id FROM product_images WHERE id = %s AND product_id = %s", (image_id, product_id)
+            )
+            if not await cur.fetchone():
+                return None
+            await conn.execute(
+                "UPDATE product_images SET is_primary = FALSE WHERE product_id = %s AND is_primary = TRUE AND id <> %s",
+                (product_id, image_id),
+            )
+            await conn.execute("UPDATE product_images SET is_primary = TRUE WHERE id = %s", (image_id,))
+            await conn.execute("UPDATE products SET updated_at = NOW() WHERE id = %s", (product_id,))
+    return await get_product_admin(product_id)
+
+
+async def delete_product_image(product_id: int, image_id: int) -> dict[str, Any] | None:
+    """Delete an image row; returns {'image_url', 'thumbnail_url', 'product'} or None if not found."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _lock_product(conn, product_id)
+            cur = await conn.execute(
+                "DELETE FROM product_images WHERE id = %s AND product_id = %s "
+                "RETURNING image_url, thumbnail_url, is_primary",
+                (image_id, product_id),
+            )
+            row = await cur.fetchone()
+            if not row:
+                return None
+            if row["is_primary"]:
+                await conn.execute(
+                    """
+                    UPDATE product_images SET is_primary = TRUE
+                    WHERE id = (SELECT id FROM product_images WHERE product_id = %s
+                                ORDER BY sort_order ASC, id ASC LIMIT 1)
+                    """,
+                    (product_id,),
+                )
+            await conn.execute("UPDATE products SET updated_at = NOW() WHERE id = %s", (product_id,))
+    return {"image_url": row["image_url"], "thumbnail_url": row["thumbnail_url"],
+            "product": await get_product_admin(product_id)}

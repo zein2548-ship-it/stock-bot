@@ -29,6 +29,12 @@ class Settings(BaseSettings):
     db_pool_max: int = Field(default=5, alias="DB_POOL_MAX")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
 
+    # Optional: Supabase Storage for product photo uploads (admin page). App starts fine if unset.
+    supabase_url: str = Field(default="", alias="SUPABASE_URL")
+    supabase_service_role_key: str = Field(default="", alias="SUPABASE_SERVICE_ROLE_KEY")
+    supabase_storage_bucket: str = Field(default="products", alias="SUPABASE_STORAGE_BUCKET")
+    max_upload_mb: int = Field(default=5, alias="MAX_UPLOAD_MB")
+
     @field_validator("public_base_url")
     @classmethod
     def _strip_slash(cls, v: str) -> str:
@@ -55,6 +61,24 @@ class Settings(BaseSettings):
             raise ConfigError("SESSION_TTL_HOURS must be a positive integer")
         if self.action_token_ttl_seconds <= 0:
             raise ConfigError("ACTION_TOKEN_TTL_SECONDS must be a positive integer")
+
+    @field_validator("supabase_url")
+    @classmethod
+    def _strip_supabase_slash(cls, v: str) -> str:
+        return (v or "").strip().rstrip("/")
+
+    @property
+    def storage_upload_enabled(self) -> bool:
+        """True when direct photo upload to Supabase Storage is configured."""
+        return bool(
+            self.supabase_url.strip()
+            and self.supabase_service_role_key.strip()
+            and (self.supabase_storage_bucket or "").strip()
+        )
+
+    @property
+    def max_upload_bytes(self) -> int:
+        return max(1, int(self.max_upload_mb or 5)) * 1024 * 1024
 
     @property
     def effective_liff_channel_id(self) -> str:

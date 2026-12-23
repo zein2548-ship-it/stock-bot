@@ -47,8 +47,8 @@
     .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
     .who { color: var(--muted); font-size: 14px; }
     .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
-    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 16px; display: flex; gap: 4px; }
-    .adminnav a { display: inline-block; padding: 11px 14px; font-size: 14px; font-weight: 700; color: var(--muted);
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted);
                   text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
     .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
     .adminnav a:hover { color: var(--dark); }
@@ -153,8 +153,9 @@
     </header>
     <nav class="adminnav" aria-label="เมนูผู้ดูแล">
       <div class="adminnav-inner">
-        <a href="/admin/users">👥 จัดการผู้ใช้</a>
-        <a href="/admin/stock" class="active" aria-current="page">📦 จัดการสต็อก &amp; ประวัติ</a>
+        <a href="/admin/products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" class="active" aria-current="page">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users">👥 ผู้ใช้</a>
       </div>
     </nav>
     <main class="page">
