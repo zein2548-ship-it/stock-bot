@@ -107,6 +107,7 @@ def product_stock_card(
     stock_rows: list[dict[str, Any]],
     user_role: str = "viewer",
     stock_menu_buttons: list[tuple[str, str]] | None = None,
+    extra_buttons: list[tuple[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """stock_menu_buttons: list of (label, signed postback data) for รับเข้า / ตัดสต็อก / ปรับยอด."""
     unit = product.get("unit") or "ชิ้น"
@@ -187,8 +188,10 @@ def product_stock_card(
         bubble["hero"] = hero
 
     menu = stock_menu_buttons or []
+    extra = extra_buttons or []
+    footer_rows: list[dict[str, Any]] = []
     if menu:
-        bubble["footer"] = {
+        footer_rows.append({
             "type": "box",
             "layout": "horizontal" if len(menu) <= 3 else "vertical",
             "spacing": "sm",
@@ -202,7 +205,27 @@ def product_stock_card(
                 }
                 for i, (label, data) in enumerate(menu)
             ],
-        }
+        })
+    if extra:
+        footer_rows.append({
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "margin": "sm" if footer_rows else "none",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "action": (dict(data, label=label[:20]) if isinstance(data, dict)
+                               else {"type": "postback", "label": label[:20], "data": data}),
+                }
+                for label, data in extra
+            ],
+        })
+    if footer_rows:
+        bubble["footer"] = ({"type": "box", "layout": "vertical", "contents": footer_rows}
+                            if (extra or len(footer_rows) > 1) else footer_rows[0])
 
     alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
     return _flex(alt, bubble)
@@ -656,3 +679,152 @@ def warehouse_picker_card(
     bubble = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
               "footer": {"type": "box", "layout": "vertical", "contents": footer}}
     return _flex(f"{label} {product.get('sku', '')}: เลือกคลัง", bubble)
+
+
+# ------------------------------------------------------------------ LINE UX: photo carousel, movement report, menu card
+def product_image_carousel(product: dict[str, Any], images: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Swipeable carousel of all product photos (max 12 bubbles). Non-https URLs are skipped."""
+    valid: list[tuple[dict[str, Any], str]] = []
+    for img in images:
+        url = safe_https(img.get("image_url")) or safe_https(img.get("thumbnail_url"))
+        if url:
+            valid.append((img, url))
+    if len(valid) < 2:
+        return None
+    total = len(valid)
+    shown = valid[:12]
+    bubbles: list[dict[str, Any]] = []
+    for idx, (img, url) in enumerate(shown, start=1):
+        hero: dict[str, Any] = {"type": "image", "url": url, "size": "full", "aspectRatio": "1:1",
+                                "aspectMode": "cover", "action": {"type": "uri", "label": "ดูรูปเต็ม", "uri": url}}
+        body: list[dict[str, Any]] = [{
+            "type": "box", "layout": "horizontal", "contents": [
+                _txt(f"{idx}/{total}", size="sm", color=MUTED, flex=1),
+                *([_txt("⭐ รูปหลัก", size="sm", weight="bold", color=BRAND, align="end", flex=2)]
+                  if img.get("is_primary") else []),
+            ],
+        }]
+        body.append(_txt(f"{product.get('sku', '')}", size="xs", color=MUTED))
+        if idx == len(shown) and total > 12:
+            body.append(_txt(f"แสดง 12 จาก {total} รูป", size="xs", color=MUTED))
+        bubbles.append({"type": "bubble", "size": "kilo", "hero": hero,
+                        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body}})
+    return _flex(f"รูปสินค้า {product.get('sku', '')} ทั้งหมด {total} รูป (เลื่อนดูได้)",
+                 {"type": "carousel", "contents": bubbles})
+
+
+MOVEMENT_LABELS = {
+    "IN": "📥 รับเข้า",
+    "OUT": "✂️ ตัดสต็อก",
+    "ADJUST": "🧮 ปรับยอด",
+    "RESERVE": "📌 จอง",
+    "RELEASE": "↩️ คืนการจอง",
+    "TRANSFER": "🔁 โอนย้าย",
+}
+
+
+def _bangkok_time(value: Any) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    if value is None:
+        return "-"
+    dt = value
+    if isinstance(dt, str):
+        try:
+            dt = datetime.fromisoformat(dt.replace("Z", "+00:00"))
+        except ValueError:
+            return dt
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    local = dt.astimezone(timezone(timedelta(hours=7)))
+    return local.strftime("%d/%m %H:%M")
+
+
+def _short_text(text: Any, n: int) -> str:
+    t = " ".join(str(text if text is not None else "").split())
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def movement_report_card(
+    rows: list[dict[str, Any]],
+    *,
+    product: dict[str, Any] | None,
+    warehouse_scope: str,
+    sku_query: str | None = None,
+) -> dict[str, Any]:
+    scope = f"{product.get('sku')} · {_short_text(product.get('name'), 60)}" if product else "ทุกสินค้า"
+    body: list[dict[str, Any]] = [
+        _txt("📋 รายงานเข้า-ออก", weight="bold", size="lg", color=BRAND),
+        _txt(scope, size="sm", margin="xs"),
+        _txt(f"คลัง: {warehouse_scope} · {len(rows)} รายการล่าสุด" if rows else f"คลัง: {warehouse_scope}",
+             size="xs", color=MUTED),
+        {"type": "separator", "margin": "md"},
+    ]
+    if not rows:
+        body.append(_txt("ยังไม่มีประวัติเข้า-ออก", size="sm", color=MUTED, margin="md"))
+    for r in rows:
+        mtype = str(r.get("movement_type") or "")
+        change = int(r.get("qty_change") or 0)
+        unit = r.get("unit") or "ชิ้น"
+        line1 = f"{MOVEMENT_LABELS.get(mtype, mtype)}  {_signed_delta(change)} {unit}"
+        parts = [str(r.get("warehouse_name") or r.get("warehouse_code") or "-")]
+        if not product:
+            parts.insert(0, str(r.get("sku") or "-"))
+        if r.get("ref_no"):
+            parts.append(f"เอกสาร {r['ref_no']}")
+        staff = r.get("staff_name") or r.get("staff_username")
+        if staff:
+            parts.append(f"โดย {staff}")
+        parts.append(_bangkok_time(r.get("created_at")))
+        item: list[dict[str, Any]] = [
+            _txt(line1, size="sm", weight="bold", color=BRAND if change > 0 else (DANGER if change < 0 else DARK)),
+            _txt(_short_text(" · ".join(parts), 120), size="xs", color=MUTED),
+        ]
+        if not product and r.get("product_name"):
+            item.insert(1, _txt(_short_text(r["product_name"], 60), size="xs", color=DARK))
+        if r.get("note"):
+            item.append(_txt("📝 " + _short_text(r["note"], 80), size="xs", color=MUTED))
+        body.append({"type": "box", "layout": "vertical", "margin": "md", "contents": item})
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    return _flex(f"รายงานเข้า-ออก {scope}", bubble)
+
+
+def menu_card(
+    user: dict[str, Any],
+    *,
+    warehouse_scope: str,
+    can_lines: list[str],
+    cannot_lines: list[str],
+    buttons: list[tuple[str, str]],
+) -> dict[str, Any]:
+    role = user.get("role") or "viewer"
+    role_label = {"admin": "admin", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูอย่างเดียว"}.get(role, role)
+    name = user.get("full_name") or user.get("username") or "-"
+    body: list[dict[str, Any]] = [
+        _txt("☰ เมนูคำสั่งและสิทธิ์", weight="bold", size="lg", color=BRAND),
+        {
+            "type": "box", "layout": "horizontal", "margin": "sm", "contents": [
+                _txt(f"👤 {_short_text(name, 40)}", size="sm", flex=3),
+                _txt(role_label, size="sm", weight="bold", align="end", color=BRAND, flex=2),
+            ],
+        },
+        _txt(f"คลัง: {warehouse_scope}", size="xs", color=MUTED, wrap=True),
+        {"type": "separator", "margin": "md"},
+        _txt("✅ สิ่งที่บัญชีนี้ทำได้", weight="bold", size="sm", margin="md"),
+    ]
+    body += [_txt("• " + line, size="xs", margin="xs") for line in can_lines]
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_txt("❌ สิ่งที่บัญชีนี้ทำไม่ได้", weight="bold", size="sm", margin="md"))
+    body += [_txt("• " + line, size="xs", margin="xs") for line in cannot_lines]
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if buttons:
+        bubble["footer"] = {
+            "type": "box", "layout": "vertical", "spacing": "sm",
+            "contents": [
+                {"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "message", "label": label[:20], "text": text}}
+                for label, text in buttons
+            ],
+        }
+    return _flex(f"เมนูคำสั่งและสิทธิ์ของ {name}", bubble)

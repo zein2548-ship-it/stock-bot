@@ -1401,3 +1401,68 @@ async def clear_pending_stock(user_id: int, line_user_id: str) -> None:
         """,
         (user_id, line_user_id),
     )
+
+
+# ------------------------------------------------------------------ LINE UX: product images + movement report
+async def list_product_images(product_id: int) -> list[dict[str, Any]]:
+    """All images of a product, primary first then sort_order, id."""
+    return await fetch_all(
+        """
+        SELECT id, image_url, thumbnail_url, alt_text, is_primary, sort_order
+        FROM product_images WHERE product_id = %s
+        ORDER BY is_primary DESC, sort_order ASC, id ASC
+        """,
+        (product_id,),
+    )
+
+
+async def list_user_assigned_warehouses(user_id: int) -> list[dict[str, Any]]:
+    """Active warehouses assigned to a user, with receive/deduct flags."""
+    return await fetch_all(
+        """
+        SELECT w.id, w.code, w.name, uw.can_receive, uw.can_deduct
+        FROM user_warehouses uw JOIN warehouses w ON w.id = uw.warehouse_id
+        WHERE uw.user_id = %s AND w.is_active
+        ORDER BY w.code
+        """,
+        (user_id,),
+    )
+
+
+async def list_stock_movements_line(
+    product_id: int | None = None,
+    warehouse_ids: list[int] | None = None,
+    limit: int = 10,
+) -> list[dict[str, Any]]:
+    """Recent stock movements joined with product, warehouse and staff.
+
+    warehouse_ids=None means all warehouses; an empty list means no warehouse is allowed.
+    """
+    limit = max(1, min(int(limit or 10), 20))
+    where = ["TRUE"]
+    params: list[Any] = []
+    if product_id is not None:
+        where.append("m.product_id = %s")
+        params.append(product_id)
+    if warehouse_ids is not None:
+        if not warehouse_ids:
+            return []
+        where.append("m.warehouse_id = ANY(%s)")
+        params.append(list(warehouse_ids))
+    params.append(limit)
+    return await fetch_all(
+        f"""
+        SELECT m.id, m.movement_type, m.qty_change, m.ref_no, m.note, m.created_at,
+               p.sku, p.name AS product_name, p.unit,
+               w.code AS warehouse_code, w.name AS warehouse_name,
+               u.full_name AS staff_name, u.username AS staff_username
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        JOIN warehouses w ON w.id = m.warehouse_id
+        LEFT JOIN users u ON u.id = m.created_by
+        WHERE {' AND '.join(where)}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT %s
+        """,
+        tuple(params),
+    )

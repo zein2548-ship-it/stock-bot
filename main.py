@@ -1397,7 +1397,7 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
         await _log(text, user, line_user_id, None, "help")
-        return [flex.help_message(user["role"])]
+        return await menu_messages(user)
 
     if cmd.kind == "logout":
         if stock_pending:
@@ -1408,7 +1408,7 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return [flex.text_message("ออกจากระบบเรียบร้อยแล้ว ✅\nพิมพ์ \"ล็อกอิน\" เพื่อเข้าสู่ระบบอีกครั้ง")]
 
     if cmd.kind == "empty":
-        return [flex.help_message(user["role"])]
+        return await menu_messages(user)
 
     if stock_pending and cmd.kind == "search":
         # While a stock-menu prompt is open, plain text is the "<qty> <ref_no> [note]" reply,
@@ -1447,6 +1447,9 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "deduct":
         return await handle_deduct_request(cmd, text, user, line_user_id, s)
 
+    if cmd.kind == "report":
+        return await report_messages(user, line_user_id, cmd.query, text)
+
     return await handle_search(cmd.query, text, user, line_user_id, s)
 
 
@@ -1475,10 +1478,8 @@ async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id
             flex.suggestions_card(query, matches),
         ]
 
-    stock = await db.get_stock_by_warehouse(product["id"])
     await _log(raw, user, line_user_id, product["id"], "stock")
-    menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
-    return [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu)]
+    return await product_check_messages(product, user, line_user_id, s)
 
 
 async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
@@ -1543,6 +1544,9 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
 
     if pact in ("sm", "sw", "sx"):
         return await handle_stock_menu_postback(pact, params, user, line_user_id, s)
+
+    if pact == "rp":
+        return await handle_report_postback(params, user, line_user_id, s)
 
     if action == "cancel":
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
@@ -1833,3 +1837,183 @@ class AdminImageUploadRequest(BaseModel):
 
 
 app = create_app()
+
+# ------------------------------------------------------------------ LINE UX: photos carousel / movement report / menu card
+REPORT_DENIED_MSG = "รายงานเข้า-ออกดูได้เฉพาะผู้ดูแลระบบ (admin) และพนักงานคลังเท่านั้นครับ"
+REPORT_NO_WAREHOUSE_MSG = "บัญชีของคุณยังไม่ได้รับมอบหมายคลัง จึงยังดูรายงานเข้า-ออกไม่ได้ กรุณาติดต่อผู้ดูแลระบบครับ"
+REPORT_TTL_SECONDS = 600
+
+
+def _report_sig(secret: str, product_id: int, user_id: int, exp: int) -> str:
+    return _menu_sig(secret, "rp", product_id, user_id, exp)
+
+
+def report_postback(secret: str, user_id: int, product_id: int, now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + REPORT_TTL_SECONDS
+    return urlencode({"act": "rp", "p": int(product_id), "u": int(user_id), "e": exp,
+                      "s": _report_sig(secret, product_id, user_id, exp)})
+
+
+async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, str | None]:
+    """Returns (warehouse_ids or None for all, scope label, denial message)."""
+    role = user["role"]
+    if role == "admin":
+        return None, "ทุกคลัง", None
+    if role == "warehouse":
+        whs = await db.list_user_assigned_warehouses(user["id"])
+        if not whs:
+            return [], "", REPORT_NO_WAREHOUSE_MSG
+        return ([int(w["id"]) for w in whs],
+                ", ".join(str(w.get("name") or w.get("code")) for w in whs), None)
+    return [], "", REPORT_DENIED_MSG
+
+
+async def product_check_messages(product: dict[str, Any], user: dict[str, Any], line_user_id: str | None,
+                                 s: Settings) -> list[dict[str, Any]]:
+    """Stock-check card (with menu + history/menu buttons) followed by a photo carousel when >1 photo."""
+    stock = await db.get_stock_by_warehouse(product["id"])
+    menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
+    extra: list[tuple[str, Any]] = []
+    if line_user_id and user["role"] in ("admin", "warehouse"):
+        extra.append(("📋 ประวัติเข้า-ออก",
+                      report_postback(s.action_signing_secret, user["id"], int(product["id"]))))
+    extra.append(("☰ เมนู", {"type": "message", "text": "เมนู"}))
+    messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra)]
+    images = await db.list_product_images(product["id"])
+    carousel = flex.product_image_carousel(product, images)
+    if carousel:
+        messages.append(carousel)
+    return messages
+
+
+async def _resolve_report_product(sku: str) -> dict[str, Any] | None:
+    product = await db.find_product_exact(sku)
+    if product:
+        return product
+    product = await db.get_product_by_sku_any(sku)
+    if product:
+        return product
+    matches = await db.search_products(sku, limit=2)
+    if len(matches) == 1:
+        return matches[0]
+    return None
+
+
+async def report_messages(user: dict[str, Any], line_user_id: str | None, sku: str | None,
+                          raw: str = "") -> list[dict[str, Any]]:
+    wh_ids, scope, denied = await _report_scope(user)
+    if denied:
+        await _log(raw or "[report]", user, line_user_id, None, "report_forbidden")
+        return [flex.text_message(denied)]
+    product = None
+    sku = (sku or "").strip()
+    if sku:
+        product = await _resolve_report_product(sku)
+        if not product:
+            await _log(raw or "[report] " + sku, user, line_user_id, None, "report_not_found")
+            return [flex.text_message(f"ไม่พบสินค้า \"{sku}\" 🔍\nลองพิมพ์เช่น  รายงาน 63695  หรือพิมพ์  รายงาน  เพื่อดูทุกสินค้า")]
+    rows = await db.list_stock_movements_line(product_id=int(product["id"]) if product else None,
+                                              warehouse_ids=wh_ids, limit=10)
+    await _log(raw or "[report]", user, line_user_id, int(product["id"]) if product else None, "report")
+    return [flex.movement_report_card(rows, product=product, warehouse_scope=scope)]
+
+
+async def handle_report_postback(params: dict[str, list[str]], user: dict[str, Any], line_user_id: str | None,
+                                 s: Settings) -> list[dict[str, Any]]:
+    pid = _menu_int(params, "p")
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sig = (params.get("s") or [""])[0]
+    if pid is None or uid is None or exp is None or not hmac.compare_digest(
+            sig, _report_sig(s.action_signing_secret, pid, uid, exp)):
+        return [flex.text_message("ปุ่มไม่ถูกต้อง กรุณาเช็กสินค้าใหม่อีกครั้ง")]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเช็กสินค้าใหม่อีกครั้ง")]
+    product = await db.get_product_admin(pid)
+    if not product:
+        return [flex.text_message("ไม่พบสินค้านี้")]
+    return await report_messages(user, line_user_id, str(product["sku"]), "[postback] report")
+
+
+async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
+    role = user["role"]
+    assigned = await db.list_user_assigned_warehouses(user["id"]) if role == "warehouse" else []
+    can_recv = [w for w in assigned if w.get("can_receive")]
+    can_ded = [w for w in assigned if w.get("can_deduct")]
+
+    def names(ws: list[dict[str, Any]]) -> str:
+        return ", ".join(str(w.get("name") or w.get("code")) for w in ws)
+
+    can: list[str] = ["เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า (สินค้าที่มีหลายรูปจะแสดงรูปทั้งหมดแบบเลื่อนดูได้)"]
+    cannot: list[str] = []
+    buttons: list[tuple[str, str]] = []
+
+    if role == "admin":
+        scope = "ทุกคลัง"
+        can += [
+            "รายงานเข้า-ออกทุกคลัง: พิมพ์  รายงาน  หรือ  รายงาน <SKU>  (หรือกดปุ่ม 📋 ประวัติเข้า-ออก ในการ์ดสินค้า)",
+            "รับเข้าสต็อกทุกคลัง: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า",
+            "ตัดสต็อกทุกคลัง: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก",
+            "ปรับยอดคงเหลือ: พิมพ์  ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>  หรือกดปุ่ม 🧮 ปรับยอด",
+            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
+            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "หน้าเว็บแอดมิน: /admin/products, /admin/stock และ /admin/users",
+        ]
+        cannot = ["ไม่มี — สิทธิ์เต็มทุกระบบ"]
+    elif role == "warehouse":
+        if assigned:
+            scope = names(assigned)
+            parts = []
+            if can_recv:
+                parts.append("รับเข้าได้: " + names(can_recv))
+            if can_ded:
+                parts.append("ตัดสต็อกได้: " + names(can_ded))
+            scope += (" (" + " · ".join(parts) + ")") if parts else " (ดูรายงานได้อย่างเดียว)"
+            can.append("รายงานเข้า-ออกเฉพาะคลังที่ได้รับมอบหมาย: พิมพ์  รายงาน  หรือ  รายงาน <SKU>")
+        else:
+            scope = "ยังไม่ได้รับมอบหมายคลัง"
+        if can_recv:
+            can.append("รับเข้าสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า")
+        if can_ded:
+            can.append("ตัดสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก")
+        can += [
+            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
+            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
+        ]
+        cannot.append("ปรับยอดคงเหลือ (เฉพาะ admin)")
+        if not can_recv:
+            cannot.append("รับเข้าสต็อก" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
+        elif len(can_recv) < len(assigned):
+            cannot.append("รับเข้าสต็อกในคลังที่ไม่ได้รับสิทธิ์รับเข้า")
+        if not can_ded:
+            cannot.append("ตัดสต็อก" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
+        elif len(can_ded) < len(assigned):
+            cannot.append("ตัดสต็อกในคลังที่ไม่ได้รับสิทธิ์ตัดสต็อก")
+        if assigned:
+            cannot.append("ดูรายงานหรือทำรายการในคลังที่ไม่ได้รับมอบหมาย")
+        else:
+            cannot.append("ดูรายงานเข้า-ออก (ยังไม่ได้รับมอบหมายคลัง)")
+        cannot += ["จัดการผู้ใช้", "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
+    elif role == "sales":
+        scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน"
+        can += [
+            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
+            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
+        ]
+        cannot = ["รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ", "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
+                  "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
+    else:
+        scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน (ดูอย่างเดียว)"
+        cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
+                  "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
+                  "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)"]
+    can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
+
+    if role == "admin" or (role == "warehouse" and assigned):
+        buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
+    buttons.append(("☰ เมนูนี้", "เมนู"))
+    return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons)]

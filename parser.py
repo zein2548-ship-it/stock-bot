@@ -6,7 +6,8 @@ from dataclasses import dataclass
 
 THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
 
-HELP_WORDS = {"ช่วยเหลือ", "help", "วิธีใช้", "คำสั่ง", "เมนู", "menu", "?"}
+HELP_WORDS = {"ช่วยเหลือ", "help", "วิธีใช้", "คำสั่ง", "เมนู", "menu", "?", "สิทธิ์", "สิทธิ์ของฉัน",
+              "ทำอะไรได้บ้าง", "commands", "permissions"}
 LOGOUT_WORDS = {"ออกจากระบบ", "logout", "log out", "ล็อกเอาท์", "ออกระบบ"}
 LOGIN_WORDS = {"ล็อกอิน", "login", "log in", "เข้าสู่ระบบ", "ล็อคอิน", "ลงชื่อเข้าใช้"}
 CHECK_PREFIXES = ("เช็กสต็อก", "เช็คสต็อก", "เช็ก", "เช็ค", "ดูสต็อก", "สต็อก", "stock", "check")
@@ -151,6 +152,12 @@ def parse_message(text: str | None) -> Command:
     rest = _starts_with_prefix(cleaned, ADJUST_PREFIXES)
     if rest is not None:
         return _parse_stock_command("adjust", rest) if rest else Command("adjust", error=ADJUST_USAGE)
+
+    if low in REPORT_WORDS:
+        return Command("report")
+    rest = _starts_with_prefix(cleaned, REPORT_PREFIXES)
+    if rest is not None:
+        return Command("report", query=rest)
 
     rest = _starts_with_prefix(cleaned, CHECK_PREFIXES)
     if rest:
@@ -322,3 +329,11 @@ def parse_bind_photo(rest: str) -> Command:
     if err:
         return Command("bind_photo", error=err)
     return Command("bind_photo", sku=tokens[0])
+
+
+# ------------------------------------------------------------------ stock movement report (LINE)
+REPORT_WORDS = {"รายงาน", "รายงานเข้าออก", "รายงานสินค้าเข้าออก", "ประวัติ", "ประวัติเข้าออก", "เข้าออก",
+                "report", "history"}
+# Longer prefixes first.
+REPORT_PREFIXES = ("รายงานสินค้าเข้าออก", "รายงานเข้าออก", "ประวัติเข้าออก", "รายงาน", "ประวัติ", "เข้าออก",
+                   "report", "history")
