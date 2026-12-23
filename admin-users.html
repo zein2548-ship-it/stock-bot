@@ -1,0 +1,723 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>จัดการผู้ใช้ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
+           background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.primary:hover:not(:disabled) { background: var(--green-dark); }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    input, select { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    input:focus, select:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 12px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent;
+                 color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+
+    /* login */
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+
+    /* dashboard */
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .pills { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .pill { background: #fff; border: 1px solid var(--border); border-radius: 999px; padding: 6px 14px; font-size: 14px; }
+    .pill b { margin-left: 6px; }
+    .pill.on b { color: var(--green-dark); }
+    .pill.off b { color: var(--danger); }
+    .toolbar { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+    .toolbar input { flex: 1 1 220px; width: auto; }
+    .toolbar .btn { white-space: nowrap; }
+
+    .table-wrap { background: #fff; border: 1px solid var(--border); border-radius: 14px; overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 14px; }
+    th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: #f9fafb; font-size: 13px; color: var(--muted); white-space: nowrap; }
+    tr:last-child td { border-bottom: 0; }
+    tr.inactive td { color: var(--muted); }
+    .badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .badge.role-admin { background: #ede9fe; color: #5b21b6; }
+    .badge.role-warehouse { background: #dbeafe; color: #1e40af; }
+    .badge.role-sales { background: #fef3c7; color: #92400e; }
+    .badge.role-viewer { background: #e5e7eb; color: #374151; }
+    .badge.on { background: #dcfce7; color: #166534; }
+    .badge.off { background: #fee2e2; color: #991b1b; }
+    .badge.linked { background: #dcfce7; color: #166534; }
+    .badge.unlinked { background: #f3f4f6; color: #6b7280; }
+    .badge.you { background: #ecfdf5; color: #047857; margin-left: 4px; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .wh-list { font-size: 13px; }
+    .empty { text-align: center; color: var(--muted); padding: 28px 12px; }
+    .cards { display: none; gap: 10px; }
+    .ucard { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; }
+    .ucard.inactive { background: #fafafa; }
+    .ucard-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+    .ucard-name { font-weight: 700; font-size: 16px; word-break: break-all; }
+    .ucard-full { color: var(--muted); font-size: 14px; }
+    .kv { display: grid; grid-template-columns: 110px 1fr; gap: 6px 8px; margin: 10px 0 12px; font-size: 14px; }
+    .kv .k { color: var(--muted); }
+
+    /* modal */
+    dialog { border: 0; border-radius: 16px; padding: 0; width: calc(100% - 24px); max-width: 460px; box-shadow: 0 16px 40px rgba(0,0,0,.2); color: var(--dark); }
+    dialog::backdrop { background: rgba(17,24,39,.5); }
+    .modal-body { padding: 20px 18px 18px; max-height: 88vh; overflow-y: auto; }
+    .modal-body h2 { margin: 0 0 6px; font-size: 19px; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; }
+    .form-error { margin-top: 12px; }
+    .checks { display: grid; grid-template-columns: 1fr; gap: 6px; border: 1px solid var(--border); border-radius: 10px; padding: 10px; }
+    .checks label { display: flex; align-items: center; gap: 8px; margin: 0; font-weight: 500; cursor: pointer; }
+    .checks input { width: 18px; height: 18px; accent-color: var(--green); }
+    .note { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin: 10px 0 0; }
+
+    /* toasts */
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 420px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+
+    @media (max-width: 820px) {
+      .table-wrap { display: none; }
+      .cards { display: grid; }
+      .topbar h1 { font-size: 16px; flex-basis: 100%; }
+    }
+  </style>
+</head>
+<body>
+  <!-- ======================= LOGIN ======================= -->
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>🔐 จัดการผู้ใช้ระบบสต็อก</h1>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชีผู้ดูแลระบบ (admin)</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" autocomplete="on" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <!-- ======================= DASHBOARD ======================= -->
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>👥 จัดการผู้ใช้ระบบสต็อก</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <main class="page">
+      <div class="pills">
+        <span class="pill">ผู้ใช้ทั้งหมด<b id="countAll">0</b></span>
+        <span class="pill on">เปิดใช้งาน<b id="countOn">0</b></span>
+        <span class="pill off">ปิดใช้งาน<b id="countOff">0</b></span>
+      </div>
+      <div class="toolbar">
+        <input id="searchBox" type="search" placeholder="ค้นหาชื่อผู้ใช้ / ชื่อ-สกุล / ตำแหน่ง" aria-label="ค้นหาผู้ใช้" />
+        <button id="addBtn" type="button" class="btn primary">+ เพิ่มผู้ใช้ใหม่</button>
+      </div>
+
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr>
+              <th>ชื่อผู้ใช้</th><th>ชื่อ-สกุล</th><th>ตำแหน่ง</th><th>คลังที่เข้าได้</th><th>สถานะ LINE</th>
+              <th>สถานะบัญชี</th><th>เข้าใช้งานล่าสุด</th><th>จัดการ</th>
+            </tr>
+          </thead>
+          <tbody id="userRows"></tbody>
+        </table>
+        <div id="tableEmpty" class="empty" hidden>ไม่พบผู้ใช้</div>
+      </div>
+      <div id="userCards" class="cards"></div>
+      <div id="cardsEmpty" class="empty" hidden>ไม่พบผู้ใช้</div>
+    </main>
+  </section>
+
+  <!-- ======================= ADD / EDIT MODAL ======================= -->
+  <dialog id="userDialog" aria-labelledby="userDialogTitle">
+    <form id="userForm" class="modal-body" novalidate>
+      <h2 id="userDialogTitle">เพิ่มผู้ใช้ใหม่</h2>
+      <p id="userDialogSub" class="hint"></p>
+
+      <div id="usernameField">
+        <label for="fUsername">ชื่อผู้ใช้ (สำหรับล็อกอิน)</label>
+        <input id="fUsername" type="text" autocapitalize="none" autocomplete="off" maxlength="64" />
+        <p class="hint">a-z, A-Z, 0-9, จุด (.) ขีดล่าง (_) ขีดกลาง (-) ยาว 3-64 ตัว</p>
+      </div>
+
+      <label for="fFullName">ชื่อ-สกุล</label>
+      <input id="fFullName" type="text" maxlength="150" />
+
+      <label for="fEmail">อีเมล (ไม่บังคับ)</label>
+      <input id="fEmail" type="email" maxlength="255" autocomplete="off" />
+
+      <label for="fRole">ตำแหน่ง</label>
+      <select id="fRole">
+        <option value="warehouse">พนักงานคลัง</option>
+        <option value="sales">ฝ่ายขาย</option>
+        <option value="viewer">ผู้ดูข้อมูล</option>
+        <option value="admin">ผู้ดูแลระบบ</option>
+      </select>
+      <p id="roleHint" class="hint"></p>
+
+      <div id="whField">
+        <label>คลังที่อนุญาตให้ตัด/รับสต็อก</label>
+        <div id="whChecks" class="checks"></div>
+      </div>
+
+      <div id="pwFields">
+        <label for="fPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="fPassword" type="password" autocomplete="new-password" maxlength="128" />
+          <button type="button" class="pw-toggle" data-toggle="fPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <label for="fPassword2">ยืนยันรหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="fPassword2" type="password" autocomplete="new-password" maxlength="128" />
+          <button type="button" class="pw-toggle" data-toggle="fPassword2" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <p class="hint">อย่างน้อย 8 ตัวอักษร</p>
+      </div>
+
+      <div id="userFormError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="userDialog">ยกเลิก</button>
+        <button id="userSaveBtn" type="submit" class="btn primary">บันทึก</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= RESET PASSWORD MODAL ======================= -->
+  <dialog id="pwDialog" aria-labelledby="pwDialogTitle">
+    <form id="pwForm" class="modal-body" novalidate>
+      <h2 id="pwDialogTitle">เปลี่ยนรหัสผ่าน</h2>
+      <p id="pwDialogSub" class="hint"></p>
+      <label for="rPassword">รหัสผ่านใหม่</label>
+      <div class="pw-wrap">
+        <input id="rPassword" type="password" autocomplete="new-password" maxlength="128" />
+        <button type="button" class="pw-toggle" data-toggle="rPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+      </div>
+      <label for="rPassword2">ยืนยันรหัสผ่านใหม่</label>
+      <div class="pw-wrap">
+        <input id="rPassword2" type="password" autocomplete="new-password" maxlength="128" />
+        <button type="button" class="pw-toggle" data-toggle="rPassword2" aria-label="แสดงรหัสผ่าน">แสดง</button>
+      </div>
+      <p class="hint">อย่างน้อย 8 ตัวอักษร</p>
+      <div class="note">หลังเปลี่ยนรหัสผ่าน ผู้ใช้นี้จะถูกออกจากระบบทุกเซสชันที่ค้างอยู่ และต้องเข้าสู่ระบบใหม่ด้วยรหัสใหม่</div>
+      <div id="pwFormError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="pwDialog">ยกเลิก</button>
+        <button id="pwSaveBtn" type="submit" class="btn primary">บันทึกรหัสผ่านใหม่</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= CONFIRM MODAL ======================= -->
+  <dialog id="confirmDialog" aria-labelledby="confirmTitle">
+    <div class="modal-body">
+      <h2 id="confirmTitle">ยืนยัน</h2>
+      <p id="confirmText"></p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="confirmDialog">ยกเลิก</button>
+        <button id="confirmOk" type="button" class="btn primary">ยืนยัน</button>
+      </div>
+    </div>
+  </dialog>
+
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var ROLE_LABELS = { admin: "ผู้ดูแลระบบ", warehouse: "พนักงานคลัง", sales: "ฝ่ายขาย", viewer: "ผู้ดูข้อมูล" };
+      var USERNAME_RE = /^[a-zA-Z0-9._-]{3,64}$/;
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+
+      var state = { me: null, users: [], warehouses: [], editingId: null, pwUserId: null, confirmAction: null };
+
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined && text !== null) e.textContent = String(text);
+        return e;
+      }
+      function clear(node) { while (node.firstChild) node.removeChild(node.firstChild); }
+
+      // ---------------------------------------------------------- API
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) {
+          headers["Content-Type"] = "application/json";
+          init.body = JSON.stringify(opts.body);
+        }
+        var res;
+        try {
+          res = await fetch(path, init);
+        } catch (e) {
+          var netErr = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ");
+          netErr.status = 0;
+          throw netErr;
+        }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var detail = data && data.detail;
+          if (Array.isArray(detail)) detail = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(detail || ("เกิดข้อผิดพลาด (" + res.status + ")"));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      // ---------------------------------------------------------- toast
+      function toast(text, kind) {
+        var t = el("div", "toast " + (kind === "err" ? "err" : "ok"), text);
+        $("toasts").appendChild(t);
+        setTimeout(function () { if (t.parentNode) t.parentNode.removeChild(t); }, 3500);
+      }
+
+      function showBanner(id, text) {
+        var b = $(id);
+        b.textContent = text || "";
+        b.hidden = !text;
+      }
+
+      // ---------------------------------------------------------- views
+      function showLogin(message) {
+        state.me = null;
+        $("dashView").hidden = true;
+        $("loginView").hidden = false;
+        showBanner("loginError", message || "");
+        $("loginPassword").value = "";
+        setTimeout(function () { $("loginUsername").focus(); }, 0);
+      }
+
+      function showDash() {
+        $("loginView").hidden = true;
+        $("dashView").hidden = false;
+        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+      }
+
+      function handleApiError(err, bannerId) {
+        if (err.status === 401 && state.me) {
+          closeAllDialogs();
+          showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+          return;
+        }
+        if (bannerId) showBanner(bannerId, err.message);
+        else toast(err.message, "err");
+      }
+
+      // ---------------------------------------------------------- data
+      async function loadAll() {
+        var wh = await api("/api/admin/warehouses");
+        state.warehouses = wh.warehouses || [];
+        var data = await api("/api/admin/users");
+        state.users = data.users || [];
+        if (data.me) {
+          var mine = state.users.filter(function (u) { return u.id === data.me; })[0];
+          if (mine && state.me) state.me.full_name = mine.full_name;
+        }
+        render();
+      }
+
+      function fmtDate(iso) {
+        if (!iso) return "ยังไม่เคยเข้าใช้";
+        var d = new Date(iso);
+        if (isNaN(d.getTime())) return "-";
+        try {
+          return d.toLocaleString("th-TH", { timeZone: "Asia/Bangkok", year: "numeric", month: "short", day: "numeric",
+                                             hour: "2-digit", minute: "2-digit" });
+        } catch (e) { return d.toLocaleString(); }
+      }
+
+      function warehouseText(u) {
+        if (u.role === "admin") return "ทุกคลัง (อัตโนมัติ)";
+        if (u.role !== "warehouse") return "-";
+        var codes = u.warehouse_codes || [];
+        if (!codes.length) return "ยังไม่ได้กำหนดคลัง";
+        return codes.map(function (c) {
+          var w = state.warehouses.filter(function (x) { return x.code === c; })[0];
+          return w && w.name && w.name !== c ? c + " " + w.name : c;
+        }).join(", ");
+      }
+
+      function matches(u, q) {
+        if (!q) return true;
+        var hay = [u.username, u.full_name, u.email || "", u.role, ROLE_LABELS[u.role] || ""].join(" ").toLowerCase();
+        return hay.indexOf(q) !== -1;
+      }
+
+      function isMe(u) { return state.me && u.id === state.me.id; }
+
+      function badge(cls, text) { return el("span", "badge " + cls, text); }
+
+      function actionButtons(u) {
+        var box = el("div", "actions");
+        var edit = el("button", "btn small", "แก้ไข");
+        edit.type = "button";
+        edit.addEventListener("click", function () { openUserDialog(u); });
+        var pw = el("button", "btn small", "เปลี่ยนรหัส");
+        pw.type = "button";
+        pw.addEventListener("click", function () { openPwDialog(u); });
+        var act = el("button", "btn small" + (u.is_active ? " danger" : " primary"), u.is_active ? "ปิดใช้งาน" : "เปิดใช้งาน");
+        act.type = "button";
+        if (isMe(u)) {
+          act.disabled = true;
+          act.title = "ไม่สามารถปิดใช้งานบัญชีของตัวเองได้";
+          var wrap = el("span");
+          wrap.title = "ไม่สามารถปิดใช้งานบัญชีของตัวเองได้";
+          wrap.appendChild(act);
+          box.appendChild(edit); box.appendChild(pw); box.appendChild(wrap);
+          return box;
+        }
+        act.addEventListener("click", function () { confirmToggle(u); });
+        box.appendChild(edit); box.appendChild(pw); box.appendChild(act);
+        return box;
+      }
+
+      function render() {
+        var q = $("searchBox").value.trim().toLowerCase();
+        var all = state.users;
+        $("countAll").textContent = String(all.length);
+        $("countOn").textContent = String(all.filter(function (u) { return u.is_active; }).length);
+        $("countOff").textContent = String(all.filter(function (u) { return !u.is_active; }).length);
+
+        var list = all.filter(function (u) { return matches(u, q); });
+        var tbody = $("userRows");
+        var cards = $("userCards");
+        clear(tbody); clear(cards);
+
+        list.forEach(function (u) {
+          // table row (desktop)
+          var tr = el("tr", u.is_active ? "" : "inactive");
+          var tdUser = el("td");
+          tdUser.appendChild(el("strong", "", u.username));
+          if (isMe(u)) tdUser.appendChild(badge("you", "คุณ"));
+          tr.appendChild(tdUser);
+          var tdName = el("td", "", u.full_name);
+          if (u.email) tdName.appendChild(el("div", "hint", u.email));
+          tr.appendChild(tdName);
+          var tdRole = el("td"); tdRole.appendChild(badge("role-" + u.role, ROLE_LABELS[u.role] || u.role)); tr.appendChild(tdRole);
+          tr.appendChild(el("td", "wh-list", warehouseText(u)));
+          var tdLine = el("td"); tdLine.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม")); tr.appendChild(tdLine);
+          var tdAct = el("td"); tdAct.appendChild(badge(u.is_active ? "on" : "off", u.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน")); tr.appendChild(tdAct);
+          tr.appendChild(el("td", "", fmtDate(u.last_login_at)));
+          var tdBtns = el("td"); tdBtns.appendChild(actionButtons(u)); tr.appendChild(tdBtns);
+          tbody.appendChild(tr);
+
+          // card (mobile)
+          var card = el("div", "ucard" + (u.is_active ? "" : " inactive"));
+          var head = el("div", "ucard-head");
+          var left = el("div");
+          var nm = el("div", "ucard-name", u.username);
+          if (isMe(u)) nm.appendChild(badge("you", "คุณ"));
+          left.appendChild(nm);
+          left.appendChild(el("div", "ucard-full", u.full_name));
+          head.appendChild(left);
+          head.appendChild(badge(u.is_active ? "on" : "off", u.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน"));
+          card.appendChild(head);
+          var kv = el("div", "kv");
+          function kvRow(k, v) { kv.appendChild(el("div", "k", k)); if (typeof v === "string") kv.appendChild(el("div", "", v)); else kv.appendChild(v); }
+          var roleWrap = el("div"); roleWrap.appendChild(badge("role-" + u.role, ROLE_LABELS[u.role] || u.role));
+          kvRow("ตำแหน่ง", roleWrap);
+          kvRow("คลังที่เข้าได้", warehouseText(u));
+          var lineWrap = el("div"); lineWrap.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"));
+          kvRow("สถานะ LINE", lineWrap);
+          if (u.email) kvRow("อีเมล", u.email);
+          kvRow("เข้าใช้ล่าสุด", fmtDate(u.last_login_at));
+          card.appendChild(kv);
+          card.appendChild(actionButtons(u));
+          cards.appendChild(card);
+        });
+
+        $("tableEmpty").hidden = list.length !== 0;
+        $("cardsEmpty").hidden = list.length !== 0;
+      }
+
+      // ---------------------------------------------------------- dialogs
+      function openDialog(id) {
+        var d = $(id);
+        if (typeof d.showModal === "function") { if (!d.open) d.showModal(); }
+        else d.setAttribute("open", "");
+      }
+      function closeDialog(id) {
+        var d = $(id);
+        if (typeof d.close === "function") { if (d.open) d.close(); }
+        else d.removeAttribute("open");
+      }
+      function closeAllDialogs() { ["userDialog", "pwDialog", "confirmDialog"].forEach(closeDialog); }
+
+      function buildWarehouseChecks(selected) {
+        var box = $("whChecks");
+        clear(box);
+        if (!state.warehouses.length) {
+          box.appendChild(el("div", "hint", "ยังไม่มีคลังที่เปิดใช้งานในระบบ"));
+          return;
+        }
+        state.warehouses.forEach(function (w) {
+          var lab = el("label");
+          var cb = document.createElement("input");
+          cb.type = "checkbox";
+          cb.value = w.code;
+          cb.checked = (selected || []).indexOf(w.code) !== -1;
+          lab.appendChild(cb);
+          lab.appendChild(el("span", "", w.code + (w.name && w.name !== w.code ? " — " + w.name : "")));
+          box.appendChild(lab);
+        });
+      }
+      function selectedWarehouses() {
+        return Array.prototype.slice.call($("whChecks").querySelectorAll("input[type=checkbox]"))
+          .filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
+      }
+
+      function syncRoleUi() {
+        var role = $("fRole").value;
+        $("whField").hidden = role !== "warehouse";
+        var hints = {
+          admin: "ผู้ดูแลระบบตัดสต็อกได้ครบทุกคลัง และเข้าหน้าจัดการผู้ใช้นี้ได้",
+          warehouse: "พนักงานคลังตัดสต็อกได้เฉพาะคลังที่เลือกด้านล่าง",
+          sales: "ฝ่ายขายเช็กสต็อกได้อย่างเดียว ตัดสต็อกไม่ได้",
+          viewer: "ผู้ดูข้อมูลเช็กสต็อกได้อย่างเดียว ตัดสต็อกไม่ได้"
+        };
+        $("roleHint").textContent = hints[role] || "";
+      }
+
+      function resetPwVisibility(scope) {
+        Array.prototype.slice.call(scope.querySelectorAll(".pw-toggle")).forEach(function (b) {
+          var inp = $(b.getAttribute("data-toggle"));
+          if (inp) inp.type = "password";
+          b.textContent = "แสดง";
+        });
+      }
+
+      function openUserDialog(u) {
+        state.editingId = u ? u.id : null;
+        var form = $("userForm");
+        form.reset();
+        resetPwVisibility(form);
+        showBanner("userFormError", "");
+        $("userDialogTitle").textContent = u ? "แก้ไขผู้ใช้" : "เพิ่มผู้ใช้ใหม่";
+        $("userDialogSub").textContent = u ? "ชื่อผู้ใช้: " + u.username : "";
+        $("usernameField").hidden = !!u;
+        $("pwFields").hidden = !!u;
+        $("fUsername").value = "";
+        $("fFullName").value = u ? u.full_name : "";
+        $("fEmail").value = u && u.email ? u.email : "";
+        $("fRole").value = u ? u.role : "warehouse";
+        $("fPassword").value = "";
+        $("fPassword2").value = "";
+        var selfEdit = !!(u && isMe(u));
+        Array.prototype.slice.call($("fRole").options).forEach(function (o) {
+          o.disabled = selfEdit && o.value !== "admin";
+        });
+        buildWarehouseChecks(u ? u.warehouse_codes : []);
+        syncRoleUi();
+        if (selfEdit) $("roleHint").textContent = "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้";
+        openDialog("userDialog");
+        setTimeout(function () { (u ? $("fFullName") : $("fUsername")).focus(); }, 0);
+      }
+
+      function openPwDialog(u) {
+        state.pwUserId = u.id;
+        $("pwForm").reset();
+        resetPwVisibility($("pwForm"));
+        showBanner("pwFormError", "");
+        $("pwDialogSub").textContent = "ผู้ใช้: " + u.username + " (" + u.full_name + ")" +
+          (isMe(u) ? " — เป็นบัญชีของคุณเอง หลังเปลี่ยนจะต้องเข้าสู่ระบบใหม่" : "");
+        openDialog("pwDialog");
+        setTimeout(function () { $("rPassword").focus(); }, 0);
+      }
+
+      function confirmToggle(u) {
+        var disable = u.is_active;
+        $("confirmTitle").textContent = disable ? "ปิดใช้งานบัญชี" : "เปิดใช้งานบัญชี";
+        $("confirmText").textContent = disable
+          ? "ต้องการปิดใช้งาน \"" + u.username + "\" (" + u.full_name + ") ใช่หรือไม่? ผู้ใช้นี้จะถูกออกจากระบบทันทีและใช้งานบอทใน LINE ไม่ได้จนกว่าจะเปิดใช้งานอีกครั้ง"
+          : "ต้องการเปิดใช้งาน \"" + u.username + "\" (" + u.full_name + ") อีกครั้งใช่หรือไม่?";
+        $("confirmOk").className = "btn " + (disable ? "danger" : "primary");
+        $("confirmOk").textContent = disable ? "ปิดใช้งาน" : "เปิดใช้งาน";
+        state.confirmAction = async function () {
+          try {
+            await api("/api/admin/users/" + encodeURIComponent(u.id) + "/active", { method: "POST", body: { is_active: !disable } });
+            closeDialog("confirmDialog");
+            toast(disable ? "ปิดใช้งาน " + u.username + " แล้ว" : "เปิดใช้งาน " + u.username + " แล้ว", "ok");
+            await loadAll();
+          } catch (err) {
+            closeDialog("confirmDialog");
+            handleApiError(err);
+          }
+        };
+        openDialog("confirmDialog");
+      }
+
+      // ---------------------------------------------------------- events
+      document.addEventListener("click", function (ev) {
+        var t = ev.target;
+        if (!(t instanceof Element)) return;
+        var tg = t.closest("[data-toggle]");
+        if (tg) {
+          var inp = $(tg.getAttribute("data-toggle"));
+          var show = inp.type === "password";
+          inp.type = show ? "text" : "password";
+          tg.textContent = show ? "ซ่อน" : "แสดง";
+          return;
+        }
+        var cl = t.closest("[data-close]");
+        if (cl) closeDialog(cl.getAttribute("data-close"));
+      });
+
+      $("loginForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        var username = $("loginUsername").value.trim();
+        var password = $("loginPassword").value;
+        showBanner("loginError", "");
+        if (!username || !password) { showBanner("loginError", "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน"); return; }
+        $("loginBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
+          state.me = data.user;
+          $("loginPassword").value = "";
+          showDash();
+          await loadAll();
+        } catch (err) {
+          showBanner("loginError", err.message);
+        } finally {
+          $("loginBtn").disabled = false;
+        }
+      });
+
+      $("logoutBtn").addEventListener("click", async function () {
+        try { await api("/api/admin/logout", { method: "POST", body: {} }); } catch (e) {}
+        showLogin("");
+        toast("ออกจากระบบแล้ว", "ok");
+      });
+
+      $("refreshBtn").addEventListener("click", async function () {
+        try { await loadAll(); toast("รีเฟรชข้อมูลแล้ว", "ok"); } catch (err) { handleApiError(err); }
+      });
+
+      $("searchBox").addEventListener("input", render);
+      $("addBtn").addEventListener("click", function () { openUserDialog(null); });
+      $("fRole").addEventListener("change", syncRoleUi);
+
+      $("userForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        showBanner("userFormError", "");
+        var editing = state.editingId !== null;
+        var fullName = $("fFullName").value.trim();
+        var email = $("fEmail").value.trim();
+        var role = $("fRole").value;
+        var codes = role === "warehouse" ? selectedWarehouses() : [];
+        if (!fullName) { showBanner("userFormError", "กรุณากรอกชื่อ-สกุล"); return; }
+        if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showBanner("userFormError", "รูปแบบอีเมลไม่ถูกต้อง"); return; }
+        var body = { full_name: fullName, email: email || null, role: role, warehouse_codes: codes };
+        var path, method;
+        if (editing) {
+          path = "/api/admin/users/" + encodeURIComponent(state.editingId);
+          method = "PUT";
+        } else {
+          var username = $("fUsername").value.trim();
+          var pw = $("fPassword").value, pw2 = $("fPassword2").value;
+          if (!USERNAME_RE.test(username)) { showBanner("userFormError", "ชื่อผู้ใช้ต้องเป็น a-z, A-Z, 0-9, . _ - ยาว 3-64 ตัว"); return; }
+          if (pw.length < 8) { showBanner("userFormError", "รหัสผ่านต้องยาวอย่างน้อย 8 ตัวอักษร"); return; }
+          if (pw !== pw2) { showBanner("userFormError", "รหัสผ่านทั้งสองช่องไม่ตรงกัน"); return; }
+          body.username = username;
+          body.password = pw;
+          path = "/api/admin/users";
+          method = "POST";
+        }
+        $("userSaveBtn").disabled = true;
+        try {
+          await api(path, { method: method, body: body });
+          $("fPassword").value = ""; $("fPassword2").value = "";
+          closeDialog("userDialog");
+          toast(editing ? "บันทึกการแก้ไขแล้ว" : "เพิ่มผู้ใช้ " + body.username + " แล้ว", "ok");
+          await loadAll();
+        } catch (err) {
+          handleApiError(err, "userFormError");
+        } finally {
+          $("userSaveBtn").disabled = false;
+        }
+      });
+
+      $("pwForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        showBanner("pwFormError", "");
+        var pw = $("rPassword").value, pw2 = $("rPassword2").value;
+        if (pw.length < 8) { showBanner("pwFormError", "รหัสผ่านต้องยาวอย่างน้อย 8 ตัวอักษร"); return; }
+        if (pw !== pw2) { showBanner("pwFormError", "รหัสผ่านทั้งสองช่องไม่ตรงกัน"); return; }
+        $("pwSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/users/" + encodeURIComponent(state.pwUserId) + "/password",
+                               { method: "POST", body: { password: pw } });
+          $("rPassword").value = ""; $("rPassword2").value = "";
+          closeDialog("pwDialog");
+          if (data.self) {
+            showLogin("เปลี่ยนรหัสผ่านของบัญชีคุณแล้ว กรุณาเข้าสู่ระบบใหม่ด้วยรหัสใหม่");
+            return;
+          }
+          toast("เปลี่ยนรหัสผ่านแล้ว (ผู้ใช้ถูกออกจากระบบทุกเซสชัน)", "ok");
+          await loadAll();
+        } catch (err) {
+          handleApiError(err, "pwFormError");
+        } finally {
+          $("pwSaveBtn").disabled = false;
+        }
+      });
+
+      $("confirmOk").addEventListener("click", async function () {
+        if (!state.confirmAction) return;
+        $("confirmOk").disabled = true;
+        try { await state.confirmAction(); } finally { $("confirmOk").disabled = false; state.confirmAction = null; }
+      });
+
+      // ---------------------------------------------------------- boot
+      (async function boot() {
+        try {
+          var data = await api("/api/admin/me");
+          state.me = data.user;
+          showDash();
+          await loadAll();
+        } catch (err) {
+          showLogin(err.status === 403 ? err.message : "");
+        }
+      })();
+    })();
+  </script>
+</body>
+</html>

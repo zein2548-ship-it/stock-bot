@@ -1,14 +1,15 @@
-"""FastAPI application: LINE webhook + LIFF login API."""
+"""FastAPI application: LINE webhook + LIFF login API + web admin user management."""
 from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs
+from urllib.parse import parse_qs, urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -61,6 +62,7 @@ class LoginRateLimiter:
 
 
 login_limiter = LoginRateLimiter()
+admin_ip_limiter = LoginRateLimiter(max_attempts=30, window_seconds=300)
 
 
 # ------------------------------------------------------------------ app factory
@@ -190,6 +192,165 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 await request.app.state.line.reply_message(reply_token, messages)
         return {"ok": True}
 
+
+    # ---------------------------------------------------------- web admin: user management
+    async def require_admin(request: Request) -> dict[str, Any]:
+        token = request.cookies.get(ADMIN_COOKIE)
+        if not token or len(token) > 256:
+            raise _admin_error(401, "กรุณาเข้าสู่ระบบผู้ดูแล")
+        user = await db.get_web_session_user(hash_token(token))
+        if user is None:
+            raise _admin_error(401, "เซสชันหมดอายุหรือถูกยกเลิก กรุณาเข้าสู่ระบบใหม่")
+        if user["role"] != "admin":
+            raise _admin_error(403, "หน้านี้สำหรับผู้ดูแลระบบเท่านั้น")
+        return user
+
+    @app.get("/admin/users", response_class=HTMLResponse)
+    async def admin_users_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-users.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.post("/api/admin/login")
+    async def admin_login(payload: AdminLoginRequest, request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        _check_admin_csrf(request)
+        username = payload.username.strip()
+        ip_key = f"admin-ip:{_client_ip(request)}"
+        key = f"admin:{_client_ip(request)}:{username.lower()}"
+        if not admin_ip_limiter.allow(ip_key) or not login_limiter.allow(key):
+            raise _admin_error(429, "พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่")
+
+        user = await db.get_user_by_username(username) if username else None
+        if user is None:
+            verify_password(DUMMY_PASSWORD_HASH, payload.password)  # equalise timing
+            raise _admin_error(401, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+        if not verify_password(user["password_hash"], payload.password):
+            raise _admin_error(401, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+        if not user["is_active"]:
+            raise _admin_error(403, "บัญชีนี้ถูกปิดใช้งาน")
+        if user["role"] != "admin":
+            raise _admin_error(403, "หน้านี้สำหรับผู้ดูแลระบบเท่านั้น")
+
+        if password_needs_rehash(user["password_hash"]):
+            await db.update_password_hash(user["id"], hash_password(payload.password))
+        await db.touch_last_login(user["id"])
+
+        token = generate_session_token()
+        device = (request.headers.get("user-agent") or "")[:250] or None
+        await db.create_session(user["id"], hash_token(token), s.session_ttl_hours, "web", device)
+        login_limiter.reset(key)
+
+        resp = JSONResponse(
+            {"ok": True, "user": {"id": user["id"], "username": user["username"],
+                                  "full_name": user["full_name"], "role": user["role"]}},
+            headers={"Cache-Control": "no-store"},
+        )
+        resp.set_cookie(
+            ADMIN_COOKIE, token,
+            max_age=int(s.session_ttl_hours) * 3600,
+            httponly=True, samesite="lax", secure=_request_is_https(request), path="/",
+        )
+        return resp
+
+    @app.post("/api/admin/logout")
+    async def admin_logout(request: Request) -> JSONResponse:
+        _check_admin_csrf(request)
+        token = request.cookies.get(ADMIN_COOKIE)
+        if token and len(token) <= 256:
+            await db.revoke_session(hash_token(token))
+        resp = JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+        resp.delete_cookie(ADMIN_COOKIE, path="/", httponly=True, samesite="lax", secure=_request_is_https(request))
+        return resp
+
+    @app.get("/api/admin/me")
+    async def admin_me(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        return JSONResponse(
+            {"ok": True, "user": {"id": user["id"], "username": user["username"],
+                                  "full_name": user["full_name"], "role": user["role"]}},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/admin/warehouses")
+    async def admin_warehouses(request: Request) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_warehouses()
+        return JSONResponse(
+            {"ok": True, "warehouses": [{"id": w["id"], "code": w["code"], "name": w["name"]} for w in rows]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/admin/users")
+    async def admin_list_users(request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        rows = await db.list_users_with_warehouses()
+        return JSONResponse(
+            {"ok": True, "me": me["id"], "users": [_admin_user_summary(r) for r in rows]},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/admin/users")
+    async def admin_create_user(payload: AdminCreateUserRequest, request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        username = payload.username.strip()
+        if not USERNAME_RE.match(username):
+            raise _admin_error(400, "ชื่อผู้ใช้ต้องเป็น a-z, A-Z, 0-9, . _ - ยาว 3-64 ตัวอักษร")
+        full_name = _validate_full_name(payload.full_name)
+        email = _validate_email(payload.email)
+        role = _validate_role(payload.role)
+        password = _validate_password(payload.password)
+        codes = _validate_codes(payload.warehouse_codes)
+        try:
+            created = await db.create_user(username, email, hash_password(password), full_name, role, codes)
+        except db.AdminUserError as exc:
+            raise _db_admin_error(exc) from exc
+        return JSONResponse({"ok": True, "user": _admin_user_summary(created)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/users/{user_id}")
+    async def admin_update_user(user_id: int, payload: AdminUpdateUserRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        full_name = _validate_full_name(payload.full_name)
+        email = _validate_email(payload.email)
+        role = _validate_role(payload.role)
+        codes = _validate_codes(payload.warehouse_codes)
+        if user_id == me["id"] and role != "admin":
+            raise _admin_error(400, "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้")
+        try:
+            updated = await db.update_user(user_id, full_name, email, role, codes)
+        except db.AdminUserError as exc:
+            raise _db_admin_error(exc) from exc
+        return JSONResponse({"ok": True, "user": _admin_user_summary(updated)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/users/{user_id}/active")
+    async def admin_set_active(user_id: int, payload: AdminActiveRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        if user_id == me["id"] and not payload.is_active:
+            raise _admin_error(400, "ไม่สามารถปิดใช้งานบัญชีที่กำลังเข้าสู่ระบบอยู่ได้")
+        updated = await db.set_user_active(user_id, payload.is_active)
+        if updated is None:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        return JSONResponse({"ok": True, "user": _admin_user_summary(updated)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/users/{user_id}/password")
+    async def admin_reset_password(user_id: int, payload: AdminPasswordRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        password = _validate_password(payload.password)
+        updated = await db.reset_user_password(user_id, hash_password(password))
+        if updated is None:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        resp = JSONResponse({"ok": True, "user": _admin_user_summary(updated), "self": user_id == me["id"]},
+                            headers={"Cache-Control": "no-store"})
+        if user_id == me["id"]:
+            # own sessions were revoked -> clear the cookie so the UI asks to log in again
+            resp.delete_cookie(ADMIN_COOKIE, path="/", httponly=True, samesite="lax",
+                               secure=_request_is_https(request))
+        return resp
+
     return app
 
 
@@ -207,6 +368,119 @@ class LogoutRequest(BaseModel):
     unlink_line: bool = Field(default=True, alias="unlinkLine")
 
     model_config = {"populate_by_name": True}
+
+
+# ------------------------------------------------------------------ web admin: user management (/admin/users)
+ADMIN_COOKIE = "stockbot_admin_session"
+ADMIN_CSRF_HEADER_VALUE = "stockbot-admin"
+ADMIN_ROLES = ("admin", "warehouse", "sales", "viewer")
+USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,64}$")
+EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
+MIN_PASSWORD_LEN = 8
+MAX_PASSWORD_LEN = 128
+
+ADMIN_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Frame-Options": "DENY",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+}
+
+
+def _admin_error(status: int, detail: str) -> HTTPException:
+    return HTTPException(status_code=status, detail=detail, headers={"Cache-Control": "no-store"})
+
+
+def _request_is_https(request: Request) -> bool:
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    return proto == "https" or request.url.scheme == "https"
+
+
+def _check_admin_csrf(request: Request) -> None:
+    """Require the custom header and (if present) a same-origin Origin header."""
+    if request.headers.get("x-requested-with") != ADMIN_CSRF_HEADER_VALUE:
+        raise _admin_error(403, "คำขอไม่ถูกต้อง (CSRF) กรุณารีเฟรชหน้าแล้วลองใหม่")
+    origin = request.headers.get("origin")
+    if origin:
+        s: Settings = request.app.state.settings
+        allowed = {(request.headers.get("host") or "").lower(), (request.url.netloc or "").lower()}
+        if s.public_base_url:
+            allowed.add(urlparse(s.public_base_url).netloc.lower())
+        allowed.discard("")
+        if urlparse(origin).netloc.lower() not in allowed:
+            raise _admin_error(403, "คำขอมาจากแหล่งที่ไม่ได้รับอนุญาต (Origin ไม่ตรงกัน)")
+
+
+def _client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
+
+
+def _admin_user_summary(u: dict[str, Any]) -> dict[str, Any]:
+    def iso(v: Any) -> str | None:
+        return v.isoformat() if hasattr(v, "isoformat") else (str(v) if v else None)
+
+    return {
+        "id": u["id"],
+        "username": u["username"],
+        "email": u.get("email"),
+        "full_name": u["full_name"],
+        "role": u["role"],
+        "is_active": bool(u["is_active"]),
+        "line_linked": bool(u.get("line_linked")),
+        "warehouse_codes": list(u.get("warehouse_codes") or []),
+        "last_login_at": iso(u.get("last_login_at")),
+        "created_at": iso(u.get("created_at")),
+        "updated_at": iso(u.get("updated_at")),
+    }
+
+
+def _validate_role(role: Any) -> str:
+    if role not in ADMIN_ROLES:
+        raise _admin_error(400, "ตำแหน่งไม่ถูกต้อง (เลือกได้: admin, warehouse, sales, viewer)")
+    return str(role)
+
+
+def _validate_full_name(v: Any) -> str:
+    name = str(v or "").strip()
+    if not name or len(name) > 150:
+        raise _admin_error(400, "กรุณากรอกชื่อ-สกุล (ไม่เกิน 150 ตัวอักษร)")
+    return name
+
+
+def _validate_email(v: Any) -> str | None:
+    if v is None:
+        return None
+    email = str(v).strip()
+    if not email:
+        return None
+    if len(email) > 255 or not EMAIL_RE.match(email):
+        raise _admin_error(400, "รูปแบบอีเมลไม่ถูกต้อง")
+    return email
+
+
+def _validate_password(v: Any) -> str:
+    if not isinstance(v, str) or len(v) < MIN_PASSWORD_LEN:
+        raise _admin_error(400, f"รหัสผ่านต้องยาวอย่างน้อย {MIN_PASSWORD_LEN} ตัวอักษร")
+    if len(v) > MAX_PASSWORD_LEN:
+        raise _admin_error(400, f"รหัสผ่านต้องยาวไม่เกิน {MAX_PASSWORD_LEN} ตัวอักษร")
+    return v
+
+
+def _validate_codes(v: Any) -> list[str]:
+    if v is None:
+        return []
+    if not isinstance(v, list) or len(v) > 50 or not all(isinstance(c, str) and len(c) <= 32 for c in v):
+        raise _admin_error(400, "รายการคลังไม่ถูกต้อง")
+    return [c.strip() for c in v if c.strip()]
+
+
+def _db_admin_error(exc: db.AdminUserError) -> HTTPException:
+    status = {"duplicate_username": 409, "duplicate_email": 409, "not_found": 404}.get(exc.code, 400)
+    return _admin_error(status, exc.message)
 
 
 # ------------------------------------------------------------------ bot logic
@@ -399,6 +673,36 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
             available_after=result.get("available_after"),
         )
     ]
+
+
+# ------------------------------------------------------------------ web admin request models
+class AdminLoginRequest(BaseModel):
+    username: str = Field(default="", max_length=64)
+    password: str = Field(default="", max_length=256)
+
+
+class AdminCreateUserRequest(BaseModel):
+    username: str = Field(default="", max_length=128)
+    password: str = Field(default="", max_length=256)
+    full_name: str = Field(default="", max_length=300)
+    email: str | None = Field(default=None, max_length=300)
+    role: str = Field(default="viewer", max_length=32)
+    warehouse_codes: list[str] | None = Field(default=None)
+
+
+class AdminUpdateUserRequest(BaseModel):
+    full_name: str = Field(default="", max_length=300)
+    email: str | None = Field(default=None, max_length=300)
+    role: str = Field(default="viewer", max_length=32)
+    warehouse_codes: list[str] | None = Field(default=None)
+
+
+class AdminActiveRequest(BaseModel):
+    is_active: bool
+
+
+class AdminPasswordRequest(BaseModel):
+    password: str = Field(default="", max_length=256)
 
 
 app = create_app()
