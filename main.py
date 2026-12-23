@@ -14,7 +14,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 from decimal import Decimal, InvalidOperation
 from typing import Any
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse
@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from app import db, flex, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
-from app.parser import parse_message, validate_ref_no
+from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
 from app.security import (
     DUMMY_PASSWORD_HASH,
     ActionTokenError,
@@ -1124,6 +1124,231 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary)]
 
 
+# ------------------------------------------------------------------ LINE: stock action menu (รับเข้า / ตัดสต็อก / ปรับยอด)
+STOCK_MENU_TTL_SECONDS = 600
+STOCK_MENU_ACTIONS = ("in", "out", "adjust")
+STOCK_MENU_EXPIRED_MSG = "⌛ ปุ่มเมนูนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเช็กสินค้าใหม่อีกครั้ง"
+STOCK_MENU_INVALID_MSG = "ปุ่มเมนูไม่ถูกต้อง กรุณาเช็กสินค้าใหม่อีกครั้ง"
+
+
+def _menu_sig(secret: str, *parts: Any) -> str:
+    msg = "stock-menu:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def stock_menu_postback(secret: str, act: str, user_id: int, product_id: int = 0, action: str = "",
+                        warehouse_id: int = 0, now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + STOCK_MENU_TTL_SECONDS
+    if act == "sm":
+        fields = {"act": "sm", "k": action, "p": int(product_id), "u": int(user_id), "e": exp}
+        sig = _menu_sig(secret, "sm", action, product_id, user_id, exp)
+    elif act == "sw":
+        fields = {"act": "sw", "k": action, "p": int(product_id), "w": int(warehouse_id), "u": int(user_id), "e": exp}
+        sig = _menu_sig(secret, "sw", action, product_id, warehouse_id, user_id, exp)
+    else:
+        fields = {"act": "sx", "u": int(user_id), "e": exp}
+        sig = _menu_sig(secret, "sx", user_id, exp)
+    fields["s"] = sig
+    return urlencode(fields)
+
+
+async def _stock_menu_allowed(action: str, user: dict[str, Any], stock: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Active warehouses (from stock rows) where this user may perform the action, using live DB permissions."""
+    role = user["role"]
+    if action == "adjust":
+        return list(stock) if role == "admin" else []
+    if role not in ("admin", "warehouse"):
+        return []
+    if role == "admin":
+        return list(stock)
+    perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
+    flag = "can_receive" if action == "in" else "can_deduct"
+    return [r for r in stock if perms.get(r["code"]) and perms[r["code"]].get(flag)]
+
+
+async def _stock_menu_buttons(product: dict[str, Any], stock: list[dict[str, Any]], user: dict[str, Any],
+                              line_user_id: str, s: Settings) -> list[tuple[str, str]]:
+    out: list[tuple[str, str]] = []
+    labels = {"in": "📥 รับเข้า", "out": "✂️ ตัดสต็อก", "adjust": "🧮 ปรับยอด"}
+    for action in STOCK_MENU_ACTIONS:
+        if await _stock_menu_allowed(action, user, stock):
+            out.append((labels[action], stock_menu_postback(s.action_signing_secret, "sm", user["id"],
+                                                            int(product["id"]), action)))
+    return out
+
+
+def _menu_int(params: dict[str, list[str]], key: str) -> int | None:
+    v = (params.get(key) or [""])[0]
+    if not v.isdigit() or len(v) > 18:
+        return None
+    return int(v)
+
+
+async def handle_stock_menu_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                     line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    secret = s.action_signing_secret
+    sig = (params.get("s") or [""])[0]
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    if uid is None or exp is None or not line_user_id:
+        return [flex.text_message(STOCK_MENU_INVALID_MSG)]
+
+    if act == "sx":
+        if not hmac.compare_digest(sig, _menu_sig(secret, "sx", uid, exp)):
+            return [flex.text_message(STOCK_MENU_INVALID_MSG)]
+        if uid != user["id"]:
+            return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+        if await db.get_pending_stock(line_user_id, user["id"]):
+            await db.clear_pending_stock(user["id"], line_user_id)
+        return [flex.text_message("❌ ยกเลิกแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+
+    action = (params.get("k") or [""])[0]
+    pid = _menu_int(params, "p")
+    if action not in STOCK_MENU_ACTIONS or pid is None:
+        return [flex.text_message(STOCK_MENU_INVALID_MSG)]
+    wid = None
+    if act == "sm":
+        expected = _menu_sig(secret, "sm", action, pid, uid, exp)
+    else:
+        wid = _menu_int(params, "w")
+        if wid is None:
+            return [flex.text_message(STOCK_MENU_INVALID_MSG)]
+        expected = _menu_sig(secret, "sw", action, pid, wid, uid, exp)
+    if not hmac.compare_digest(sig, expected):
+        await _log("[postback] stock menu bad sig", user, line_user_id, None, "stock_menu_bad_sig")
+        return [flex.text_message(STOCK_MENU_INVALID_MSG)]
+    if uid != user["id"]:
+        await _log("[postback] stock menu wrong user", user, line_user_id, None, "stock_menu_wrong_user")
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message(STOCK_MENU_EXPIRED_MSG)]
+
+    product = await db.get_product_by_id_active(pid)
+    if not product:
+        return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+    stock = await db.get_stock_by_warehouse(pid)
+    allowed = await _stock_menu_allowed(action, user, stock)
+    label = flex.STOCK_ACTION_LABELS[action]
+    if not allowed:
+        await _log("[postback] stock menu forbidden", user, line_user_id, pid, "stock_menu_forbidden")
+        if action == "adjust":
+            return [flex.text_message("การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")]
+        if user["role"] not in ("admin", "warehouse"):
+            return [flex.text_message(f"บัญชีของคุณไม่มีสิทธิ์{label} (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)")]
+        return [flex.text_message(f"คุณไม่มีสิทธิ์{label}ในคลังใดเลย")]
+
+    if act == "sm":
+        buttons = []
+        for w in allowed:
+            name = str(w.get("name") or w["code"])
+            buttons.append((f"{name} (มีจริง {_fmt_menu_qty(w.get('on_hand_qty'))})"[:20] if len(name) > 12 else name,
+                            stock_menu_postback(secret, "sw", user["id"], pid, action, int(w["warehouse_id"]))))
+        await _log("[postback] stock menu picker", user, line_user_id, pid, f"stock_menu_{action}")
+        return [flex.warehouse_picker_card(action, product, allowed, buttons,
+                                           stock_menu_postback(secret, "sx", user["id"]))]
+
+    wh = next((w for w in allowed if int(w["warehouse_id"]) == wid), None)
+    if wh is None:
+        await _log("[postback] stock menu wh forbidden", user, line_user_id, pid, "stock_menu_wh_forbidden")
+        return [flex.text_message(f"ไม่พบคลังนี้ หรือคุณไม่มีสิทธิ์{label}ในคลังนี้")]
+    # a new warehouse choice replaces any earlier pending prompt
+    if await db.get_pending_stock(line_user_id, user["id"]):
+        await db.clear_pending_stock(user["id"], line_user_id)
+    await db.start_pending_stock(user["id"], line_user_id, pid, action, wh["code"])
+    await _log("[postback] stock menu prompt", user, line_user_id, pid, f"stock_prompt_{action}")
+    return [flex.text_message(_stock_prompt_text(action, product, wh))]
+
+
+def _fmt_menu_qty(v: Any) -> str:
+    try:
+        return f"{int(v):,}"
+    except Exception:
+        return str(v)
+
+
+def _stock_prompt_text(action: str, product: dict[str, Any], wh: dict[str, Any]) -> str:
+    unit = product.get("unit") or "ชิ้น"
+    head = (f"{flex.STOCK_ACTION_ICONS[action]} {flex.STOCK_ACTION_LABELS[action]}: {product['sku']} ({product['name']})\n"
+            f"คลัง: {wh.get('name') or wh['code']} ({wh['code']})\n"
+            f"คงเหลือปัจจุบัน (มีจริง): {_fmt_menu_qty(wh.get('on_hand_qty'))} {unit}"
+            f" · พร้อมขาย {_fmt_menu_qty(wh.get('available_qty'))} {unit}\n\n")
+    if action == "in":
+        body = ("พิมพ์ จำนวนรับเข้า และ เลขที่เอกสาร (จำเป็น) คั่นด้วยเว้นวรรค\n"
+                "เช่น  10 PO-001\n"
+                "ใส่หมายเหตุต่อท้ายได้ เช่น  10 PO-001 ของเข้าจากโรงงาน")
+    elif action == "out":
+        body = ("พิมพ์ จำนวนที่ตัด และ เลขที่เอกสาร (จำเป็น) คั่นด้วยเว้นวรรค\n"
+                "เช่น  2 SO-001\n"
+                "ใส่หมายเหตุต่อท้ายได้ เช่น  2 SO-001 ส่งลูกค้า")
+    else:
+        body = ("พิมพ์ ยอดคงเหลือใหม่ที่นับได้จริง (ไม่ใช่ส่วนต่าง) และ เลขที่เอกสาร (จำเป็น) คั่นด้วยเว้นวรรค\n"
+                "เช่น  15 ADJ-001\n"
+                "ใส่หมายเหตุต่อท้ายได้ เช่น  15 ADJ-001 นับสต็อกประจำเดือน")
+    return head + body + "\n\nพิมพ์ภายใน 10 นาที · พิมพ์ ยกเลิก เพื่อยกเลิก"
+
+
+_MENU_QTY_RE = re.compile(r"^\d{1,7}$")
+
+
+def _parse_stock_prompt_reply(action: str, text: str) -> tuple[int | None, str | None, str | None, str | None]:
+    """Returns (qty, ref_no, note, error)."""
+    cleaned = " ".join(text.translate(THAI_DIGITS).split())
+    tokens = cleaned.split(" ") if cleaned else []
+    label = "ยอดคงเหลือใหม่" if action == "adjust" else ("จำนวนรับเข้า" if action == "in" else "จำนวนที่ตัด")
+    example = {"in": "10 PO-001", "out": "2 SO-001", "adjust": "15 ADJ-001"}[action]
+    if not tokens:
+        return None, None, None, f"กรุณาพิมพ์{label}และเลขที่เอกสาร เช่น  {example}"
+    qty_tok = tokens[0].replace(",", "")
+    if not _MENU_QTY_RE.match(qty_tok):
+        return None, None, None, f"{label}ต้องเป็นจำนวนเต็ม เช่น  {example}"
+    qty = int(qty_tok)
+    if action in ("in", "out") and qty <= 0:
+        return None, None, None, f"{label}ต้องมากกว่า 0"
+    if qty > 1_000_000:
+        return None, None, None, "จำนวนมากเกินไป"
+    if len(tokens) < 2:
+        return None, None, None, f"กรุณาระบุเลขที่เอกสาร (จำเป็น) ต่อท้าย{label} เช่น  {example}"
+    ref_no, err = validate_ref_no(tokens[1])
+    if err or not ref_no:
+        return None, None, None, err or "กรุณาระบุเลขที่เอกสาร"
+    note = " ".join(tokens[2:]).strip() or None
+    if note and len(note) > 500:
+        return None, None, None, "หมายเหตุยาวเกิน 500 ตัวอักษร"
+    return qty, ref_no, note, None
+
+
+async def handle_stock_prompt_reply(text: str, pending: dict[str, Any], user: dict[str, Any],
+                                    line_user_id: str, s: Settings) -> list[dict[str, Any]] | None:
+    """Handle '<qty> <ref_no> [note]'. Returns None when the text should be treated as a product search."""
+    action = pending["action"]
+    first = text.strip().split(" ")[0] if text.strip() else ""
+    looks_numeric = bool(re.match(r"^[0-9๐-๙]", first))
+    qty, ref_no, note, err = _parse_stock_prompt_reply(action, text)
+    if err:
+        if not looks_numeric:
+            return None  # not a reply: let it fall through to search
+        return [flex.text_message("⚠️ " + err + "\n(รายการยังค้างอยู่ พิมพ์ใหม่ได้เลย หรือพิมพ์ ยกเลิก)")]
+
+    product = await db.get_product_by_id_active(pending["product_id"])
+    if not product:
+        await db.clear_pending_stock(user["id"], line_user_id)
+        return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+    kind = {"in": "receive", "out": "deduct", "adjust": "adjust"}[action]
+    cmd = Command(kind, sku=product["sku"], warehouse_code=pending["warehouse_code"], qty=int(qty),
+                  ref_no=ref_no, note=note)
+    raw = f"[stock menu] {text}"
+    if kind == "deduct":
+        msgs = await handle_deduct_request(cmd, raw, user, line_user_id, s)
+    else:
+        msgs = await handle_stock_request(cmd, raw, user, line_user_id, s)
+    # clear the prompt once the confirmation card was produced; keep it on validation/permission errors
+    blob = json.dumps(msgs, ensure_ascii=False)
+    if "a=confirm&" in blob or "a=cs&" in blob:
+        await db.clear_pending_stock(user["id"], line_user_id)
+    return msgs
+
+
 # ------------------------------------------------------------------ bot logic
 async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
     etype = event.get("type")
@@ -1166,11 +1391,17 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         await _log(text, None, line_user_id, None, "not_logged_in")
         return [flex.login_prompt_card(s.liff_url)]
 
+    stock_pending = await db.get_pending_stock(line_user_id, user["id"]) if line_user_id else None
+
     if cmd.kind == "help":
+        if stock_pending:
+            await db.clear_pending_stock(user["id"], line_user_id)
         await _log(text, user, line_user_id, None, "help")
         return [flex.help_message(user["role"])]
 
     if cmd.kind == "logout":
+        if stock_pending:
+            await db.clear_pending_stock(user["id"], line_user_id)
         await db.revoke_user_sessions(user["id"])
         await db.unlink_line_user(user["id"])
         await _log(text, user, line_user_id, None, "logout")
@@ -1179,6 +1410,18 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "empty":
         return [flex.help_message(user["role"])]
 
+    if stock_pending and cmd.kind == "search":
+        # While a stock-menu prompt is open, plain text is the "<qty> <ref_no> [note]" reply,
+        # unless it looks like a product lookup (then handle it as a normal search).
+        reply = await handle_stock_prompt_reply(text, stock_pending, user, line_user_id, s)
+        if reply is not None:
+            return reply
+        await db.clear_pending_stock(user["id"], line_user_id)
+
+    if stock_pending and cmd.kind != "search":
+        # Any other recognisable command cancels the pending prompt and runs normally.
+        await db.clear_pending_stock(user["id"], line_user_id)
+
     if cmd.kind == "create_product":
         return await handle_create_product_request(cmd, text, user, line_user_id, s)
 
@@ -1186,6 +1429,10 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await handle_bind_photo_request(cmd, text, user, line_user_id, s)
 
     if cmd.kind == "photo_done":
+        if stock_pending:
+            await db.clear_pending_stock(user["id"], line_user_id)
+            await _log(text, user, line_user_id, stock_pending["product_id"], "stock_prompt_cancelled")
+            return [flex.text_message("❌ ยกเลิกรายการแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
         pending = await db.get_pending_photo(line_user_id, user["id"]) if line_user_id else None
         if pending:
             await db.clear_pending_photo(user["id"], line_user_id)
@@ -1200,10 +1447,11 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "deduct":
         return await handle_deduct_request(cmd, text, user, line_user_id, s)
 
-    return await handle_search(cmd.query, text, user, line_user_id)
+    return await handle_search(cmd.query, text, user, line_user_id, s)
 
 
-async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id: str | None) -> list[dict[str, Any]]:
+async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id: str | None,
+                        s: Settings) -> list[dict[str, Any]]:
     product = await db.find_product_exact(query)
     matches: list[dict[str, Any]] = []
     if product is None:
@@ -1229,7 +1477,8 @@ async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id
 
     stock = await db.get_stock_by_warehouse(product["id"])
     await _log(raw, user, line_user_id, product["id"], "stock")
-    return [flex.product_stock_card(product, stock, user["role"])]
+    menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
+    return [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu)]
 
 
 async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
@@ -1292,14 +1541,21 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
     if pact in ("cp_ok", "cp_no"):
         return await handle_product_draft_postback(pact, params, user, line_user_id, s)
 
+    if pact in ("sm", "sw", "sx"):
+        return await handle_stock_menu_postback(pact, params, user, line_user_id, s)
+
     if action == "cancel":
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
+        if line_user_id and await db.get_pending_stock(line_user_id, user["id"]):
+            await db.clear_pending_stock(user["id"], line_user_id)
         return [flex.text_message("ยกเลิกการตัดสต็อกแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
 
     if action == "xs":
         kind = (params.get("k") or [""])[0]
         label = "การรับเข้าสต็อก" if kind == "r" else ("การปรับยอด" if kind == "j" else "รายการ")
         await _log("[postback] stock cancel", user, line_user_id, None, "stock_cancelled")
+        if line_user_id and await db.get_pending_stock(line_user_id, user["id"]):
+            await db.clear_pending_stock(user["id"], line_user_id)
         return [flex.text_message(f"ยกเลิก{label}แล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
 
     if action == "cs":

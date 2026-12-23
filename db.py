@@ -1339,3 +1339,65 @@ async def clear_pending_photo(user_id: int, line_user_id: str) -> None:
         """,
         (user_id, line_user_id),
     )
+
+
+# ------------------------------------------------------------------ LINE: pending stock menu prompts (chatbot_logs)
+PENDING_STOCK_TTL_MINUTES = 10
+STOCK_PENDING_TYPES = ("pending_stock_in", "pending_stock_out", "pending_stock_adj")
+
+
+async def get_product_by_id_active(product_id: int) -> dict[str, Any] | None:
+    return await fetch_one(_PRODUCT_SELECT + " WHERE p.is_active AND p.id = %s LIMIT 1", (product_id,))
+
+
+async def start_pending_stock(user_id: int, line_user_id: str, product_id: int, action: str,
+                              warehouse_code: str) -> None:
+    import json
+
+    rtype = {"in": "pending_stock_in", "out": "pending_stock_out", "adjust": "pending_stock_adj"}[action]
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (user_id, line_user_id, json.dumps({"wh": warehouse_code}), product_id, rtype),
+    )
+
+
+async def get_pending_stock(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    """Active stock prompt: latest pending_stock_*/stock_prompt_cleared row must be a fresh pending one."""
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT l.id, l.user_id, l.matched_product_id, l.raw_query, l.response_type,
+               l.created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs l
+        WHERE l.line_user_id = %s
+          AND l.response_type IN ('pending_stock_in', 'pending_stock_out', 'pending_stock_adj', 'stock_prompt_cleared')
+        ORDER BY l.id DESC LIMIT 1
+        """,
+        (PENDING_STOCK_TTL_MINUTES, line_user_id),
+    )
+    if not row or row["response_type"] not in STOCK_PENDING_TYPES or row["matched_product_id"] is None:
+        return None
+    if not row["fresh"] or row["user_id"] != user_id:
+        return None
+    try:
+        wh = str(json.loads(row["raw_query"]).get("wh") or "")
+    except Exception:
+        return None
+    if not wh:
+        return None
+    action = {"pending_stock_in": "in", "pending_stock_out": "out", "pending_stock_adj": "adjust"}[row["response_type"]]
+    return {"id": row["id"], "product_id": int(row["matched_product_id"]), "action": action, "warehouse_code": wh}
+
+
+async def clear_pending_stock(user_id: int, line_user_id: str) -> None:
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type)
+        VALUES (%s, %s, '[stock menu] cleared', 'stock_prompt_cleared')
+        """,
+        (user_id, line_user_id),
+    )

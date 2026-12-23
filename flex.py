@@ -106,7 +106,9 @@ def product_stock_card(
     product: dict[str, Any],
     stock_rows: list[dict[str, Any]],
     user_role: str = "viewer",
+    stock_menu_buttons: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
+    """stock_menu_buttons: list of (label, signed postback data) for รับเข้า / ตัดสต็อก / ปรับยอด."""
     unit = product.get("unit") or "ชิ้น"
     header_lines: list[dict[str, Any]] = [
         _txt(product.get("name", "-"), weight="bold", size="lg", color=DARK),
@@ -184,26 +186,23 @@ def product_stock_card(
     if hero:
         bubble["hero"] = hero
 
-    if user_role in ("admin", "warehouse"):
-        buttons = []
-        for r in stock_rows[:5]:
-            if int(r.get("available_qty") or 0) <= 0:
-                continue
-            buttons.append(
+    menu = stock_menu_buttons or []
+    if menu:
+        bubble["footer"] = {
+            "type": "box",
+            "layout": "horizontal" if len(menu) <= 3 else "vertical",
+            "spacing": "sm",
+            "contents": [
                 {
                     "type": "button",
-                    "style": "secondary",
+                    "style": "primary" if i == 0 else "secondary",
                     "height": "sm",
-                    "margin": "sm",
-                    "action": {
-                        "type": "message",
-                        "label": f"ตัดจาก {r.get('name') or r.get('code')}"[:20],
-                        "text": f"ตัด {product.get('sku')} {r.get('code')} 1",
-                    },
+                    **({"color": BRAND} if i == 0 else {}),
+                    "action": {"type": "postback", "label": label[:20], "data": data, "displayText": label},
                 }
-            )
-        if buttons:
-            bubble["footer"] = {"type": "box", "layout": "vertical", "contents": buttons}
+                for i, (label, data) in enumerate(menu)
+            ],
+        }
 
     alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
     return _flex(alt, bubble)
@@ -612,3 +611,48 @@ def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: boo
     if hero:
         bubble["hero"] = hero
     return _flex(f"เพิ่มรูปสินค้า {sku} แล้ว (รวม {count} รูป)", bubble)
+
+
+# ------------------------------------------------------------------ stock menu: warehouse picker
+STOCK_ACTION_LABELS = {"in": "รับเข้า", "out": "ตัดสต็อก", "adjust": "ปรับยอด"}
+STOCK_ACTION_ICONS = {"in": "📥", "out": "✂️", "adjust": "🧮"}
+
+
+def warehouse_picker_card(
+    action: str,
+    product: dict[str, Any],
+    warehouses: list[dict[str, Any]],
+    buttons: list[tuple[str, str]],
+    cancel_data: str,
+) -> dict[str, Any]:
+    """warehouses rows: code, name, on_hand_qty, available_qty. buttons aligned with warehouses: (label, postback)."""
+    label = STOCK_ACTION_LABELS.get(action, action)
+    unit = product.get("unit") or "ชิ้น"
+    body: list[dict[str, Any]] = [
+        _txt(f"{STOCK_ACTION_ICONS.get(action, '')} {label}: เลือกคลัง", weight="bold", size="lg", color=BRAND),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+        _txt(f"SKU: {product.get('sku', '-')}", size="sm", color=MUTED),
+        {"type": "separator", "margin": "md"},
+    ]
+    for w in warehouses:
+        body.append({
+            "type": "box",
+            "layout": "horizontal",
+            "margin": "sm",
+            "contents": [
+                _txt(str(w.get("name") or w.get("code")), size="sm", flex=5),
+                _txt(f"มีจริง {_fmt_qty(w.get('on_hand_qty'))}", size="xs", color=MUTED, flex=3, align="end"),
+                _txt(f"พร้อมขาย {_fmt_qty(w.get('available_qty'))}", size="xs", color=MUTED, flex=4, align="end"),
+            ],
+        })
+    body.append(_txt(f"หน่วย: {unit} · แสดงเฉพาะคลังที่คุณมีสิทธิ์", size="xs", color=MUTED, margin="md"))
+    footer: list[dict[str, Any]] = [
+        {"type": "button", "style": "primary", "color": BRAND, "height": "sm", "margin": "sm",
+         "action": {"type": "postback", "label": lbl[:20], "data": data, "displayText": lbl[:20]}}
+        for lbl, data in buttons
+    ]
+    footer.append({"type": "button", "style": "secondary", "height": "sm", "margin": "sm",
+                   "action": {"type": "postback", "label": "ยกเลิก", "data": cancel_data, "displayText": "ยกเลิก"}})
+    bubble = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "vertical", "contents": footer}}
+    return _flex(f"{label} {product.get('sku', '')}: เลือกคลัง", bubble)
