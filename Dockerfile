@@ -10,9 +10,11 @@ WORKDIR /app
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
-COPY app ./app
-COPY scripts ./scripts
-COPY sql ./sql
+RUN mkdir -p app/static scripts sql && touch scripts/__init__.py
+COPY __init__.py config.py db.py flex.py line_client.py main.py parser.py security.py ./app/
+COPY liff-login.html ./app/static/
+COPY create_user.py ./scripts/
+COPY 001_schema.sql 002_seed_demo.sql ./sql/
 
 RUN useradd --create-home --uid 10001 appuser && chown -R appuser /app
 USER appuser
