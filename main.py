@@ -1,0 +1,404 @@
+"""FastAPI application: LINE webhook + LIFF login API."""
+from __future__ import annotations
+
+import json
+import logging
+import time
+from collections import defaultdict, deque
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs
+
+from fastapi import FastAPI, Header, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse
+from pydantic import BaseModel, Field
+
+from app import db, flex
+from app.config import ConfigError, Settings, get_settings
+from app.line_client import LineClient
+from app.parser import parse_message
+from app.security import (
+    DUMMY_PASSWORD_HASH,
+    ActionTokenError,
+    ActionTokenExpired,
+    create_deduct_token,
+    generate_session_token,
+    hash_password,
+    hash_token,
+    new_idempotency_key,
+    password_needs_rehash,
+    verify_deduct_token,
+    verify_line_signature,
+    verify_password,
+)
+
+log = logging.getLogger(__name__)
+STATIC_DIR = Path(__file__).parent / "static"
+
+DEDUCT_ROLES = ("admin", "warehouse")
+
+
+# ------------------------------------------------------------------ simple login rate limit
+class LoginRateLimiter:
+    def __init__(self, max_attempts: int = 8, window_seconds: int = 300) -> None:
+        self.max_attempts = max_attempts
+        self.window = window_seconds
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def allow(self, key: str) -> bool:
+        now = time.time()
+        q = self._hits[key]
+        while q and now - q[0] > self.window:
+            q.popleft()
+        if len(q) >= self.max_attempts:
+            return False
+        q.append(now)
+        return True
+
+    def reset(self, key: str) -> None:
+        self._hits.pop(key, None)
+
+
+login_limiter = LoginRateLimiter()
+
+
+# ------------------------------------------------------------------ app factory
+def create_app(settings: Settings | None = None) -> FastAPI:
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        s = settings or get_settings()
+        s.validate_required()
+        logging.basicConfig(level=s.log_level)
+        app.state.settings = s
+        await db.open_pool(s.database_url, s.db_pool_min, s.db_pool_max)
+        app.state.line = LineClient(s.line_channel_access_token)
+        try:
+            yield
+        finally:
+            await app.state.line.aclose()
+            await db.close_pool()
+
+    app = FastAPI(title="LINE OA Stock Bot", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None)
+
+    # ---------------------------------------------------------- basic routes
+    @app.get("/health")
+    async def health() -> dict[str, Any]:
+        return {"status": "ok"}
+
+    @app.get("/api/config/public")
+    async def public_config(request: Request) -> dict[str, Any]:
+        s: Settings = request.app.state.settings
+        return {"liffId": s.liff_id}
+
+    @app.get("/liff/login", response_class=HTMLResponse)
+    async def liff_login(request: Request) -> HTMLResponse:
+        s: Settings = request.app.state.settings
+        html = (STATIC_DIR / "liff-login.html").read_text(encoding="utf-8")
+        # json.dumps produces a safe JS string literal; additionally escape "</" to avoid breaking out of <script>
+        injected = json.dumps(s.liff_id).replace("</", "<\\/")
+        html = html.replace('"__LIFF_ID__"', injected)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"})
+
+    # ---------------------------------------------------------- auth
+    @app.post("/api/auth/login")
+    async def login(payload: LoginRequest, request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        line: LineClient = request.app.state.line
+        ip = request.client.host if request.client else "unknown"
+        key = f"{ip}:{payload.username.lower()}"
+        if not login_limiter.allow(key):
+            raise HTTPException(status_code=429, detail="พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่")
+
+        # If a LIFF ID token is supplied it must be valid (never trust a raw LINE user id from the client)
+        line_user_id: str | None = None
+        if payload.id_token:
+            claims = await line.verify_id_token(payload.id_token, s.effective_liff_channel_id)
+            if not claims:
+                raise HTTPException(status_code=401, detail="ยืนยันตัวตน LINE ไม่สำเร็จ กรุณาเปิดหน้านี้จากแอป LINE อีกครั้ง")
+            line_user_id = str(claims["sub"])
+
+        user = await db.get_user_by_username(payload.username)
+        if user is None:
+            verify_password(DUMMY_PASSWORD_HASH, payload.password)  # equalise timing
+            raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+        if not verify_password(user["password_hash"], payload.password):
+            raise HTTPException(status_code=401, detail="ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
+        if not user["is_active"]:
+            raise HTTPException(status_code=403, detail="บัญชีนี้ถูกระงับการใช้งาน")
+
+        if password_needs_rehash(user["password_hash"]):
+            await db.update_password_hash(user["id"], hash_password(payload.password))
+
+        if line_user_id:
+            await db.link_line_user(user["id"], line_user_id)
+        else:
+            await db.touch_last_login(user["id"])
+
+        token = generate_session_token()
+        platform = "line_liff" if line_user_id else "web"
+        device = (request.headers.get("user-agent") or "")[:250] or None
+        await db.create_session(user["id"], hash_token(token), s.session_ttl_hours, platform, device)
+        login_limiter.reset(key)
+
+        return JSONResponse(
+            {
+                "ok": True,
+                "sessionToken": token,
+                "expiresInHours": s.session_ttl_hours,
+                "lineLinked": bool(line_user_id),
+                "user": {"username": user["username"], "fullName": user["full_name"], "role": user["role"]},
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/auth/logout")
+    async def logout(payload: LogoutRequest, authorization: str | None = Header(default=None)) -> dict[str, Any]:
+        token = payload.session_token
+        if not token and authorization and authorization.lower().startswith("bearer "):
+            token = authorization[7:].strip()
+        if not token:
+            raise HTTPException(status_code=401, detail="ไม่พบ session token")
+        th = hash_token(token)
+        user = await db.get_session_user(th)
+        await db.revoke_session(th)
+        if user and payload.unlink_line:
+            await db.revoke_user_sessions(user["id"])
+            await db.unlink_line_user(user["id"])
+        return {"ok": True}
+
+    # ---------------------------------------------------------- LINE webhook
+    @app.post("/webhook/line")
+    async def line_webhook(request: Request, x_line_signature: str | None = Header(default=None)) -> dict[str, Any]:
+        s: Settings = request.app.state.settings
+        body = await request.body()
+        if not verify_line_signature(s.line_channel_secret, body, x_line_signature):
+            raise HTTPException(status_code=401, detail="invalid signature")
+        try:
+            payload = json.loads(body.decode("utf-8") or "{}")
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise HTTPException(status_code=400, detail="invalid json")
+
+        for event in payload.get("events", []) or []:
+            try:
+                messages = await handle_event(event, s)
+            except Exception:
+                log.exception("error handling LINE event")
+                messages = [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+            reply_token = event.get("replyToken")
+            if messages and reply_token:
+                await request.app.state.line.reply_message(reply_token, messages)
+        return {"ok": True}
+
+    return app
+
+
+# ------------------------------------------------------------------ request models
+class LoginRequest(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=256)
+    id_token: str | None = Field(default=None, max_length=4096, alias="idToken")
+
+    model_config = {"populate_by_name": True}
+
+
+class LogoutRequest(BaseModel):
+    session_token: str | None = Field(default=None, max_length=256, alias="sessionToken")
+    unlink_line: bool = Field(default=True, alias="unlinkLine")
+
+    model_config = {"populate_by_name": True}
+
+
+# ------------------------------------------------------------------ bot logic
+async def handle_event(event: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    etype = event.get("type")
+    source = event.get("source") or {}
+    line_user_id = source.get("userId")
+
+    if etype == "follow":
+        return [flex.login_prompt_card(s.liff_url, "ยินดีต้อนรับ! กรุณาเข้าสู่ระบบเพื่อเริ่มเช็กสต็อกสินค้า")]
+
+    if etype == "message" and (event.get("message") or {}).get("type") == "text":
+        return await handle_text(event, line_user_id, s)
+
+    if etype == "postback":
+        return await handle_postback(event, line_user_id, s)
+
+    return []
+
+
+async def _log(text: str, user: dict[str, Any] | None, line_user_id: str | None,
+               product_id: int | None, response_type: str) -> None:
+    await db.log_chat(text, user["id"] if user else None, line_user_id, product_id, response_type)
+
+
+async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    text = str((event.get("message") or {}).get("text") or "")
+    cmd = parse_message(text)
+    user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+
+    if cmd.kind == "login":
+        if user:
+            await _log(text, user, line_user_id, None, "login_already")
+            return [flex.text_message(f"คุณเข้าสู่ระบบอยู่แล้วในชื่อ {user['full_name']} ({flex.ROLE_LABELS.get(user['role'], user['role'])})")]
+        await _log(text, None, line_user_id, None, "login_prompt")
+        return [flex.login_prompt_card(s.liff_url)]
+
+    if user is None:
+        await _log(text, None, line_user_id, None, "not_logged_in")
+        return [flex.login_prompt_card(s.liff_url)]
+
+    if cmd.kind == "help":
+        await _log(text, user, line_user_id, None, "help")
+        return [flex.help_message(user["role"])]
+
+    if cmd.kind == "logout":
+        await db.revoke_user_sessions(user["id"])
+        await db.unlink_line_user(user["id"])
+        await _log(text, user, line_user_id, None, "logout")
+        return [flex.text_message("ออกจากระบบเรียบร้อยแล้ว ✅\nพิมพ์ \"ล็อกอิน\" เพื่อเข้าสู่ระบบอีกครั้ง")]
+
+    if cmd.kind == "empty":
+        return [flex.help_message(user["role"])]
+
+    if cmd.kind == "deduct":
+        return await handle_deduct_request(cmd, text, user, line_user_id, s)
+
+    return await handle_search(cmd.query, text, user, line_user_id)
+
+
+async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id: str | None) -> list[dict[str, Any]]:
+    product = await db.find_product_exact(query)
+    matches: list[dict[str, Any]] = []
+    if product is None:
+        matches = await db.search_products(query, limit=6)
+        if len(matches) == 1:
+            product = matches[0]
+        elif len(matches) > 1:
+            # exact name match wins
+            exact = [m for m in matches if str(m.get("name", "")).strip().lower() == query.strip().lower()]
+            if len(exact) == 1:
+                product = exact[0]
+
+    if product is None and not matches:
+        await _log(raw, user, line_user_id, None, "not_found")
+        return [flex.text_message(f"ไม่พบสินค้า \"{query}\" 🔍\nลองพิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้าบางส่วน")]
+
+    if product is None:
+        await _log(raw, user, line_user_id, None, "suggestions")
+        return [
+            flex.text_message(f"พบสินค้าที่ใกล้เคียงกับ \"{query}\" {len(matches)} รายการ เลือกดูสต็อกได้เลย"),
+            flex.suggestions_card(query, matches),
+        ]
+
+    stock = await db.get_stock_by_warehouse(product["id"])
+    await _log(raw, user, line_user_id, product["id"], "stock")
+    return [flex.product_stock_card(product, stock, user["role"])]
+
+
+async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                s: Settings) -> list[dict[str, Any]]:
+    if user["role"] not in DEDUCT_ROLES:
+        await _log(raw, user, line_user_id, None, "deduct_forbidden")
+        return [flex.text_message("บัญชีของคุณไม่มีสิทธิ์ตัดสต็อก (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)")]
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, "deduct_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+
+    product = await db.find_product_exact(cmd.sku) or await db.get_product_by_sku(cmd.sku)
+    if product is None:
+        await _log(raw, user, line_user_id, None, "deduct_product_not_found")
+        return [flex.text_message(f"ไม่พบรหัสสินค้า \"{cmd.sku}\"")]
+
+    warehouse = await db.get_warehouse_by_code(cmd.warehouse_code)
+    if warehouse is None:
+        await _log(raw, user, line_user_id, product["id"], "deduct_wh_not_found")
+        return [flex.text_message(f"ไม่พบคลัง {cmd.warehouse_code}")]
+
+    if user["role"] != "admin":
+        perms = await db.get_user_warehouse_permissions(user["id"])
+        if not any(p["code"] == warehouse["code"] and p["can_deduct"] for p in perms):
+            await _log(raw, user, line_user_id, product["id"], "deduct_no_wh_permission")
+            return [flex.text_message(f"คุณไม่มีสิทธิ์ตัดสต็อกใน{warehouse['name']} ({warehouse['code']})")]
+
+    stock = await db.get_stock_by_warehouse(product["id"])
+    row = next((r for r in stock if r["code"] == warehouse["code"]), None)
+    before = int(row["available_qty"]) if row else 0
+    if before < cmd.qty:
+        await _log(raw, user, line_user_id, product["id"], "deduct_insufficient")
+        return [flex.deduct_receipt_card(False, f"สต็อกพร้อมขายไม่พอ (เหลือ {before})", product=product,
+                                         warehouse=warehouse, available_after=before)]
+
+    token = create_deduct_token(
+        s.action_signing_secret,
+        sku=product["sku"],
+        warehouse_code=warehouse["code"],
+        qty=cmd.qty,
+        user_id=user["id"],
+        idempotency_key=new_idempotency_key(),
+        ref_no=cmd.ref_no,
+        ttl_seconds=s.action_token_ttl_seconds,
+    )
+    await _log(raw, user, line_user_id, product["id"], "deduct_confirm_prompt")
+    return [flex.deduct_confirm_card(product, warehouse, cmd.qty, before, token, cmd.ref_no)]
+
+
+async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    data = str((event.get("postback") or {}).get("data") or "")
+    params = parse_qs(data, keep_blank_values=False)
+    action = (params.get("a") or [""])[0]
+    user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+
+    if user is None:
+        return [flex.login_prompt_card(s.liff_url)]
+
+    if action == "cancel":
+        await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
+        return [flex.text_message("ยกเลิกการตัดสต็อกแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+
+    if action != "confirm":
+        return []
+
+    token = (params.get("t") or [""])[0]
+    try:
+        act = verify_deduct_token(s.action_signing_secret, token)
+    except ActionTokenExpired:
+        await _log("[postback] confirm expired", user, line_user_id, None, "deduct_token_expired")
+        return [flex.text_message("⌛ รายการยืนยันนี้หมดอายุแล้ว กรุณาพิมพ์คำสั่งตัดสต็อกใหม่อีกครั้ง")]
+    except ActionTokenError:
+        await _log("[postback] confirm invalid", user, line_user_id, None, "deduct_token_invalid")
+        return [flex.text_message("รายการยืนยันไม่ถูกต้อง กรุณาพิมพ์คำสั่งตัดสต็อกใหม่อีกครั้ง")]
+
+    # The token must belong to the LINE user who presses the button
+    if act.user_id != user["id"]:
+        await _log("[postback] confirm wrong user", user, line_user_id, None, "deduct_token_wrong_user")
+        return [flex.text_message("รายการยืนยันนี้ไม่ใช่ของคุณ")]
+
+    result = await db.deduct_stock(
+        user_id=user["id"],
+        sku=act.sku,
+        warehouse_code=act.warehouse_code,
+        qty=act.qty,
+        ref_no=act.ref_no,
+        note="ตัดผ่าน LINE OA",
+        idempotency_key=act.idempotency_key,
+    )
+    product = await db.get_product_by_sku(act.sku)
+    warehouse = await db.get_warehouse_by_code(act.warehouse_code)
+    success = bool(result.get("success"))
+    await _log(f"[postback] confirm {act.sku} {act.warehouse_code} {act.qty}", user, line_user_id,
+               product["id"] if product else None, "deduct_success" if success else "deduct_failed")
+    return [
+        flex.deduct_receipt_card(
+            success,
+            str(result.get("message") or ""),
+            product=product,
+            warehouse=warehouse or {"code": act.warehouse_code},
+            qty=act.qty,
+            on_hand_after=result.get("on_hand_after"),
+            available_after=result.get("available_after"),
+        )
+    ]
+
+
+app = create_app()

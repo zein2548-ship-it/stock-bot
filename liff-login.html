@@ -1,0 +1,192 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>เข้าสู่ระบบ | ระบบเช็กสต็อก</title>
+  <style>
+    :root { --green: #06c755; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif;
+           background: var(--bg); color: var(--dark); min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px;
+            box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 20px; }
+    label { display: block; font-size: 14px; margin: 14px 0 6px; font-weight: 600; }
+    input { width: 100%; padding: 12px 14px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; }
+    input:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    button { width: 100%; margin-top: 22px; padding: 13px; font-size: 16px; font-weight: 700; color: #fff;
+             background: var(--green); border: 0; border-radius: 10px; cursor: pointer; }
+    button:disabled { opacity: .6; cursor: default; }
+    button.secondary { background: #e5e7eb; color: var(--dark); margin-top: 10px; }
+    .msg { margin-top: 14px; font-size: 14px; text-align: center; min-height: 20px; }
+    .msg.error { color: var(--danger); }
+    .msg.ok { color: var(--green); }
+    .notice { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 10px 12px; border-radius: 10px;
+              font-size: 13px; margin-bottom: 14px; display: none; }
+    .profile { text-align: center; font-size: 14px; color: var(--muted); margin-bottom: 8px; }
+    .hidden { display: none !important; }
+  </style>
+</head>
+<body>
+  <main class="card">
+    <h1>📦 ระบบเช็กสต็อก</h1>
+    <p class="sub">เข้าสู่ระบบเพื่อใช้งานผ่าน LINE</p>
+
+    <div id="notice" class="notice"></div>
+    <div id="profile" class="profile hidden"></div>
+
+    <form id="loginForm" autocomplete="on" novalidate>
+      <label for="username">ชื่อผู้ใช้</label>
+      <input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+
+      <label for="password">รหัสผ่าน</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required />
+
+      <button id="submitBtn" type="submit">เข้าสู่ระบบ</button>
+    </form>
+
+    <button id="logoutBtn" type="button" class="secondary hidden">ออกจากระบบ</button>
+    <button id="closeBtn" type="button" class="secondary hidden">กลับไปที่แชท</button>
+    <div id="msg" class="msg" role="status" aria-live="polite"></div>
+  </main>
+
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <script>
+    (function () {
+      "use strict";
+      // LIFF ID is injected by the server (public value, not a secret)
+      var LIFF_ID = "__LIFF_ID__";
+      var SESSION_KEY = "stockbot_session";
+
+      var form = document.getElementById("loginForm");
+      var msg = document.getElementById("msg");
+      var notice = document.getElementById("notice");
+      var submitBtn = document.getElementById("submitBtn");
+      var logoutBtn = document.getElementById("logoutBtn");
+      var closeBtn = document.getElementById("closeBtn");
+      var profile = document.getElementById("profile");
+
+      var inLiff = false;
+
+      function setMsg(text, kind) {
+        msg.textContent = text || "";
+        msg.className = "msg" + (kind ? " " + kind : "");
+      }
+      function showNotice(text) {
+        notice.textContent = text;
+        notice.style.display = "block";
+      }
+      function getSession() {
+        try { return sessionStorage.getItem(SESSION_KEY); } catch (e) { return null; }
+      }
+      function setSession(v) {
+        try { v ? sessionStorage.setItem(SESSION_KEY, v) : sessionStorage.removeItem(SESSION_KEY); } catch (e) {}
+      }
+
+      async function loadLiffId() {
+        if (LIFF_ID && LIFF_ID !== "__LIFF_ID__") return LIFF_ID;
+        var res = await fetch("/api/config/public", { cache: "no-store" });
+        var cfg = await res.json();
+        return cfg.liffId;
+      }
+
+      async function init() {
+        if (typeof liff === "undefined") {
+          showNotice("โหลด LINE LIFF SDK ไม่สำเร็จ เปิดหน้านี้ในเบราว์เซอร์เพื่อทดสอบได้ แต่จะไม่ผูกบัญชี LINE");
+          return;
+        }
+        try {
+          var id = await loadLiffId();
+          if (!id) { showNotice("ยังไม่ได้ตั้งค่า LIFF_ID"); return; }
+          await liff.init({ liffId: id });
+          inLiff = liff.isInClient();
+          if (!liff.isLoggedIn()) {
+            if (inLiff) { liff.login(); return; }
+            showNotice("โหมดทดสอบในเบราว์เซอร์: ล็อกอินได้ แต่จะยังไม่ผูกกับบัญชี LINE (เปิดผ่านแอป LINE เพื่อผูกบัญชี)");
+            return;
+          }
+          var p = await liff.getProfile().catch(function () { return null; });
+          if (p && p.displayName) {
+            profile.textContent = "บัญชี LINE: " + p.displayName;
+            profile.classList.remove("hidden");
+          }
+          if (!inLiff) showNotice("เปิดอยู่นอกแอป LINE (LIFF browser) ระบบจะผูกบัญชี LINE ให้เมื่อเข้าสู่ระบบสำเร็จ");
+        } catch (e) {
+          showNotice("เริ่มต้น LIFF ไม่สำเร็จ: " + (e && e.message ? e.message : e));
+        }
+      }
+
+      form.addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        var username = document.getElementById("username").value.trim();
+        var password = document.getElementById("password").value;
+        if (!username || !password) { setMsg("กรุณากรอกชื่อผู้ใช้และรหัสผ่าน", "error"); return; }
+
+        var idToken = null;
+        try {
+          if (typeof liff !== "undefined" && liff.isLoggedIn && liff.isLoggedIn()) idToken = liff.getIDToken();
+        } catch (e) { idToken = null; }
+
+        submitBtn.disabled = true;
+        setMsg("กำลังเข้าสู่ระบบ...");
+        try {
+          var res = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ username: username, password: password, idToken: idToken })
+          });
+          var data = await res.json().catch(function () { return {}; });
+          if (!res.ok) {
+            var detail = data.detail;
+            if (Array.isArray(detail)) detail = "ข้อมูลไม่ถูกต้อง";
+            setMsg(detail || "เข้าสู่ระบบไม่สำเร็จ", "error");
+            return;
+          }
+          document.getElementById("password").value = "";
+          setSession(data.sessionToken);
+          var linked = data.lineLinked ? " และผูกกับบัญชี LINE แล้ว" : " (ยังไม่ได้ผูกบัญชี LINE)";
+          setMsg("เข้าสู่ระบบสำเร็จ ✅ " + (data.user ? data.user.fullName : "") + linked, "ok");
+          form.classList.add("hidden");
+          logoutBtn.classList.remove("hidden");
+          if (inLiff) closeBtn.classList.remove("hidden");
+          if (data.lineLinked && inLiff) {
+            try { await liff.sendMessages([{ type: "text", text: "เข้าสู่ระบบสำเร็จ พิมพ์รหัส SKU หรือชื่อสินค้าเพื่อเช็กสต็อกได้เลย" }]); } catch (e) {}
+          }
+        } catch (e) {
+          setMsg("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ", "error");
+        } finally {
+          submitBtn.disabled = false;
+        }
+      });
+
+      logoutBtn.addEventListener("click", async function () {
+        var token = getSession();
+        try {
+          if (token) {
+            await fetch("/api/auth/logout", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ sessionToken: token, unlinkLine: true })
+            });
+          }
+        } catch (e) {}
+        setSession(null);
+        try { if (typeof liff !== "undefined" && liff.isLoggedIn && liff.isLoggedIn() && !inLiff) liff.logout(); } catch (e) {}
+        form.classList.remove("hidden");
+        logoutBtn.classList.add("hidden");
+        closeBtn.classList.add("hidden");
+        setMsg("ออกจากระบบแล้ว", "ok");
+      });
+
+      closeBtn.addEventListener("click", function () {
+        try { liff.closeWindow(); } catch (e) {}
+      });
+
+      init();
+    })();
+  </script>
+</body>
+</html>

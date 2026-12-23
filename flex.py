@@ -1,0 +1,359 @@
+"""LINE Flex Message builders (Thai labels)."""
+from __future__ import annotations
+
+from decimal import Decimal
+from typing import Any
+from urllib.parse import urlencode
+
+BRAND = "#06C755"
+DARK = "#1F2937"
+MUTED = "#6B7280"
+DANGER = "#DC2626"
+LIGHT = "#F3F4F6"
+
+ROLE_LABELS = {"admin": "ผู้ดูแลระบบ", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูข้อมูล"}
+
+
+# ------------------------------------------------------------------ helpers
+def text_message(text: str) -> dict[str, Any]:
+    return {"type": "text", "text": text[:5000]}
+
+
+def safe_https(url: str | None) -> str | None:
+    """LINE only loads https image URLs (max 2000 chars)."""
+    if not url:
+        return None
+    url = url.strip()
+    if url.lower().startswith("https://") and len(url) <= 2000:
+        return url
+    return None
+
+
+def _fmt_price(value: Any) -> str:
+    try:
+        d = Decimal(str(value))
+    except Exception:
+        return str(value)
+    return f"{d:,.2f}"
+
+
+def _fmt_qty(value: Any) -> str:
+    try:
+        return f"{int(value):,}"
+    except Exception:
+        return str(value)
+
+
+def _txt(text: str, **kw: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {"type": "text", "text": str(text) if str(text) else "-", "wrap": True}
+    base.update(kw)
+    return base
+
+
+def _hero(image_url: str | None) -> dict[str, Any] | None:
+    url = safe_https(image_url)
+    if not url:
+        return None
+    return {"type": "image", "url": url, "size": "full", "aspectRatio": "1:1", "aspectMode": "cover"}
+
+
+def _flex(alt_text: str, contents: dict[str, Any]) -> dict[str, Any]:
+    return {"type": "flex", "altText": alt_text[:400], "contents": contents}
+
+
+def _kv_row(label: str, value: str, bold: bool = False, color: str = DARK) -> dict[str, Any]:
+    return {
+        "type": "box",
+        "layout": "horizontal",
+        "contents": [
+            _txt(label, size="sm", color=MUTED, flex=3),
+            _txt(value, size="sm", color=color, flex=4, align="end", weight="bold" if bold else "regular"),
+        ],
+    }
+
+
+def product_image(product: dict[str, Any]) -> str | None:
+    return safe_https(product.get("thumbnail_url")) or safe_https(product.get("image_url"))
+
+
+# ------------------------------------------------------------------ cards
+def login_prompt_card(liff_url: str, reason: str | None = None) -> dict[str, Any]:
+    body = [
+        _txt("🔐 กรุณาเข้าสู่ระบบ", weight="bold", size="lg", color=DARK),
+        _txt(reason or "กรุณาเข้าสู่ระบบก่อนใช้งานระบบเช็กสต็อกสินค้า", size="sm", color=MUTED, margin="md"),
+        _txt("รหัสผ่านจะถูกกรอกในหน้าเว็บที่ปลอดภัย ไม่ถูกบันทึกในห้องแชท", size="xs", color=MUTED, margin="md"),
+    ]
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": BRAND,
+                    "action": {"type": "uri", "label": "เข้าสู่ระบบ", "uri": liff_url},
+                }
+            ],
+        },
+    }
+    return _flex("กรุณาเข้าสู่ระบบเพื่อใช้งานระบบเช็กสต็อก", bubble)
+
+
+def product_stock_card(
+    product: dict[str, Any],
+    stock_rows: list[dict[str, Any]],
+    user_role: str = "viewer",
+) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    header_lines: list[dict[str, Any]] = [
+        _txt(product.get("name", "-"), weight="bold", size="lg", color=DARK),
+        _txt(f"SKU: {product.get('sku', '-')}", size="sm", color=MUTED),
+    ]
+    if product.get("brand"):
+        header_lines.append(_txt(f"แบรนด์: {product['brand']}", size="sm", color=MUTED))
+    header_lines.append(
+        _txt(f"ราคา: {_fmt_price(product.get('sale_price', 0))} บาท / {unit}", size="sm", color=DARK, margin="sm")
+    )
+
+    total_available = sum(int(r.get("available_qty") or 0) for r in stock_rows)
+    min_level = int(product.get("min_stock_level") or 0)
+
+    rows: list[dict[str, Any]] = [
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "contents": [
+                _txt("คลัง", size="xs", color=MUTED, flex=4),
+                _txt("พร้อมขาย", size="xs", color=MUTED, flex=2, align="end"),
+                _txt("มีจริง", size="xs", color=MUTED, flex=2, align="end"),
+                _txt("ติดจอง", size="xs", color=MUTED, flex=2, align="end"),
+                _txt("กำลังเข้า", size="xs", color=MUTED, flex=2, align="end"),
+            ],
+        },
+        {"type": "separator", "margin": "sm"},
+    ]
+    for r in stock_rows:
+        avail = int(r.get("available_qty") or 0)
+        rows.append(
+            {
+                "type": "box",
+                "layout": "horizontal",
+                "margin": "sm",
+                "contents": [
+                    _txt(f"{r.get('name') or r.get('code')}", size="xs", color=DARK, flex=4),
+                    _txt(_fmt_qty(avail), size="xs", flex=2, align="end", weight="bold",
+                         color=DANGER if avail <= 0 else DARK),
+                    _txt(_fmt_qty(r.get("on_hand_qty")), size="xs", color=DARK, flex=2, align="end"),
+                    _txt(_fmt_qty(r.get("reserved_qty")), size="xs", color=DARK, flex=2, align="end"),
+                    _txt(_fmt_qty(r.get("incoming_qty")), size="xs", color=DARK, flex=2, align="end"),
+                ],
+            }
+        )
+    rows.append({"type": "separator", "margin": "md"})
+    total_color = DANGER if total_available <= min_level else BRAND
+    rows.append(
+        {
+            "type": "box",
+            "layout": "horizontal",
+            "margin": "md",
+            "contents": [
+                _txt("รวมพร้อมขายทุกคลัง", size="sm", color=DARK, flex=4, weight="bold"),
+                _txt(f"{_fmt_qty(total_available)} {unit}", size="sm", color=total_color, flex=4,
+                     align="end", weight="bold"),
+            ],
+        }
+    )
+    if min_level and total_available <= min_level:
+        rows.append(_txt(f"⚠️ สต็อกต่ำกว่าจุดสั่งซื้อ ({_fmt_qty(min_level)} {unit})", size="xs", color=DANGER,
+                         margin="sm"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {
+            "type": "box",
+            "layout": "vertical",
+            "contents": header_lines + [{"type": "separator", "margin": "md"},
+                                        {"type": "box", "layout": "vertical", "margin": "md", "contents": rows}],
+        },
+    }
+    hero = _hero(product_image(product))
+    if hero:
+        bubble["hero"] = hero
+
+    if user_role in ("admin", "warehouse"):
+        buttons = []
+        for r in stock_rows[:5]:
+            if int(r.get("available_qty") or 0) <= 0:
+                continue
+            buttons.append(
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "margin": "sm",
+                    "action": {
+                        "type": "message",
+                        "label": f"ตัดจาก {r.get('name') or r.get('code')}"[:20],
+                        "text": f"ตัด {product.get('sku')} {r.get('code')} 1",
+                    },
+                }
+            )
+        if buttons:
+            bubble["footer"] = {"type": "box", "layout": "vertical", "contents": buttons}
+
+    alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
+    return _flex(alt, bubble)
+
+
+def deduct_confirm_card(
+    product: dict[str, Any],
+    warehouse: dict[str, Any],
+    qty: int,
+    before_available: int,
+    confirm_token: str,
+    ref_no: str | None = None,
+) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    after = before_available - qty
+    body: list[dict[str, Any]] = [
+        _txt("ยืนยันการตัดสต็อก", weight="bold", size="lg", color=DARK),
+        _txt(product.get("name", "-"), size="md", margin="md"),
+        _kv_row("SKU", str(product.get("sku", "-"))),
+        _kv_row("คลัง", str(warehouse.get("name") or warehouse.get("code"))),
+        _kv_row("จำนวนที่ตัด", f"{_fmt_qty(qty)} {unit}", bold=True, color=DANGER),
+        {"type": "separator", "margin": "md"},
+        _kv_row("พร้อมขายก่อนตัด", f"{_fmt_qty(before_available)} {unit}"),
+        _kv_row("พร้อมขายหลังตัด", f"{_fmt_qty(after)} {unit}", bold=True,
+                color=DANGER if after <= 0 else BRAND),
+    ]
+    if ref_no:
+        body.append(_kv_row("อ้างอิง", ref_no))
+    body.append(_txt("กรุณากดยืนยันภายในเวลาที่กำหนด", size="xs", color=MUTED, margin="md"))
+
+    confirm_data = urlencode({"a": "confirm", "t": confirm_token})
+    cancel_data = urlencode({"a": "cancel"})
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "action": {"type": "postback", "label": "ยกเลิก", "data": cancel_data,
+                               "displayText": "ยกเลิกการตัดสต็อก"},
+                },
+                {
+                    "type": "button",
+                    "style": "primary",
+                    "color": BRAND,
+                    "action": {"type": "postback", "label": "ยืนยันตัดสต็อก", "data": confirm_data,
+                               "displayText": "ยืนยันตัดสต็อก"},
+                },
+            ],
+        },
+    }
+    hero = _hero(product_image(product))
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"ยืนยันตัดสต็อก {product.get('sku')} จำนวน {qty} {unit}?", bubble)
+
+
+def deduct_receipt_card(
+    success: bool,
+    message: str,
+    *,
+    product: dict[str, Any] | None = None,
+    warehouse: dict[str, Any] | None = None,
+    qty: int | None = None,
+    on_hand_after: int | None = None,
+    available_after: int | None = None,
+) -> dict[str, Any]:
+    title = "✅ ตัดสต็อกสำเร็จ" if success else "❌ ตัดสต็อกไม่สำเร็จ"
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="lg", color=BRAND if success else DANGER),
+        _txt(message, size="sm", color=MUTED, margin="sm"),
+    ]
+    if product:
+        body.append(_txt(product.get("name", "-"), size="md", margin="md"))
+        body.append(_kv_row("SKU", str(product.get("sku", "-"))))
+    if warehouse:
+        body.append(_kv_row("คลัง", str(warehouse.get("name") or warehouse.get("code"))))
+    unit = (product or {}).get("unit") or "ชิ้น"
+    if success and qty is not None:
+        body.append(_kv_row("จำนวนที่ตัด", f"{_fmt_qty(qty)} {unit}"))
+    if on_hand_after is not None:
+        body.append(_kv_row("คงเหลือมีจริง", f"{_fmt_qty(on_hand_after)} {unit}"))
+    if available_after is not None:
+        body.append(_kv_row("พร้อมขายคงเหลือ", f"{_fmt_qty(available_after)} {unit}", bold=True))
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if product:
+        hero = _hero(product_image(product))
+        if hero:
+            bubble["hero"] = hero
+    return _flex(f"{title}: {message}", bubble)
+
+
+def suggestions_card(query: str, products: list[dict[str, Any]]) -> dict[str, Any]:
+    bubbles = []
+    for p in products[:10]:
+        bubble: dict[str, Any] = {
+            "type": "bubble",
+            "size": "micro",
+            "body": {
+                "type": "box",
+                "layout": "vertical",
+                "contents": [
+                    _txt(p.get("name", "-"), weight="bold", size="sm", maxLines=2),
+                    _txt(f"SKU: {p.get('sku', '-')}", size="xs", color=MUTED),
+                    _txt(f"{_fmt_price(p.get('sale_price', 0))} บาท", size="xs", color=DARK),
+                ],
+            },
+            "footer": {
+                "type": "box",
+                "layout": "vertical",
+                "contents": [
+                    {
+                        "type": "button",
+                        "style": "primary",
+                        "color": BRAND,
+                        "height": "sm",
+                        "action": {"type": "message", "label": "ดูสต็อก", "text": str(p.get("sku", ""))[:300]},
+                    }
+                ],
+            },
+        }
+        hero = _hero(product_image(p))
+        if hero:
+            hero["aspectRatio"] = "1:1"
+            bubble["hero"] = hero
+        bubbles.append(bubble)
+    carousel = {"type": "carousel", "contents": bubbles}
+    return _flex(f"พบสินค้าที่ใกล้เคียงกับ \"{query}\" {len(bubbles)} รายการ", carousel)
+
+
+def help_message(role: str | None = None) -> dict[str, Any]:
+    lines = [
+        "📦 วิธีใช้บอทเช็กสต็อก",
+        "",
+        "🔎 เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า",
+        "   เช่น  SKU-101   หรือ   น้ำดื่ม",
+        "🔐 เข้าสู่ระบบ: พิมพ์  ล็อกอิน",
+        "🚪 ออกจากระบบ: พิมพ์  ออกจากระบบ",
+    ]
+    if role in ("admin", "warehouse"):
+        lines += [
+            "",
+            "✂️ ตัดสต็อก: ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]",
+            "   เช่น  ตัด SKU-101 คลัง2 5",
+            "   หรือ  ตัดสต็อก SKU-101 WH-02 5 SO-1234",
+            "   ระบบจะส่งการ์ดให้กดยืนยันก่อนตัดจริง",
+        ]
+    return text_message("\n".join(lines))
