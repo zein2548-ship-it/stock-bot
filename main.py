@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import hmac
 import binascii
 import json
 import logging
@@ -20,7 +22,7 @@ from pydantic import BaseModel, Field
 
 from app import db, flex, storage
 from app.config import ConfigError, Settings, get_settings
-from app.line_client import LineClient
+from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import parse_message, validate_ref_no
 from app.security import (
     DUMMY_PASSWORD_HASH,
@@ -189,7 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         for event in payload.get("events", []) or []:
             try:
-                messages = await handle_event(event, s)
+                messages = await handle_event(event, s, request.app.state.line)
             except Exception:
                 log.exception("error handling LINE event")
                 messages = [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
@@ -209,6 +211,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(401, "เซสชันหมดอายุหรือถูกยกเลิก กรุณาเข้าสู่ระบบใหม่")
         if user["role"] != "admin":
             raise _admin_error(403, "หน้านี้สำหรับผู้ดูแลระบบเท่านั้น")
+        return user
+
+    async def require_product_editor(request: Request) -> dict[str, Any]:
+        """Signed-in, active user whose role may manage products and photos (admin / warehouse / sales)."""
+        token = request.cookies.get(ADMIN_COOKIE)
+        if not token or len(token) > 256:
+            raise _admin_error(401, "กรุณาเข้าสู่ระบบ")
+        user = await db.get_web_session_user(hash_token(token))
+        if user is None:
+            raise _admin_error(401, "เซสชันหมดอายุหรือถูกยกเลิก กรุณาเข้าสู่ระบบใหม่")
+        if user["role"] not in PRODUCT_EDITOR_ROLES:
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์จัดการสินค้า")
         return user
 
     @app.get("/admin/users", response_class=HTMLResponse)
@@ -234,8 +248,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(401, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
         if not user["is_active"]:
             raise _admin_error(403, "บัญชีนี้ถูกปิดใช้งาน")
-        if user["role"] != "admin":
-            raise _admin_error(403, "หน้านี้สำหรับผู้ดูแลระบบเท่านั้น")
+        if user["role"] not in PRODUCT_EDITOR_ROLES:
+            if user["role"] == "viewer":
+                raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
 
         if password_needs_rehash(user["password_hash"]):
             await db.update_password_hash(user["id"], hash_password(payload.password))
@@ -270,10 +286,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/me")
     async def admin_me(request: Request) -> JSONResponse:
-        user = await require_admin(request)
+        user = await require_product_editor(request)
+        is_admin = user["role"] == "admin"
         return JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
                                   "full_name": user["full_name"], "role": user["role"]},
+             "canManageUsers": is_admin, "canManageStock": is_admin,
+             "canManageProducts": user["role"] in PRODUCT_EDITOR_ROLES,
+             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
         )
@@ -425,7 +445,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/categories")
     async def admin_categories(request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         rows = await db.list_categories()
         return JSONResponse({"ok": True, "categories": [
             {"id": c["id"], "name": c["name"], "product_count": int(c.get("product_count") or 0)} for c in rows
@@ -433,7 +453,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/categories")
     async def admin_create_category(payload: AdminCategoryRequest, request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         name = _clean_text(payload.name, "ชื่อหมวดหมู่", 150, required=True) or ""
         cat = await db.create_category(name)
@@ -446,7 +466,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  missing_image: bool = False, include_inactive: bool = True,
                                  limit: int = 500) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_admin(request)
+        await require_product_editor(request)
         rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
         counts = await db.count_products_admin()
         return JSONResponse({"ok": True, "products": [_catalog_item(p) for p in rows], "counts": counts,
@@ -455,7 +475,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/catalog/{product_id}")
     async def admin_catalog_get(product_id: int, request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         product = await db.get_product_admin(product_id)
         if not product:
             raise _admin_error(404, "ไม่พบสินค้านี้")
@@ -463,7 +483,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/catalog")
     async def admin_catalog_create(payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
         try:
@@ -474,7 +494,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/admin/catalog/{product_id}")
     async def admin_catalog_update(product_id: int, payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
         try:
@@ -487,7 +507,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_catalog_upload_image(product_id: int, payload: AdminImageUploadRequest,
                                          request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         if not s.storage_upload_enabled:
             raise _admin_error(503, STORAGE_NOT_CONFIGURED_MSG)
@@ -522,7 +542,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/admin/catalog/{product_id}/images")
     async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
                                           request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         url = _validate_https_url(payload.image_url)
         alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
@@ -534,7 +554,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/catalog/{product_id}/images/{image_id}/primary")
     async def admin_catalog_set_primary(product_id: int, image_id: int, request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         try:
             product = await db.set_primary_product_image(product_id, image_id)
@@ -547,7 +567,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/admin/catalog/{product_id}/images/{image_id}")
     async def admin_catalog_delete_image(product_id: int, image_id: int, request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_admin(request)
+        await require_product_editor(request)
         _check_admin_csrf(request)
         try:
             deleted = await db.delete_product_image(product_id, image_id)
@@ -583,6 +603,7 @@ class LogoutRequest(BaseModel):
 ADMIN_COOKIE = "stockbot_admin_session"
 ADMIN_CSRF_HEADER_VALUE = "stockbot-admin"
 ADMIN_ROLES = ("admin", "warehouse", "sales", "viewer")
+PRODUCT_EDITOR_ROLES = frozenset({"admin", "warehouse", "sales"})
 USERNAME_RE = re.compile(r"^[a-zA-Z0-9._-]{3,64}$")
 EMAIL_RE = re.compile(r"^[^\s@]+@[^\s@]+\.[^\s@]+$")
 MIN_PASSWORD_LEN = 8
@@ -935,8 +956,176 @@ def _decode_base64_image(v: Any) -> bytes:
         raise _admin_error(400, "ข้อมูลรูปไม่ถูกต้อง (base64)") from None
 
 
+# ------------------------------------------------------------------ LINE: create product / bind photo
+LINE_PRODUCT_FORBIDDEN = "บัญชีของคุณไม่มีสิทธิ์สร้างสินค้าหรือเพิ่มรูปสินค้า (สำหรับ admin, พนักงานคลัง และฝ่ายขายเท่านั้น)"
+LINE_STORAGE_NOT_CONFIGURED = ("ยังไม่ได้ตั้งค่าอัปโหลดรูป: กรุณาเพิ่ม SUPABASE_URL และ SUPABASE_SERVICE_ROLE_KEY "
+                              "ใน Environment ของ Render ก่อนครับ")
+LINE_NO_PHOTO_TARGET = "ยังไม่ได้เลือกรหัสสินค้า หรือหมดเวลา 10 นาทีแล้วครับ พิมพ์ เพิ่มรูป <SKU> ก่อนแล้วค่อยส่งรูปตามมาได้เลยครับ"
+_DRAFT_SIG_LEN = 22
+
+
+def _draft_sig(secret: str, act: str, log_id: int) -> str:
+    mac = hmac.new(secret.encode("utf-8"), f"prod-draft:{act}:{log_id}".encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:_DRAFT_SIG_LEN]
+
+
+def draft_postback_data(secret: str, act: str, log_id: int) -> str:
+    return f"act={act}&id={int(log_id)}&sig={_draft_sig(secret, act, log_id)}"
+
+
+def _can_edit_products(user: dict[str, Any] | None) -> bool:
+    return bool(user) and user.get("role") in PRODUCT_EDITOR_ROLES
+
+
+async def handle_create_product_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                        s: Settings) -> list[dict[str, Any]]:
+    if not _can_edit_products(user):
+        await _log(raw, user, line_user_id, None, "prod_create_forbidden")
+        return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, "prod_create_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทส่วนตัวกับบอทครับ")]
+    draft = dict(cmd.fields)
+    existing = await db.get_product_by_sku_any(draft["sku"])
+    if existing:
+        await _log(raw, user, line_user_id, existing["id"], "prod_create_duplicate")
+        return [flex.text_message(f"⚠️ รหัสสินค้า (SKU) \"{draft['sku']}\" มีอยู่แล้ว: {existing['name']}\n"
+                                  f"ถ้าต้องการเพิ่มรูป พิมพ์  เพิ่มรูป {existing['sku']}")]
+    log_id = await db.create_pending_product_draft(user["id"], line_user_id, draft)
+    return [flex.product_draft_confirm_card(
+        draft,
+        draft_postback_data(s.action_signing_secret, "cp_ok", log_id),
+        draft_postback_data(s.action_signing_secret, "cp_no", log_id),
+    )]
+
+
+async def handle_product_draft_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                        line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    raw_id = (params.get("id") or [""])[0]
+    sig = (params.get("sig") or [""])[0]
+    if not raw_id.isdigit() or len(raw_id) > 18 or not line_user_id:
+        return [flex.text_message("รายการยืนยันไม่ถูกต้อง กรุณาพิมพ์คำสั่งสร้างสินค้าใหม่อีกครั้ง")]
+    log_id = int(raw_id)
+    if not hmac.compare_digest(sig, _draft_sig(s.action_signing_secret, act, log_id)):
+        await _log("[postback] product draft invalid sig", user, line_user_id, None, "prod_draft_bad_sig")
+        return [flex.text_message("รายการยืนยันไม่ถูกต้อง กรุณาพิมพ์คำสั่งสร้างสินค้าใหม่อีกครั้ง")]
+    if not _can_edit_products(user):
+        await _log("[postback] product draft forbidden", user, line_user_id, None, "prod_draft_forbidden")
+        return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
+
+    if act == "cp_no":
+        status = await db.cancel_product_draft(log_id, line_user_id, user["id"])
+        if status == "cancelled":
+            return [flex.text_message("ยกเลิกการสร้างสินค้าแล้ว ❌ ไม่มีการเพิ่มสินค้า")]
+        if status == "done":
+            return [flex.text_message("รายการนี้สร้างสินค้าไปแล้ว ไม่สามารถยกเลิกจากการ์ดนี้ได้")]
+        if status == "already_cancelled":
+            return [flex.text_message("รายการนี้ถูกยกเลิกไปแล้ว")]
+        return [flex.text_message("ไม่พบรายการสร้างสินค้านี้ หรือรายการนี้ไม่ใช่ของคุณ")]
+
+    result = await db.confirm_product_draft(log_id, line_user_id, user["id"])
+    status = result["status"]
+    if status == "ok":
+        product = result["product"]
+        await _log("[postback] product draft confirmed", user, line_user_id, product["id"], "prod_created")
+        return [flex.product_created_card(product)]
+    if status == "done":
+        return [flex.text_message("ℹ️ รายการนี้สร้างสินค้าไปแล้ว (กดยืนยันซ้ำ) ไม่มีการสร้างซ้ำครับ")]
+    if status == "cancelled":
+        return [flex.text_message("รายการนี้ถูกยกเลิกไปแล้ว กรุณาพิมพ์คำสั่งสร้างสินค้าใหม่อีกครั้ง")]
+    if status == "expired":
+        return [flex.text_message("⌛ รายการยืนยันนี้หมดอายุแล้ว (เกิน 15 นาที) กรุณาพิมพ์คำสั่งสร้างสินค้าใหม่อีกครั้ง")]
+    if status == "duplicate_sku":
+        return [flex.text_message(f"⚠️ รหัสสินค้า (SKU) \"{result.get('sku', '')}\" มีอยู่แล้ว จึงไม่ได้สร้างซ้ำ")]
+    if status == "bad_draft":
+        return [flex.text_message("ข้อมูลรายการสร้างสินค้าไม่ถูกต้อง กรุณาพิมพ์คำสั่งใหม่อีกครั้ง")]
+    return [flex.text_message("ไม่พบรายการสร้างสินค้านี้ หรือรายการนี้ไม่ใช่ของคุณ")]
+
+
+async def handle_bind_photo_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings) -> list[dict[str, Any]]:
+    if not _can_edit_products(user):
+        await _log(raw, user, line_user_id, None, "photo_bind_forbidden")
+        return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, "photo_bind_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทส่วนตัวกับบอทครับ")]
+    if not s.storage_upload_enabled:
+        await _log(raw, user, line_user_id, None, "photo_storage_off")
+        return [flex.text_message("⚠️ " + LINE_STORAGE_NOT_CONFIGURED)]
+    if s.supabase_url_problem:
+        return [flex.text_message("⚠️ " + s.supabase_url_problem)]
+    product = await db.get_product_by_sku_any(cmd.sku)
+    if not product:
+        await _log(raw, user, line_user_id, None, "photo_bind_not_found")
+        return [flex.text_message(f"ไม่พบรหัสสินค้า \"{cmd.sku}\" 🔍\nสร้างสินค้าใหม่ได้ด้วย:  สร้างสินค้า {cmd.sku} <ชื่อสินค้า>")]
+    await db.start_pending_photo(user["id"], line_user_id, product["id"], product["sku"])
+    inactive = "" if product.get("is_active", True) else "\n(สินค้านี้ถูกปิดใช้งานอยู่)"
+    return [flex.text_message(
+        f"📸 พร้อมรับรูปสำหรับ {product['sku']} ({product['name']}) แล้วครับ — "
+        f"ส่งรูปมาได้เลยภายใน 10 นาที (ส่งได้หลายรูปต่อเนื่อง พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ){inactive}"
+    )]
+
+
+async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Settings,
+                       line: Any) -> list[dict[str, Any]]:
+    message = event.get("message") or {}
+    user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+    if user is None:
+        return [flex.login_prompt_card(s.liff_url)]
+    if not _can_edit_products(user):
+        await _log("[image]", user, line_user_id, None, "photo_forbidden")
+        return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
+    pending = await db.get_pending_photo(line_user_id, user["id"])
+    if not pending:
+        await _log("[image]", user, line_user_id, None, "photo_no_target")
+        return [flex.text_message(LINE_NO_PHOTO_TARGET)]
+    product_id = int(pending["matched_product_id"])
+    sku = str(pending["sku"])
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ " + LINE_STORAGE_NOT_CONFIGURED)]
+    if line is None:
+        return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+    message_id = str(message.get("id") or "")
+    try:
+        data, _ctype = await line.get_message_content(message_id, max_bytes=s.max_upload_bytes)
+    except LineContentTooLarge:
+        await _log("[image]", user, line_user_id, product_id, "photo_too_large")
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {s.max_upload_mb} MB กรุณาส่งรูปที่เล็กลง (ระบบยังรอรูปสำหรับ {sku} อยู่)")]
+    except LineApiError:
+        await _log("[image]", user, line_user_id, product_id, "photo_download_failed")
+        return [flex.text_message("⚠️ ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ กรุณาส่งรูปใหม่อีกครั้ง")]
+    if storage.detect_image_type(data) is None:
+        await _log("[image]", user, line_user_id, product_id, "photo_bad_format")
+        return [flex.text_message("⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP (ระบบยังรอรูปสำหรับ " + sku + " อยู่)")]
+    try:
+        url = await storage.upload_product_image(s, sku, data)
+    except storage.StorageError as exc:
+        await _log("[image]", user, line_user_id, product_id, "photo_upload_failed")
+        return [flex.text_message("⚠️ " + exc.message + f"\n(ระบบยังรอรูปสำหรับ {sku} อยู่ ส่งใหม่ได้เลย)")]
+    try:
+        added = await db.add_product_image(product_id, url, alt_text=f"LINE upload by {user['username']}", is_primary=False)
+    except db.CatalogError as exc:
+        await storage.delete_product_image_if_owned(s, url)
+        return [flex.text_message("⚠️ บันทึกรูปไม่สำเร็จ: " + exc.message)]
+    except Exception:
+        await storage.delete_product_image_if_owned(s, url)
+        raise
+    product = added["product"] or {}
+    image = next((i for i in product.get("images", []) if i["id"] == added["image_id"]), None)
+    is_primary = bool(image and image.get("is_primary"))
+    # keep the photo session alive for 10 more minutes after each successful upload
+    await db.start_pending_photo(user["id"], line_user_id, product_id, sku)
+    await _log("[image]", user, line_user_id, product_id, "photo_uploaded")
+    return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary)]
+
+
 # ------------------------------------------------------------------ bot logic
-async def handle_event(event: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
     etype = event.get("type")
     source = event.get("source") or {}
     line_user_id = source.get("userId")
@@ -946,6 +1135,9 @@ async def handle_event(event: dict[str, Any], s: Settings) -> list[dict[str, Any
 
     if etype == "message" and (event.get("message") or {}).get("type") == "text":
         return await handle_text(event, line_user_id, s)
+
+    if etype == "message" and (event.get("message") or {}).get("type") == "image":
+        return await handle_image(event, line_user_id, s, line)
 
     if etype == "postback":
         return await handle_postback(event, line_user_id, s)
@@ -986,6 +1178,21 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "empty":
         return [flex.help_message(user["role"])]
+
+    if cmd.kind == "create_product":
+        return await handle_create_product_request(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "bind_photo":
+        return await handle_bind_photo_request(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "photo_done":
+        pending = await db.get_pending_photo(line_user_id, user["id"]) if line_user_id else None
+        if pending:
+            await db.clear_pending_photo(user["id"], line_user_id)
+            await _log(text, user, line_user_id, pending["matched_product_id"], "photo_cleared_cmd")
+            return [flex.text_message(f"✅ จบการเพิ่มรูปสำหรับ {pending['sku']} แล้วครับ")]
+        await _log(text, user, line_user_id, None, "photo_done_none")
+        return [flex.text_message("ไม่มีรายการค้างอยู่ครับ")]
 
     if cmd.kind in ("receive", "adjust"):
         return await handle_stock_request(cmd, text, user, line_user_id, s)
@@ -1080,6 +1287,10 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
 
     if user is None:
         return [flex.login_prompt_card(s.liff_url)]
+
+    pact = (params.get("act") or [""])[0]
+    if pact in ("cp_ok", "cp_no"):
+        return await handle_product_draft_postback(pact, params, user, line_user_id, s)
 
     if action == "cancel":
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")

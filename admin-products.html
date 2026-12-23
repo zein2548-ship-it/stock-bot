@@ -45,6 +45,7 @@
     .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
     .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
     .who { color: var(--muted); font-size: 14px; }
+    .role-badge { display: inline-block; padding: 2px 9px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #e8f8ee; color: var(--green-dark); border: 1px solid #bfe9cd; }
     .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
     .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; }
     .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted);
@@ -144,7 +145,7 @@
   <section id="loginView" class="login-wrap" hidden>
     <div class="card">
       <h1>🏷️ สินค้า &amp; รูป</h1>
-      <p class="sub">เข้าสู่ระบบด้วยบัญชีผู้ดูแลระบบ (admin)</p>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชี admin, พนักงานคลัง หรือฝ่ายขาย</p>
       <div id="loginError" class="banner" role="alert" hidden></div>
       <form id="loginForm" autocomplete="on" novalidate>
         <label for="loginUsername">ชื่อผู้ใช้</label>
@@ -165,6 +166,7 @@
       <div class="topbar-inner">
         <h1>🏷️ สินค้า &amp; รูป</h1>
         <span id="whoAmI" class="who"></span>
+        <span id="roleBadge" class="role-badge"></span>
         <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
         <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
       </div>
@@ -172,8 +174,8 @@
     <nav class="adminnav" aria-label="เมนูผู้ดูแล">
       <div class="adminnav-inner">
         <a href="/admin/products" class="active" aria-current="page">🏷️ สินค้า &amp; รูป</a>
-        <a href="/admin/stock">📦 สต็อก &amp; ประวัติ</a>
-        <a href="/admin/users">👥 ผู้ใช้</a>
+        <a href="/admin/stock" id="navStock" hidden>📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" id="navUsers" hidden>👥 ผู้ใช้</a>
       </div>
     </nav>
     <main class="page">
@@ -417,7 +419,13 @@
       function showDash() {
         $("loginView").hidden = true;
         $("dashView").hidden = false;
-        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+        var labels = { admin: "admin", warehouse: "พนักงานคลัง", sales: "ฝ่ายขาย" };
+        $("whoAmI").textContent = (state.me.full_name || state.me.username);
+        var badge = $("roleBadge");
+        if (badge) badge.textContent = labels[state.me.role] || state.me.role || "";
+        var isAdmin = state.me.role === "admin";
+        if ($("navStock")) $("navStock").hidden = !isAdmin;
+        if ($("navUsers")) $("navUsers").hidden = !isAdmin;
       }
       function handleApiError(err, bannerId) {
         if (err.status === 401 && state.me) {

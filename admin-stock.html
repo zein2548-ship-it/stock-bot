@@ -141,6 +141,16 @@
     </div>
   </section>
 
+  <!-- ======================= NO PERMISSION ======================= -->
+  <section id="forbiddenView" class="login-wrap" hidden>
+    <div class="card" style="text-align:center">
+      <h1>⛔ ไม่มีสิทธิ์เข้าถึงหน้านี้ (เฉพาะ admin)</h1>
+      <p class="sub">บัญชีของคุณจัดการได้เฉพาะหน้า "สินค้า &amp; รูป" เท่านั้น</p>
+      <a href="/admin/products" class="btn primary login-btn" style="display:block;text-decoration:none;text-align:center;box-sizing:border-box">← กลับไปหน้า สินค้า &amp; รูป</a>
+      <button id="forbiddenLogoutBtn" type="button" class="btn" style="width:100%;margin-top:10px">ออกจากระบบ</button>
+    </div>
+  </section>
+
   <!-- ======================= DASHBOARD ======================= -->
   <section id="dashView" hidden>
     <header class="topbar">
@@ -372,6 +382,7 @@
       function showLogin(message) {
         state.me = null;
         $("dashView").hidden = true;
+        $("forbiddenView").hidden = true;
         $("loginView").hidden = false;
         showBanner("loginError", message || "");
         $("loginPassword").value = "";
@@ -379,6 +390,7 @@
       }
       function showDash() {
         $("loginView").hidden = true;
+        $("forbiddenView").hidden = true;
         $("dashView").hidden = false;
         $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
       }
@@ -722,6 +734,7 @@
           var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
           state.me = data.user;
           $("loginPassword").value = "";
+          if (data.user.role !== "admin") { showForbidden(data.user); return; }
           showDash();
           await loadBase();
           setTab("inv");
@@ -839,11 +852,22 @@
         }
       });
 
+      function showForbidden(user) {
+        state.me = user || state.me;
+        $("loginView").hidden = true;
+        $("dashView").hidden = true;
+        $("forbiddenView").hidden = false;
+      }
+      $("forbiddenLogoutBtn").addEventListener("click", async function () {
+        try { await api("/api/admin/logout", { method: "POST" }); } catch (err) { /* ignore */ }
+        showLogin("ออกจากระบบแล้ว");
+      });
       // ---------------------------------------------------------- boot
       (async function boot() {
         try {
           var data = await api("/api/admin/me");
           state.me = data.user;
+          if (data.user.role !== "admin") { showForbidden(data.user); return; }
           showDash();
           await loadBase();
           setTab("inv");

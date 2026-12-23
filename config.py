@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from functools import lru_cache
+from typing import Any
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -9,6 +10,15 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class ConfigError(RuntimeError):
     """Raised when required configuration is missing or unsafe."""
+
+
+def _clean_env_value(v: Any) -> str:
+    """Strip whitespace and accidental surrounding quotes from an env value."""
+    v = "" if v is None else str(v).strip()
+    for q in ('"', "'"):
+        if len(v) >= 2 and v[0] == q and v[-1] == q:
+            v = v[1:-1].strip()
+    return v.strip('"').strip("'").strip()
 
 
 class Settings(BaseSettings):
@@ -32,7 +42,7 @@ class Settings(BaseSettings):
     # Optional: Supabase Storage for product photo uploads (admin page). App starts fine if unset.
     supabase_url: str = Field(default="", alias="SUPABASE_URL")
     supabase_service_role_key: str = Field(default="", alias="SUPABASE_SERVICE_ROLE_KEY")
-    supabase_storage_bucket: str = Field(default="products", alias="SUPABASE_STORAGE_BUCKET")
+    supabase_storage_bucket: str = Field(default="product", alias="SUPABASE_STORAGE_BUCKET")
     max_upload_mb: int = Field(default=5, alias="MAX_UPLOAD_MB")
 
     @field_validator("public_base_url")
@@ -65,7 +75,24 @@ class Settings(BaseSettings):
     @field_validator("supabase_url")
     @classmethod
     def _strip_supabase_slash(cls, v: str) -> str:
-        return (v or "").strip().rstrip("/")
+        return _clean_env_value(v).rstrip("/")
+
+    @field_validator("supabase_service_role_key", "supabase_storage_bucket")
+    @classmethod
+    def _strip_supabase_quotes(cls, v: str) -> str:
+        return _clean_env_value(v)
+
+    @property
+    def supabase_url_problem(self) -> str:
+        """Thai error message when SUPABASE_URL is set but malformed, else empty string."""
+        url = (self.supabase_url or "").strip()
+        if not url:
+            return ""
+        if "supabase.com/dashboard" in url.lower():
+            return "ค่า SUPABASE_URL ผิด: กรุณาใช้ Project URL แบบ https://<project>.supabase.co ไม่ใช่ลิงก์หน้า Dashboard"
+        if not url.startswith("https://"):
+            return "ค่า SUPABASE_URL ต้องขึ้นต้นด้วย https:// เช่น https://<project>.supabase.co"
+        return ""
 
     @property
     def storage_upload_enabled(self) -> bool:

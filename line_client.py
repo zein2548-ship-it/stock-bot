@@ -77,3 +77,42 @@ class LineClient:
         if not claims.get("sub") or str(claims.get("aud", "")) != str(client_id):
             return None
         return claims
+
+LINE_DATA_API = "https://api-data.line.me"
+
+
+class LineContentTooLarge(LineApiError):
+    pass
+
+
+async def _download(client: httpx.AsyncClient, token: str, message_id: str, max_bytes: int) -> tuple[bytes, str]:
+    url = f"{LINE_DATA_API}/v2/bot/message/{message_id}/content"
+    chunks: list[bytes] = []
+    total = 0
+    async with client.stream("GET", url, headers={"Authorization": f"Bearer {token}"}) as resp:
+        if resp.status_code != 200:
+            raise LineApiError(f"LINE content download failed: {resp.status_code}")
+        ctype = resp.headers.get("content-type", "")
+        length = resp.headers.get("content-length")
+        if length and length.isdigit() and int(length) > max_bytes:
+            raise LineContentTooLarge("content too large")
+        async for chunk in resp.aiter_bytes():
+            total += len(chunk)
+            if total > max_bytes:
+                raise LineContentTooLarge("content too large")
+            chunks.append(chunk)
+    return b"".join(chunks), ctype
+
+
+async def get_message_content(self: LineClient, message_id: str, max_bytes: int = 5 * 1024 * 1024) -> tuple[bytes, str]:
+    """Download image/video/audio content sent by a user. Stops reading once max_bytes is exceeded."""
+    if not message_id or not str(message_id).isdigit():
+        raise LineApiError("invalid message id")
+    try:
+        return await _download(self._client, self._token, str(message_id), max_bytes)
+    except httpx.HTTPError as exc:
+        log.warning("LINE content download error: %s", type(exc).__name__)
+        raise LineApiError("LINE content download error") from exc
+
+
+LineClient.get_message_content = get_message_content  # type: ignore[attr-defined]

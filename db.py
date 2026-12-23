@@ -1175,3 +1175,167 @@ async def delete_product_image(product_id: int, image_id: int) -> dict[str, Any]
             await conn.execute("UPDATE products SET updated_at = NOW() WHERE id = %s", (product_id,))
     return {"image_url": row["image_url"], "thumbnail_url": row["thumbnail_url"],
             "product": await get_product_admin(product_id)}
+
+
+# ------------------------------------------------------------------ LINE: pending product drafts / pending photo targets (chatbot_logs)
+PENDING_DRAFT_TTL_MINUTES = 15
+PENDING_PHOTO_TTL_MINUTES = 10
+
+
+async def create_pending_product_draft(user_id: int, line_user_id: str, draft: dict[str, Any]) -> int:
+    import json
+
+    row = await fetch_one(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type)
+        VALUES (%s, %s, %s, 'pending_prod_draft') RETURNING id
+        """,
+        (user_id, line_user_id, json.dumps(draft, ensure_ascii=False)[:4000]),
+    )
+    return int(row["id"])
+
+
+async def get_product_by_sku_any(sku: str) -> dict[str, Any] | None:
+    """Find a product by SKU (case-insensitive), including inactive products."""
+    return await fetch_one(
+        "SELECT id, sku, name, is_active FROM products WHERE upper(sku) = upper(%s) LIMIT 1", ((sku or "").strip(),)
+    )
+
+
+async def confirm_product_draft(log_id: int, line_user_id: str, user_id: int) -> dict[str, Any]:
+    """Atomically create the drafted product (and its category) once.
+
+    Returns {"status": ok|not_found|done|cancelled|expired|duplicate_sku|bad_draft, ...}.
+    The draft row is locked FOR UPDATE so a double tap cannot create the product twice.
+    """
+    import json
+    from decimal import Decimal, InvalidOperation
+
+    from psycopg.errors import UniqueViolation
+
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    """
+                    SELECT id, user_id, line_user_id, raw_query, response_type, matched_product_id,
+                           created_at >= NOW() - make_interval(mins => %s) AS fresh
+                    FROM chatbot_logs WHERE id = %s FOR UPDATE
+                    """,
+                    (PENDING_DRAFT_TTL_MINUTES, log_id),
+                )
+                row = await cur.fetchone()
+                if not row or row["line_user_id"] != line_user_id or row["user_id"] != user_id:
+                    return {"status": "not_found"}
+                if row["response_type"] == "prod_draft_done":
+                    return {"status": "done", "product_id": row["matched_product_id"]}
+                if row["response_type"] != "pending_prod_draft":
+                    return {"status": "cancelled"}
+                if not row["fresh"]:
+                    return {"status": "expired"}
+                try:
+                    draft = json.loads(row["raw_query"])
+                    sku = str(draft["sku"]).strip()
+                    name = str(draft["name"]).strip()
+                except Exception:
+                    return {"status": "bad_draft"}
+                cur = await conn.execute("SELECT id FROM products WHERE upper(sku) = upper(%s)", (sku,))
+                if await cur.fetchone():
+                    return {"status": "duplicate_sku", "sku": sku}
+
+                category_id = None
+                category_name = " ".join(str(draft.get("category") or "").split())
+                category_created = False
+                if category_name:
+                    await conn.execute("SELECT pg_advisory_xact_lock(hashtext('categories:' || lower(%s)))", (category_name,))
+                    cur = await conn.execute(
+                        "SELECT id FROM categories WHERE lower(name) = lower(%s) ORDER BY id LIMIT 1", (category_name,)
+                    )
+                    cat = await cur.fetchone()
+                    if cat:
+                        category_id = int(cat["id"])
+                    else:
+                        cur = await conn.execute("INSERT INTO categories (name) VALUES (%s) RETURNING id", (category_name,))
+                        category_id = int((await cur.fetchone())["id"])
+                        category_created = True
+                try:
+                    price = Decimal(str(draft.get("sale_price") or "0"))
+                except InvalidOperation:
+                    price = Decimal("0")
+                cur = await conn.execute(
+                    """
+                    INSERT INTO products (sku, barcode, name, brand, search_keywords, category_id, unit,
+                                          sale_price, min_stock_level, is_active)
+                    VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id
+                    """,
+                    (sku, (draft.get("barcode") or None), name, (draft.get("brand") or None),
+                     str(draft.get("search_keywords") or ""), category_id, (draft.get("unit") or "ชิ้น"),
+                     price, int(draft.get("min_stock_level") or 0)),
+                )
+                product_id = int((await cur.fetchone())["id"])
+                await conn.execute(
+                    "UPDATE chatbot_logs SET response_type = 'prod_draft_done', matched_product_id = %s WHERE id = %s",
+                    (product_id, log_id),
+                )
+    except UniqueViolation:
+        return {"status": "duplicate_sku"}
+    product = await get_product_admin(product_id)
+    return {"status": "ok", "product": product, "category_created": category_created}
+
+
+async def cancel_product_draft(log_id: int, line_user_id: str, user_id: int) -> str:
+    """Returns cancelled | done | already_cancelled | not_found."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute(
+                "SELECT user_id, line_user_id, response_type FROM chatbot_logs WHERE id = %s FOR UPDATE", (log_id,)
+            )
+            row = await cur.fetchone()
+            if not row or row["line_user_id"] != line_user_id or row["user_id"] != user_id:
+                return "not_found"
+            if row["response_type"] == "prod_draft_done":
+                return "done"
+            if row["response_type"] != "pending_prod_draft":
+                return "already_cancelled"
+            await conn.execute("UPDATE chatbot_logs SET response_type = 'prod_draft_cancel' WHERE id = %s", (log_id,))
+            return "cancelled"
+
+
+async def start_pending_photo(user_id: int, line_user_id: str, product_id: int, sku: str) -> None:
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+        VALUES (%s, %s, %s, %s, 'pending_photo')
+        """,
+        (user_id, line_user_id, sku[:64], product_id),
+    )
+
+
+async def get_pending_photo(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    """Active photo target: latest pending_photo/photo_cleared row must be a fresh pending_photo."""
+    row = await fetch_one(
+        """
+        SELECT l.id, l.matched_product_id, l.raw_query, l.response_type, l.user_id,
+               l.created_at >= NOW() - make_interval(mins => %s) AS fresh,
+               p.sku, p.name
+        FROM chatbot_logs l LEFT JOIN products p ON p.id = l.matched_product_id
+        WHERE l.line_user_id = %s AND l.response_type IN ('pending_photo', 'photo_cleared')
+        ORDER BY l.id DESC LIMIT 1
+        """,
+        (PENDING_PHOTO_TTL_MINUTES, line_user_id),
+    )
+    if not row or row["response_type"] != "pending_photo" or row["matched_product_id"] is None:
+        return None
+    if not row["fresh"] or row["user_id"] != user_id or row["sku"] is None:
+        return None
+    return row
+
+
+async def clear_pending_photo(user_id: int, line_user_id: str) -> None:
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type)
+        VALUES (%s, %s, '[photo] cleared', 'photo_cleared')
+        """,
+        (user_id, line_user_id),
+    )

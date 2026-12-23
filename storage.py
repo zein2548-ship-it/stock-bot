@@ -43,22 +43,29 @@ _UNSAFE_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
 
 def safe_storage_filename(sku: str, ext: str) -> str:
-    """ASCII-safe object path: products/<sku>-<timestamp>-<rand8>.<ext> (no '..', no leading '/')."""
+    """ASCII-safe object name: <sku>-<timestamp>-<rand8>.<ext> (no '..', no leading '/')."""
     ext = ext.lower().lstrip(".")
     if ext not in ("jpg", "png", "webp"):
         raise ValueError("unsupported extension")
     safe_sku = _UNSAFE_RE.sub("-", (sku or "").strip())
     safe_sku = re.sub(r"\.{2,}", ".", safe_sku).strip("-._")[:40] or "product"
-    name = f"{safe_sku}-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
-    return f"products/{name}"
+    # Stored at the root of the bucket (matches existing files such as 495.95.003.png).
+    return f"{safe_sku}-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
 
 
 def _bucket(settings: Any) -> str:
-    return (settings.supabase_storage_bucket or "products").strip().strip("/")
+    return (settings.supabase_storage_bucket or "product").strip().strip('"\' ').strip().strip("/") or "product"
 
 
 def public_url_prefix(settings: Any) -> str:
     return f"{settings.supabase_url.rstrip('/')}/storage/v1/object/public/{quote(_bucket(settings))}/"
+
+
+def _check_base_url(base: str) -> None:
+    if "supabase.com/dashboard" in (base or "").lower():
+        raise StorageError("ค่า SUPABASE_URL ผิด: กรุณาใช้ Project URL แบบ https://<project>.supabase.co ไม่ใช่ลิงก์หน้า Dashboard")
+    if not (base or "").startswith("https://"):
+        raise StorageError("ค่า SUPABASE_URL ต้องขึ้นต้นด้วย https:// เช่น https://<project>.supabase.co")
 
 
 def _auth_headers(settings: Any) -> dict[str, str]:
@@ -74,6 +81,7 @@ async def upload_product_image(settings: Any, sku: str, data: bytes) -> str:
     mime, ext = detected
     path = safe_storage_filename(sku, ext)
     base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
     url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{quote(path)}"
     headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
     try:

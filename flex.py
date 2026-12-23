@@ -360,6 +360,17 @@ def help_message(role: str | None = None) -> dict[str, Any]:
             "   (เลขที่เอกสารจำเป็นต้องระบุ)",
             "   ระบบจะส่งการ์ดให้กดยืนยันก่อนบันทึกจริง",
         ]
+    if role in ("admin", "warehouse", "sales"):
+        lines += [
+            "",
+            "🆕 สร้างสินค้าใหม่: สร้างสินค้า <SKU> <ชื่อสินค้า> [| ราคา:.. | หน่วย:.. | แบรนด์:.. | หมวด:.. | บาร์โค้ด:.. | สต็อกต่ำ:.. | คำค้น:..]",
+            "   เช่น  สร้างสินค้า SKU-001 ชื่อสินค้า",
+            "   หรือ  เพิ่มสินค้า TTM-WC-001 สุขภัณฑ์ | ราคา:18,900 | หมวด:สุขภัณฑ์",
+            "",
+            "📸 เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา (ส่งได้หลายรูป)",
+            "   เช่น  เพิ่มรูป SKU-001",
+            "   พิมพ์  เสร็จ  หรือ  ยกเลิก  เพื่อจบการเพิ่มรูป",
+        ]
     if role == "admin":
         lines += [
             "",
@@ -534,3 +545,70 @@ def receive_result_card(success: bool, message: str, **kw: Any) -> dict[str, Any
 
 def adjust_result_card(success: bool, message: str, **kw: Any) -> dict[str, Any]:
     return _stock_result_card("adjust", success, message, **kw)
+
+
+# ------------------------------------------------------------------ LINE create product / photo cards
+def _short(text: Any, n: int = 300) -> str:
+    t = str(text if text is not None else "")
+    return t if len(t) <= n else t[: n - 1] + "…"
+
+
+def product_draft_confirm_card(draft: dict[str, Any], confirm_data: str, cancel_data: str) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        _txt("🆕 ยืนยันการสร้างสินค้าใหม่", weight="bold", size="lg", color=BRAND),
+        _kv_row("SKU", str(draft.get("sku", "-")), bold=True),
+        _txt(_short(draft.get("name")), size="md", margin="sm"),
+    ]
+    if draft.get("brand"):
+        body.append(_kv_row("แบรนด์", _short(draft["brand"], 120)))
+    if draft.get("category"):
+        body.append(_kv_row("หมวดหมู่", _short(draft["category"], 150)))
+    body.append(_kv_row("หน่วยนับ", str(draft.get("unit") or "ชิ้น")))
+    body.append(_kv_row("ราคาขาย", _fmt_price(draft.get("sale_price") or 0) + " บาท"))
+    if draft.get("barcode"):
+        body.append(_kv_row("บาร์โค้ด", str(draft["barcode"])))
+    if draft.get("min_stock_level") not in (None, "", "0", 0):
+        body.append(_kv_row("สต็อกต่ำ", str(draft["min_stock_level"])))
+    if draft.get("search_keywords"):
+        body.append(_kv_row("คำค้น", _short(draft["search_keywords"], 200)))
+    body.append(_txt("กดยืนยันภายใน 15 นาที · หลังสร้างแล้วพิมพ์ เพิ่มรูป <SKU> เพื่อใส่รูปได้", size="xs", color=MUTED, margin="md"))
+    bubble = {
+        "type": "bubble",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": _confirm_footer(confirm_data, "ยืนยันสร้างสินค้า", cancel_data, "ยกเลิกสร้างสินค้า"),
+    }
+    return _flex(f"ยืนยันสร้างสินค้า {draft.get('sku', '')}", bubble)
+
+
+def product_created_card(product: dict[str, Any]) -> dict[str, Any]:
+    sku = str(product.get("sku", "-"))
+    body: list[dict[str, Any]] = [
+        _txt("✅ สร้างสินค้าใหม่สำเร็จ", weight="bold", size="lg", color=BRAND),
+        _kv_row("SKU", sku, bold=True),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+    ]
+    if product.get("category_name"):
+        body.append(_kv_row("หมวดหมู่", str(product["category_name"])))
+    body.append(_kv_row("ราคาขาย", _fmt_price(product.get("sale_price") or 0) + " บาท"))
+    body.append(_txt(f"📸 เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป {sku}  แล้วส่งรูปตามมาได้เลย", size="sm", color=MUTED, margin="md"))
+    bubble = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    return _flex(f"สร้างสินค้า {sku} สำเร็จ", bubble)
+
+
+def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: bool) -> dict[str, Any]:
+    sku = str(product.get("sku", "-"))
+    count = int(product.get("image_count") or 0)
+    body: list[dict[str, Any]] = [
+        _txt("✅ เพิ่มรูปสินค้าแล้ว", weight="bold", size="lg", color=BRAND),
+        _kv_row("SKU", sku, bold=True),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+        _kv_row("รูปทั้งหมด", f"{count} รูป"),
+    ]
+    if is_primary:
+        body.append(_txt("⭐ รูปหลัก", weight="bold", color=BRAND, margin="sm"))
+    body.append(_txt("ส่งรูปเพิ่มต่อได้ หรือพิมพ์ เสร็จ เพื่อจบ", size="sm", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    hero = _hero(image_url)
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"เพิ่มรูปสินค้า {sku} แล้ว (รวม {count} รูป)", bubble)

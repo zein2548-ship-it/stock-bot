@@ -31,6 +31,7 @@ class Command:
     ref_no: str | None = None
     error: str | None = None
     note: str | None = None
+    fields: tuple[tuple[str, str], ...] = ()
 
 
 def normalize_warehouse(token: str) -> str | None:
@@ -127,6 +128,16 @@ def parse_message(text: str | None) -> Command:
     if low in LOGIN_WORDS:
         return Command("login")
 
+    # Product master commands must be checked BEFORE receive ("เพิ่มสินค้า"/"เพิ่มรูป" start with "เพิ่ม").
+    if low in PHOTO_DONE_WORDS:
+        return Command("photo_done", query=cleaned)
+    rest = _starts_with_prefix(cleaned, CREATE_PRODUCT_PREFIXES)
+    if rest is not None:
+        return parse_create_product(rest)
+    rest = _starts_with_prefix(cleaned, BIND_PHOTO_PREFIXES)
+    if rest is not None:
+        return parse_bind_photo(rest)
+
     if not cleaned.startswith(NOT_DEDUCT_WORDS):
         rest = _starts_with_prefix(cleaned, DEDUCT_PREFIXES)
         if rest is not None:
@@ -218,3 +229,96 @@ def _parse_stock_command(kind: str, rest: str) -> Command:
     if note and len(note) > NOTE_MAX:
         return Command(kind, error=f"หมายเหตุยาวเกิน {NOTE_MAX} ตัวอักษร")
     return Command(kind, sku=sku, warehouse_code=warehouse_code, qty=qty, ref_no=ref_no, note=note)
+
+
+# ------------------------------------------------------------------ create product / bind photo (LINE)
+CREATE_PRODUCT_PREFIXES = ("สร้างสินค้า", "เพิ่มสินค้า", "ลงสินค้า", "สินค้าใหม่", "newproduct", "addproduct")
+BIND_PHOTO_PREFIXES = ("เพิ่มรูป", "ผูกรูป", "ผูกภาพ", "ใส่รูป", "อัปรูป", "uploadimage", "photo")
+PHOTO_DONE_WORDS = {"เสร็จ", "เสร็จแล้ว", "ยกเลิก", "cancel", "done"}
+
+CREATE_PRODUCT_USAGE = (
+    "วิธีสร้างสินค้าใหม่:\nสร้างสินค้า <SKU> <ชื่อสินค้า> [| ตัวเลือก]\n"
+    "เช่น  สร้างสินค้า SKU-001 ชื่อสินค้า\n"
+    "หรือ  เพิ่มสินค้า TTM-WC-001 สุขภัณฑ์ชักโครก | ราคา:18,900 | หน่วย:ชุด | แบรนด์:Tatumo | หมวด:สุขภัณฑ์\n"
+    "ตัวเลือก (คั่นด้วย |): ราคา, หน่วย, แบรนด์, หมวด, บาร์โค้ด, สต็อกต่ำ, คำค้น"
+)
+BIND_PHOTO_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: เพิ่มรูป SKU-001 แล้วส่งรูปตามมา"
+
+_SKU_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,64}$")
+_FIELD_KEYS = {
+    "หน่วย": "unit", "unit": "unit",
+    "ราคา": "sale_price", "ราคาขาย": "sale_price", "price": "sale_price",
+    "แบรนด์": "brand", "ยี่ห้อ": "brand", "brand": "brand",
+    "หมวด": "category", "หมวดหมู่": "category", "category": "category",
+    "บาร์โค้ด": "barcode", "barcode": "barcode",
+    "สต็อกต่ำ": "min_stock_level", "จุดแจ้งเตือนสต็อกต่ำ": "min_stock_level", "min": "min_stock_level",
+    "คำค้น": "search_keywords", "คีย์เวิร์ด": "search_keywords", "keywords": "search_keywords",
+}
+_FIELD_LABELS = {"unit": "หน่วย", "sale_price": "ราคา", "brand": "แบรนด์", "category": "หมวด",
+                 "barcode": "บาร์โค้ด", "min_stock_level": "สต็อกต่ำ", "search_keywords": "คำค้น"}
+_FIELD_MAX = {"unit": 32, "brand": 120, "category": 150, "barcode": 64, "search_keywords": 2000}
+_PRICE_RE = re.compile(r"^\d{1,10}(?:\.\d{1,2})?$")
+_INT_RE = re.compile(r"^\d{1,9}$")
+
+
+def _check_sku(sku: str) -> str | None:
+    if not _SKU_RE.match(sku):
+        return "รหัสสินค้า (SKU) ต้องยาวไม่เกิน 64 ตัว และไม่มีช่องว่าง"
+    return None
+
+
+def parse_create_product(rest: str) -> Command:
+    rest = rest.strip()
+    if not rest:
+        return Command("create_product", error=CREATE_PRODUCT_USAGE)
+    parts = [p.strip() for p in rest.split("|")]
+    head = parts[0].split(None, 1)
+    sku = head[0]
+    name = " ".join(head[1].split()) if len(head) > 1 else ""
+    err = _check_sku(sku)
+    if err:
+        return Command("create_product", error=err)
+    if not name:
+        return Command("create_product", error="กรุณาระบุชื่อสินค้า\n" + CREATE_PRODUCT_USAGE)
+    if len(name) > 255:
+        return Command("create_product", error="ชื่อสินค้ายาวเกิน 255 ตัวอักษร")
+    fields: dict[str, str] = {"sku": sku, "name": name}
+    for part in parts[1:]:
+        if not part:
+            continue
+        m = re.match(r"^([^:：=]+)\s*[:：=]\s*(.*)$", part)
+        if not m:
+            return Command("create_product", error=f"ตัวเลือก \"{part}\" ต้องอยู่ในรูปแบบ ชื่อ:ค่า เช่น ราคา:199\n" + CREATE_PRODUCT_USAGE)
+        key = _FIELD_KEYS.get(m.group(1).strip().lower())
+        value = " ".join(m.group(2).split())
+        if key is None:
+            return Command("create_product", error=f"ไม่รู้จักตัวเลือก \"{m.group(1).strip()}\" (ใช้ได้: ราคา, หน่วย, แบรนด์, หมวด, บาร์โค้ด, สต็อกต่ำ, คำค้น)")
+        if key in fields:
+            return Command("create_product", error=f"ระบุ{_FIELD_LABELS[key]}ซ้ำ")
+        if not value:
+            return Command("create_product", error=f"กรุณาระบุค่าของ{_FIELD_LABELS[key]}")
+        if key == "sale_price":
+            v = value.replace(",", "").replace("บาท", "").strip()
+            if not _PRICE_RE.match(v):
+                return Command("create_product", error="ราคาต้องเป็นตัวเลขไม่ติดลบ เช่น ราคา:18,900 หรือ ราคา:18900.50")
+            value = v
+        elif key == "min_stock_level":
+            if not _INT_RE.match(value):
+                return Command("create_product", error="สต็อกต่ำต้องเป็นจำนวนเต็มไม่ติดลบ เช่น สต็อกต่ำ:5")
+        elif len(value) > _FIELD_MAX[key]:
+            return Command("create_product", error=f"{_FIELD_LABELS[key]}ยาวเกิน {_FIELD_MAX[key]} ตัวอักษร")
+        fields[key] = value
+    return Command("create_product", sku=sku, query=name, fields=tuple(fields.items()))
+
+
+def parse_bind_photo(rest: str) -> Command:
+    rest = rest.strip()
+    if not rest:
+        return Command("bind_photo", error=BIND_PHOTO_USAGE)
+    tokens = rest.split()
+    if len(tokens) > 1:
+        return Command("bind_photo", error="รหัสสินค้า (SKU) ต้องไม่มีช่องว่าง พิมพ์เช่น: เพิ่มรูป SKU-001")
+    err = _check_sku(tokens[0])
+    if err:
+        return Command("bind_photo", error=err)
+    return Command("bind_photo", sku=tokens[0])
