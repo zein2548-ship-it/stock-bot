@@ -617,7 +617,8 @@ def product_created_card(product: dict[str, Any]) -> dict[str, Any]:
     return _flex(f"สร้างสินค้า {sku} สำเร็จ", bubble)
 
 
-def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: bool) -> dict[str, Any]:
+def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: bool,
+                        delete_data: str | None = None) -> dict[str, Any]:
     sku = str(product.get("sku", "-"))
     count = int(product.get("image_count") or 0)
     body: list[dict[str, Any]] = [
@@ -633,6 +634,10 @@ def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: boo
     hero = _hero(image_url)
     if hero:
         bubble["hero"] = hero
+    if delete_data:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm",
+             "action": {"type": "postback", "label": "🗑️ ลบรูปนี้", "data": delete_data}}]}
     return _flex(f"เพิ่มรูปสินค้า {sku} แล้ว (รวม {count} รูป)", bubble)
 
 
@@ -682,14 +687,20 @@ def warehouse_picker_card(
 
 
 # ------------------------------------------------------------------ LINE UX: photo carousel, movement report, menu card
-def product_image_carousel(product: dict[str, Any], images: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """Swipeable carousel of all product photos (max 12 bubbles). Non-https URLs are skipped."""
+def product_image_carousel(product: dict[str, Any], images: list[dict[str, Any]],
+                           delete_actions: dict[int, str] | None = None,
+                           allow_single: bool = False) -> dict[str, Any] | None:
+    """Swipeable carousel of all product photos (max 12 bubbles). Non-https URLs are skipped.
+
+    delete_actions: optional {image_id: signed postback} -> adds a 🗑️ ลบรูปนี้ footer button per bubble.
+    allow_single: also build the carousel when only one photo is shown (used by ลบรูป <SKU>).
+    """
     valid: list[tuple[dict[str, Any], str]] = []
     for img in images:
         url = safe_https(img.get("image_url")) or safe_https(img.get("thumbnail_url"))
         if url:
             valid.append((img, url))
-    if len(valid) < 2:
+    if len(valid) < (1 if allow_single else 2):
         return None
     total = len(valid)
     shown = valid[:12]
@@ -707,10 +718,17 @@ def product_image_carousel(product: dict[str, Any], images: list[dict[str, Any]]
         body.append(_txt(f"{product.get('sku', '')}", size="xs", color=MUTED))
         if idx == len(shown) and total > 12:
             body.append(_txt(f"แสดง 12 จาก {total} รูป", size="xs", color=MUTED))
-        bubbles.append({"type": "bubble", "size": "kilo", "hero": hero,
-                        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body}})
-    return _flex(f"รูปสินค้า {product.get('sku', '')} ทั้งหมด {total} รูป (เลื่อนดูได้)",
-                 {"type": "carousel", "contents": bubbles})
+        bubble: dict[str, Any] = {"type": "bubble", "size": "kilo", "hero": hero,
+                                  "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body}}
+        data = (delete_actions or {}).get(int(img["id"])) if img.get("id") is not None else None
+        if data:
+            bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [
+                {"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "postback", "label": "🗑️ ลบรูปนี้", "data": data}}]}
+        bubbles.append(bubble)
+    contents: dict[str, Any] = ({"type": "carousel", "contents": bubbles} if len(bubbles) > 1 or not allow_single
+                                else bubbles[0])
+    return _flex(f"รูปสินค้า {product.get('sku', '')} ทั้งหมด {total} รูป (เลื่อนดูได้)", contents)
 
 
 MOVEMENT_LABELS = {
@@ -912,3 +930,32 @@ def grouped_movement_report_carousel(groups: list[dict[str, Any]], *, warehouse_
     contents: dict[str, Any] = ({"type": "carousel", "contents": bubbles} if len(bubbles) > 1
                                 else bubbles[0])
     return _flex(f"รายงานเข้า-ออกแยกตาม SKU ({len(bubbles)} SKU) เลื่อนดูได้", contents)
+
+
+# ------------------------------------------------------------------ LINE: delete photo confirmation
+def delete_photo_confirm_card(product: dict[str, Any], image: dict[str, Any], confirm_data: str,
+                              cancel_data: str) -> dict[str, Any]:
+    sku = str(product.get("sku", "-"))
+    body: list[dict[str, Any]] = [
+        _txt("🗑️ ยืนยันการลบรูป", weight="bold", size="lg", color=DANGER),
+        _kv_row("SKU", sku, bold=True),
+        _txt(_short(product.get("name")), size="sm", margin="sm"),
+    ]
+    if image.get("is_primary"):
+        body.append(_txt("⚠️ รูปนี้เป็นรูปหลัก หากลบแล้วรูปถัดไปจะขึ้นมาเป็นรูปหลักแทนอัตโนมัติ", size="xs",
+                         color=DANGER, margin="md"))
+    body.append(_txt("การลบรูปย้อนกลับไม่ได้ กรุณาตรวจสอบรูปก่อนกดยืนยัน", size="xs", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "kilo",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm",
+             "action": {"type": "postback", "label": "ยกเลิก", "data": cancel_data}},
+            {"type": "button", "style": "primary", "height": "sm", "color": DANGER,
+             "action": {"type": "postback", "label": "ยืนยันลบรูป", "data": confirm_data}},
+        ]},
+    }
+    hero = _hero(safe_https(image.get("thumbnail_url")) or image.get("image_url"))
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"ยืนยันการลบรูปสินค้า {sku}", bubble)

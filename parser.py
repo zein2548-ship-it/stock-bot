@@ -139,6 +139,10 @@ def parse_message(text: str | None) -> Command:
     if rest is not None:
         return parse_bind_photo(rest)
 
+    rest = _starts_with_prefix(cleaned, DELETE_PHOTO_PREFIXES)
+    if rest is not None:
+        return parse_delete_photo(rest)
+
     if not cleaned.startswith(NOT_DEDUCT_WORDS):
         rest = _starts_with_prefix(cleaned, DEDUCT_PREFIXES)
         if rest is not None:
@@ -249,6 +253,20 @@ CREATE_PRODUCT_USAGE = (
     "หรือ  เพิ่มสินค้า TTM-WC-001 สุขภัณฑ์ชักโครก | ราคา:18,900 | หน่วย:ชุด | แบรนด์:Tatumo | หมวด:สุขภัณฑ์\n"
     "ตัวเลือก (คั่นด้วย |): ราคา, หน่วย, แบรนด์, หมวด, บาร์โค้ด, สต็อกต่ำ, คำค้น"
 )
+# LINE: delete photo command (checked before search; does not collide with เพิ่มรูป / รับเข้า / สร้างสินค้า).
+DELETE_PHOTO_PREFIXES = ("deletephoto", "removephoto", "delphoto", "ลบรูปภาพ", "ลบรูป", "ลบภาพ")
+DELETE_PHOTO_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: ลบรูป SKU-001"
+
+
+def parse_delete_photo(rest: str) -> Command:
+    tokens = rest.split()
+    if not tokens:
+        return Command("delete_photo", error=DELETE_PHOTO_USAGE)
+    if len(tokens) > 1:
+        return Command("delete_photo", error="รหัสสินค้า (SKU) ต้องไม่มีช่องว่าง พิมพ์เช่น: ลบรูป SKU-001")
+    return Command("delete_photo", sku=tokens[0])
+
+
 BIND_PHOTO_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: เพิ่มรูป SKU-001 แล้วส่งรูปตามมา"
 
 _SKU_RE = re.compile(r"^[^\s\x00-\x1f\x7f]{1,64}$")

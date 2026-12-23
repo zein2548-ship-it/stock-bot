@@ -1121,7 +1121,9 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     # keep the photo session alive for 10 more minutes after each successful upload
     await db.start_pending_photo(user["id"], line_user_id, product_id, sku)
     await _log("[image]", user, line_user_id, product_id, "photo_uploaded")
-    return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary)]
+    delete_data = (photo_delete_postback(s.action_signing_secret, "dia", user["id"], int(product_id), int(added["image_id"]))
+                   if _can_delete_photos(user) else None)
+    return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary, delete_data=delete_data)]
 
 
 # ------------------------------------------------------------------ LINE: stock action menu (รับเข้า / ตัดสต็อก / ปรับยอด)
@@ -1428,6 +1430,9 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "bind_photo":
         return await handle_bind_photo_request(cmd, text, user, line_user_id, s)
 
+    if cmd.kind == "delete_photo":
+        return await handle_delete_photo_command(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "photo_done":
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
@@ -1547,6 +1552,9 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
+
+    if pact in PHOTO_DELETE_ACTS:
+        return await handle_photo_delete_postback(pact, params, user, line_user_id, s)
 
     if action == "cancel":
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
@@ -1878,9 +1886,13 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
         extra.append(("📋 ประวัติเข้า-ออก",
                       report_postback(s.action_signing_secret, user["id"], int(product["id"]))))
     extra.append(("☰ เมนู", {"type": "message", "text": "เมนู"}))
-    messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra)]
     images = await db.list_product_images(product["id"])
-    carousel = flex.product_image_carousel(product, images)
+    if line_user_id and _can_delete_photos(user) and len(images) == 1 and images[0].get("id") is not None:
+        extra.append(("🗑️ ลบรูป", photo_delete_postback(s.action_signing_secret, "dia", user["id"],
+                                                     int(product["id"]), int(images[0]["id"]))))
+    messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra)]
+    carousel = flex.product_image_carousel(
+        product, images, delete_actions=_delete_actions(product, images, user, line_user_id, s))
     if carousel:
         messages.append(carousel)
     return messages
@@ -2007,6 +2019,7 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             "ปรับยอดคงเหลือ: พิมพ์  ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>  หรือกดปุ่ม 🧮 ปรับยอด",
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
             "หน้าเว็บแอดมิน: /admin/products, /admin/stock และ /admin/users",
         ]
         cannot = ["ไม่มี — สิทธิ์เต็มทุกระบบ"]
@@ -2029,6 +2042,7 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         can += [
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
             "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
         ]
         cannot.append("ปรับยอดคงเหลือ (เฉพาะ admin)")
@@ -2050,13 +2064,14 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         can += [
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
             "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
         ]
         cannot = ["รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ", "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
                   "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
     else:
         scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน (ดูอย่างเดียว)"
-        cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
+        cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
                   "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
                   "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)"]
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
@@ -2065,3 +2080,121 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
     return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons)]
+
+
+# ------------------------------------------------------------------ LINE: delete photo button + confirmation
+PHOTO_DELETE_ROLES = ("admin", "warehouse", "sales")
+PHOTO_DELETE_TTL_SECONDS = 600
+PHOTO_DELETE_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์ลบรูปสินค้า (สำหรับ admin, พนักงานคลัง และฝ่ายขายเท่านั้น)"
+PHOTO_DELETE_ALREADY_MSG = "รูปนี้ถูกลบไปแล้วครับ"
+PHOTO_DELETE_ACTS = {"dia": "ask", "dio": "ok", "dic": "cancel"}
+
+
+def _photo_delete_sig(secret: str, act: str, product_id: int, image_id: int, user_id: int, exp: int) -> str:
+    return _menu_sig(secret, act, product_id, image_id, user_id, exp)
+
+
+def photo_delete_postback(secret: str, act: str, user_id: int, product_id: int, image_id: int,
+                          now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + PHOTO_DELETE_TTL_SECONDS
+    return urlencode({"act": act, "p": int(product_id), "i": int(image_id), "u": int(user_id), "e": exp,
+                      "s": _photo_delete_sig(secret, act, product_id, image_id, user_id, exp)})
+
+
+def _can_delete_photos(user: dict[str, Any]) -> bool:
+    return user.get("role") in PHOTO_DELETE_ROLES
+
+
+def _delete_actions(product: dict[str, Any], images: list[dict[str, Any]], user: dict[str, Any],
+                    line_user_id: str | None, s: Settings) -> dict[int, str] | None:
+    if not line_user_id or not _can_delete_photos(user):
+        return None
+    return {int(i["id"]): photo_delete_postback(s.action_signing_secret, "dia", user["id"], int(product["id"]), int(i["id"]))
+            for i in images if i.get("id") is not None}
+
+
+async def handle_delete_photo_command(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                      s: Settings) -> list[dict[str, Any]]:
+    if not _can_delete_photos(user):
+        await _log(raw, user, line_user_id, None, "photo_delete_forbidden")
+        return [flex.text_message(PHOTO_DELETE_FORBIDDEN_MSG)]
+    if getattr(cmd, "error", None):
+        return [flex.text_message("⚠️ " + cmd.error)]
+    sku = (cmd.sku or "").strip()
+    product = await _resolve_report_product(sku)
+    if not product:
+        await _log(raw, user, line_user_id, None, "photo_delete_not_found")
+        return [flex.text_message(f'ไม่พบสินค้า "{sku}" 🔍\nลองพิมพ์เช่น  ลบรูป 63695')]
+    images = await db.list_product_images(int(product["id"]))
+    carousel = flex.product_image_carousel(product, images,
+                                           delete_actions=_delete_actions(product, images, user, line_user_id, s),
+                                           allow_single=True)
+    if not carousel:
+        await _log(raw, user, line_user_id, int(product["id"]), "photo_delete_no_images")
+        return [flex.text_message(f"สินค้า {product.get('sku', sku)} ยังไม่มีรูปครับ")]
+    await _log(raw, user, line_user_id, int(product["id"]), "photo_delete_list")
+    return [flex.text_message(f"เลือกรูปของ {product.get('sku', sku)} ที่ต้องการลบ แล้วกด 🗑️ ลบรูปนี้ (ระบบจะถามยืนยันก่อนลบ)"),
+            carousel]
+
+
+async def handle_photo_delete_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                       line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    pid = _menu_int(params, "p")
+    iid = _menu_int(params, "i")
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sig = (params.get("s") or [""])[0]
+    if pid is None or iid is None or uid is None or exp is None or not hmac.compare_digest(
+            sig, _photo_delete_sig(s.action_signing_secret, act, pid, iid, uid, exp)):
+        await _log("[postback] photo delete invalid", user, line_user_id, pid, "photo_delete_bad_sig")
+        return [flex.text_message("ปุ่มไม่ถูกต้อง กรุณาเปิดรูปใหม่อีกครั้ง")]
+    if uid != user["id"]:
+        await _log("[postback] photo delete wrong user", user, line_user_id, pid, "photo_delete_wrong_user")
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        await _log("[postback] photo delete expired", user, line_user_id, pid, "photo_delete_expired")
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเปิดรูปใหม่อีกครั้ง")]
+    # live role from DB (the user record is reloaded on every event)
+    if not _can_delete_photos(user):
+        await _log("[postback] photo delete forbidden", user, line_user_id, pid, "photo_delete_forbidden")
+        return [flex.text_message(PHOTO_DELETE_FORBIDDEN_MSG)]
+
+    if act == "dic":
+        await _log("[postback] photo delete cancelled", user, line_user_id, pid, "photo_delete_cancelled")
+        return [flex.text_message("ยกเลิกการลบรูปแล้ว ไม่มีการลบรูป")]
+
+    product = await db.get_product_admin(pid)
+    images = (product or {}).get("images") or []
+    image = next((i for i in images if int(i["id"]) == iid), None)
+    if not product or image is None:
+        await _log("[postback] photo delete missing", user, line_user_id, pid, "photo_delete_missing")
+        return [flex.text_message(PHOTO_DELETE_ALREADY_MSG)]
+
+    if act == "dia":
+        await _log("[postback] photo delete prompt", user, line_user_id, pid, "photo_delete_prompt")
+        secret = s.action_signing_secret
+        return [flex.delete_photo_confirm_card(
+            product, image,
+            photo_delete_postback(secret, "dio", user["id"], pid, iid),
+            photo_delete_postback(secret, "dic", user["id"], pid, iid))]
+
+    was_primary = bool(image.get("is_primary"))
+    deleted = await db.delete_product_image(pid, iid)
+    if deleted is None:
+        await _log("[postback] photo delete missing", user, line_user_id, pid, "photo_delete_missing")
+        return [flex.text_message(PHOTO_DELETE_ALREADY_MSG)]
+    await storage.delete_product_image_if_owned(s, deleted["image_url"])
+    if deleted.get("thumbnail_url") and deleted["thumbnail_url"] != deleted["image_url"]:
+        await storage.delete_product_image_if_owned(s, deleted["thumbnail_url"])
+    after = deleted.get("product") or {}
+    remaining = after.get("images") or []
+    sku = after.get("sku") or product.get("sku") or "-"
+    lines = [f"✅ ลบรูปสินค้า {sku} แล้ว", f"รูปที่เหลือ: {len(remaining)} รูป"]
+    if was_primary and remaining:
+        new_primary = next((i for i in remaining if i.get("is_primary")), None)
+        if new_primary:
+            lines.append("⭐ รูปถัดไปขึ้นเป็นรูปหลักแทนแล้ว")
+    if remaining and len(remaining) > 0:
+        lines.append(f"ลบรูปอื่นต่อได้ด้วย  ลบรูป {sku}")
+    await _log("[postback] photo deleted", user, line_user_id, pid, "photo_deleted")
+    return [flex.text_message("\n".join(lines))]
