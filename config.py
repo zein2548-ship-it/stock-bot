@@ -45,6 +45,9 @@ class Settings(BaseSettings):
     supabase_storage_bucket: str = Field(default="product", alias="SUPABASE_STORAGE_BUCKET")
     max_upload_mb: int = Field(default=5, alias="MAX_UPLOAD_MB")
 
+    # Optional: token for GET /api/admin/reports/summary via X-Report-Token (disabled when unset).
+    report_api_token: str = Field(default="", alias="REPORT_API_TOKEN")
+
     @field_validator("public_base_url")
     @classmethod
     def _strip_slash(cls, v: str) -> str:

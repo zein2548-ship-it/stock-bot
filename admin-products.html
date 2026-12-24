@@ -276,6 +276,20 @@
     </form>
   </dialog>
 
+  <!-- ======================= SPEC SHARE (UO-18) ======================= -->
+  <dialog id="specDialog" aria-labelledby="specTitle">
+    <div class="modal-body">
+      <h2 id="specTitle">📤 แชร์สเปก / ใบเสนอราคา</h2>
+      <p class="hint">ข้อความสำหรับส่งให้ลูกค้า/ผู้รับเหมา/สถาปนิก (ไม่มีข้อมูลภายใน เช่น เลขที่เอกสารหรือประวัติการใช้งาน)</p>
+      <textarea id="specText" rows="10" readonly style="width:100%;box-sizing:border-box"></textarea>
+      <div id="specError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="specDialog">ปิด</button>
+        <button id="specCopyBtn" type="button" class="btn primary">📋 คัดลอกข้อความ</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- ======================= PHOTO MANAGER ======================= -->
   <dialog id="photoDialog" aria-labelledby="photoTitle">
     <div class="modal-body">
@@ -586,6 +600,31 @@
         }
       }
 
+      async function openSpecShare(p) {
+        var err = $("specError"); err.hidden = true; err.textContent = "";
+        $("specText").value = "กำลังโหลด...";
+        openDialog("specDialog");
+        try {
+          var data = await api("/api/admin/catalog/" + encodeURIComponent(p.id) + "/spec");
+          $("specText").value = data.text || "";
+        } catch (e) {
+          $("specText").value = "";
+          err.textContent = e.message || "โหลดข้อมูลสเปกไม่สำเร็จ";
+          err.hidden = false;
+        }
+      }
+      $("specCopyBtn").addEventListener("click", async function () {
+        var ta = $("specText");
+        try {
+          if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(ta.value);
+          else { ta.select(); document.execCommand("copy"); }
+          toast("คัดลอกข้อความแล้ว", "ok");
+        } catch (e) {
+          ta.select();
+          try { document.execCommand("copy"); toast("คัดลอกข้อความแล้ว", "ok"); } catch (e2) { toast("คัดลอกไม่สำเร็จ กรุณาคัดลอกเอง", "err"); }
+        }
+      });
+
       function actionButtons(p) {
         var box = el("div", "actions");
         var ph = el("button", "btn small " + (p.image_count ? "blue" : "primary"), p.image_count ? "จัดการรูป" : "+ เพิ่มรูป");
@@ -594,6 +633,10 @@
         var ed = el("button", "btn small", "แก้ไข");
         ed.type = "button";
         ed.addEventListener("click", function () { openProductDialog(p); });
+        var sp = el("button", "btn small", "📤 แชร์สเปก");
+        sp.type = "button";
+        sp.addEventListener("click", function () { openSpecShare(p); });
+        box.appendChild(sp);
         if (canEdit()) { box.appendChild(ph); box.appendChild(ed); }
         if (canDelete()) {
           var del = el("button", "btn small danger", "ลบสินค้า");

@@ -17,10 +17,10 @@ from typing import Any
 from urllib.parse import parse_qs, urlencode, urlparse
 
 from fastapi import FastAPI, Header, HTTPException, Request
-from fastapi.responses import HTMLResponse, JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, flex, storage
+from app import db, exports, flex, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1021,6 +1021,233 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return await _scan_attach_product(JSONResponse(body, headers={"Cache-Control": "no-store"}), sku)
 
 
+    # ---------------------------------------------------------- UO-18: reservations / export / summary / spec
+    def _reservation_item(r: dict[str, Any]) -> dict[str, Any]:
+        return {
+            "id": int(r["id"]), "sku": r["sku"], "product_id": int(r["product_id"]),
+            "product_name": r["product_name"], "unit": r["unit"],
+            "warehouse_code": r["warehouse_code"], "warehouse_name": r["warehouse_name"],
+            "qty": int(r["qty"]), "original_qty": int(r.get("original_qty") or r["qty"]),
+            "ref_no": r["ref_no"], "project_name": r.get("project_name") or "",
+            "customer_name": r.get("customer_name") or "", "note": r.get("note"),
+            "status": r["status"], "username": r.get("username"), "full_name": r.get("full_name"),
+            "created_at": _bkk_iso(r.get("created_at")), "created_at_display": _bkk_display(r.get("created_at")),
+            "on_hand_qty": int(r.get("on_hand_qty") or 0), "reserved_qty": int(r.get("reserved_qty") or 0),
+        }
+
+    def _reservation_fail(result: dict[str, Any]) -> HTTPException:
+        msg = str(result.get("message") or "ทำรายการไม่สำเร็จ")
+        if result.get("forbidden") or "ไม่มีสิทธิ์" in msg or "ไม่ได้รับมอบหมาย" in msg:
+            status = 403
+        elif result.get("conflict") or "กำลังถูกประมวลผล" in msg or "ถูกใช้กับรายการประเภทอื่น" in msg:
+            status = 409
+        elif msg.startswith("ไม่พบ"):
+            status = 404
+        else:
+            status = 400
+        return _admin_error(status, msg)
+
+    def _opt_text(v: Any, label: str, max_len: int) -> str | None:
+        if v is None:
+            return None
+        t = " ".join(str(v).split())
+        if len(t) > max_len:
+            raise _admin_error(400, f"{label}ยาวเกิน {max_len} ตัวอักษร")
+        return t or None
+
+    @app.get("/api/admin/stock/reservations")
+    async def admin_reservations(request: Request, sku: str | None = None, warehouse_code: str | None = None,
+                                 ref_no: str | None = None) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_active_reservations(sku, warehouse_code, ref_no)
+        return JSONResponse({"ok": True, "count": len(rows), "reservations": [_reservation_item(r) for r in rows]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stock/reserve")
+    async def admin_stock_reserve(payload: AdminReserveRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        sku = str(payload.sku or "").strip()
+        wh = str(payload.warehouse_code or "").strip()
+        if not sku or len(sku) > 64:
+            raise _admin_error(400, "กรุณาระบุรหัสสินค้า (SKU)")
+        if not wh or len(wh) > 150:
+            raise _admin_error(400, "กรุณาระบุคลัง")
+        qty = _validate_int(payload.qty, "จำนวนจอง", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
+        result = await db.reserve_stock(int(me["id"]), sku, wh, qty, ref_no,
+                                        _opt_text(payload.project_name, "ชื่อโครงการ", 200),
+                                        _opt_text(payload.customer_name, "ชื่อลูกค้า", 200),
+                                        _opt_text(payload.note, "หมายเหตุ", 400), key, source="web")
+        if not result.get("success"):
+            raise _reservation_fail(result)
+        body = {"ok": True, "idempotency_key": key}
+        body.update({k: result.get(k) for k in (
+            "message", "reservation_id", "movement_id", "sku", "product_name", "unit", "qty", "ref_no",
+            "project_name", "customer_name", "warehouse_code", "warehouse_name", "on_hand", "on_hand_after",
+            "reserved_before", "reserved_qty", "reserved_after", "available_before", "available", "available_after")})
+        body["already_done"] = bool(result.get("already_done"))
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stock/release")
+    async def admin_stock_release(payload: AdminReleaseRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        rid = None
+        if payload.reservation_id not in (None, ""):
+            rid = _validate_int(payload.reservation_id, "รหัสรายการจอง", minimum=1)
+        sku = str(payload.sku or "").strip() or None
+        wh = str(payload.warehouse_code or "").strip() or None
+        qty = None
+        if payload.qty not in (None, ""):
+            qty = _validate_int(payload.qty, "จำนวนปลดจอง", minimum=1)
+        elif rid is None:
+            raise _admin_error(400, "กรุณาระบุจำนวนปลดจอง")
+        ref_no = None
+        if payload.ref_no not in (None, "") or rid is None:
+            ref_no = _validate_ref_no(payload.ref_no)
+        if rid is None and (not sku or not wh):
+            raise _admin_error(400, "กรุณาระบุรหัสสินค้าและคลัง หรือระบุรายการจองที่ต้องการปลด")
+        key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
+        result = await db.release_stock(int(me["id"]), sku, wh, qty, ref_no, rid,
+                                        _opt_text(payload.note, "หมายเหตุ", 400), key, source="web")
+        if not result.get("success"):
+            raise _reservation_fail(result)
+        body = {"ok": True, "idempotency_key": key}
+        body.update({k: result.get(k) for k in (
+            "message", "reservation_id", "movement_id", "sku", "product_name", "unit", "qty", "ref_no", "released",
+            "warehouse_code", "warehouse_name", "on_hand", "on_hand_after", "reserved_before", "reserved_qty",
+            "reserved_after", "available_before", "available", "available_after")})
+        body["already_done"] = bool(result.get("already_done"))
+        alerts = await low_stock_after_change(result.get("product_id"), None, push=False)
+        body["lowStockAlerts"] = [_alert_public(a) for a in alerts]
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    # ---------------------------- export
+    @app.get("/api/admin/export/inventory")
+    async def export_inventory(request: Request, format: str | None = "csv") -> Response:
+        await require_admin(request)
+        rows_db = await db.export_inventory_rows()
+        whs: list[tuple[str, str]] = []
+        for r in rows_db:
+            if (r["warehouse_code"], r["warehouse_name"]) not in whs:
+                whs.append((r["warehouse_code"], r["warehouse_name"]))
+        products: dict[int, dict[str, Any]] = {}
+        for r in rows_db:
+            p = products.setdefault(int(r["product_id"]), {"p": r, "wh": {}})
+            p["wh"][r["warehouse_code"]] = r
+        headers = ["SKU", "ชื่อสินค้า", "บาร์โค้ด", "แบรนด์", "หมวดหมู่", "หน่วย", "ราคาขาย (บาท)", "จุดแจ้งเตือนสต็อกต่ำ"]
+        for code, name in whs:
+            headers += [f"{name} ({code}) คงเหลือจริง", f"{name} ({code}) ติดจอง", f"{name} ({code}) ขายได้จริง"]
+        headers += ["รวมคงเหลือจริง", "รวมติดจอง", "รวมขายได้จริง", "สถานะสต็อก"]
+        out = []
+        for p in products.values():
+            r = p["p"]
+            line: list[Any] = [r["sku"], r["name"], r["barcode"] or "", r["brand"] or "", r["category_name"] or "",
+                               r["unit"], float(r["sale_price"] or 0), int(r["min_stock_level"] or 0)]
+            ton = tres = tav = 0
+            active_av = 0
+            for code, _n in whs:
+                w = p["wh"].get(code)
+                on, res, av = (int(w["on_hand_qty"]), int(w["reserved_qty"]), int(w["available_qty"])) if w else (0, 0, 0)
+                line += [on, res, av]
+                ton += on
+                tres += res
+                tav += av
+                if w and w["warehouse_active"]:
+                    active_av += av
+            minl = int(r["min_stock_level"] or 0)
+            status = "สินค้าใกล้หมด" if (minl > 0 and active_av <= minl) else ("หมด/ติดจองทั้งหมด" if active_av <= 0 else "ปกติ")
+            line += [ton, tres, tav, status]
+            out.append(line)
+        return _export_response(format, "inventory", "สต็อกคงเหลือ", headers, out)
+
+    @app.get("/api/admin/export/movements")
+    async def export_movements(request: Request, format: str | None = "csv", date_from: str | None = None,
+                               date_to: str | None = None, sku: str | None = None,
+                               movement_type: str | None = None) -> Response:
+        await require_admin(request)
+        # accept both from/to and date_from/date_to
+        qp = request.query_params
+        df = _parse_audit_date(date_from or qp.get("from"), end=False)
+        dt = _parse_audit_date(date_to or qp.get("to"), end=True)
+        if movement_type and movement_type.strip() and movement_type.strip().upper() not in db.MOVEMENT_TYPES:
+            raise _admin_error(400, "ประเภทความเคลื่อนไหวไม่ถูกต้อง")
+        rows_db = await db.export_movement_rows(df, dt, sku, movement_type)
+        headers = ["วันเวลา (เวลาไทย UTC+7)", "ประเภท", "รหัสประเภท", "SKU", "ชื่อสินค้า", "คลัง", "จำนวน (+/-)",
+                   "หน่วย", "เลขที่เอกสาร", "หมายเหตุ", "ผู้ทำรายการ"]
+        out = [[_bkk_stamp(m["created_at"]), _MOVE_TH.get(m["movement_type"], m["movement_type"]), m["movement_type"],
+                m["sku"], m["product_name"], f"{m['warehouse_name']} ({m['warehouse_code']})", int(m["qty_change"]),
+                m["unit"], m["ref_no"] or "", m["note"] or "", m["full_name"] or m["username"]] for m in rows_db]
+        return _export_response(format, "movements", "ความเคลื่อนไหวสต็อก", headers, out)
+
+    @app.get("/api/admin/export/audit")
+    async def export_audit(request: Request, format: str | None = "csv", date_from: str | None = None,
+                           date_to: str | None = None, action: str | None = None, sku: str | None = None,
+                           actor: str | None = None) -> Response:
+        await require_admin(request)
+        qp = request.query_params
+        df = _parse_audit_date(date_from or qp.get("from"), end=False)
+        dt = _parse_audit_date(date_to or qp.get("to"), end=True)
+        events = await build_audit_events(df, dt)
+        if actor and actor.strip():
+            a = actor.strip().lower()
+            events = [e for e in events if a in (e.get("actor_username") or "").lower()
+                      or a in (e.get("actor_name") or "").lower()]
+        if action and action.strip():
+            wanted = {x.strip().upper() for x in action.split(",") if x.strip()}
+            events = [e for e in events if e["action"].upper() in wanted or (e.get("group") or "").upper() in wanted]
+        term = (sku or qp.get("q") or "").strip().lower()
+        if term:
+            events = [e for e in events if term in " ".join(
+                str(e.get(k) or "") for k in ("sku", "target", "details", "ref_no", "product_name")).lower()]
+        headers = ["วันเวลา (เวลาไทย UTC+7)", "การกระทำ", "กลุ่ม", "SKU", "ชื่อสินค้า", "เป้าหมาย", "รายละเอียด",
+                   "เลขที่เอกสาร", "ผู้ทำรายการ (ชื่อ)", "ผู้ทำรายการ (username)"]
+        out = [[e.get("created_at_display") or "", e.get("action") or "", e.get("group") or "", e.get("sku") or "",
+                e.get("product_name") or "", e.get("target") or "", e.get("details") or "", e.get("ref_no") or "",
+                e.get("actor_name") or "", e.get("actor_username") or ""] for e in events]
+        return _export_response(format, "audit-log", "บันทึกการใช้งาน", headers, out)
+
+    @app.get("/api/admin/export/reservations")
+    async def export_reservations(request: Request, format: str | None = "csv") -> Response:
+        await require_admin(request)
+        rows_db = await db.list_active_reservations(limit=5000)
+        headers = ["รหัสรายการจอง", "วันที่จอง (เวลาไทย UTC+7)", "SKU", "ชื่อสินค้า", "คลัง", "จำนวนที่ยังจอง", "หน่วย",
+                   "เลขที่เอกสาร (PO/QT)", "โครงการ", "ลูกค้า", "หมายเหตุ", "ผู้จอง"]
+        out = [[int(r["id"]), _bkk_stamp(r["created_at"]), r["sku"], r["product_name"],
+                f"{r['warehouse_name']} ({r['warehouse_code']})", int(r["qty"]), r["unit"], r["ref_no"] or "",
+                r.get("project_name") or "", r.get("customer_name") or "", r.get("note") or "",
+                r.get("full_name") or r.get("username") or ""] for r in rows_db]
+        return _export_response(format, "reservations", "รายการจอง", headers, out)
+
+    # ---------------------------- daily summary
+    @app.get("/api/admin/reports/summary")
+    async def admin_report_summary(request: Request, date: str | None = None) -> JSONResponse:
+        expected = (getattr(request.app.state.settings, "report_api_token", "") or "").strip()
+        supplied = request.headers.get("x-report-token")
+        if supplied is not None:
+            if not expected or not hmac.compare_digest(supplied.strip().encode("utf-8"), expected.encode("utf-8")):
+                raise _admin_error(401, "โทเคนรายงานไม่ถูกต้อง")
+        else:
+            await require_admin(request)
+        data = await build_daily_summary(date)
+        return JSONResponse(dict({"ok": True}, **data), headers={"Cache-Control": "no-store"})
+
+    # ---------------------------- spec text (web copy button)
+    @app.get("/api/admin/catalog/{product_id}/spec")
+    async def admin_catalog_spec(product_id: int, request: Request) -> JSONResponse:
+        await require_product_editor(request)
+        row = await db.fetch_one("SELECT sku FROM products WHERE id = %s AND is_active", (int(product_id),))
+        if not row:
+            raise _admin_error(404, "ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")
+        product = await _spec_product(row["sku"])
+        totals = await db.product_stock_totals(int(product["id"])) or {}
+        avail = int(totals.get("total_available") or 0)
+        return JSONResponse({"ok": True, "sku": product["sku"], "text": flex.spec_quote_text(product, avail),
+                             "total_available": avail}, headers={"Cache-Control": "no-store"})
+
+
     return app
 
 
@@ -1891,6 +2118,20 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         await _log(text, user, line_user_id, None, "low_stock_view")
         return await low_stock_messages(user)
 
+    if cmd.kind in ("reserve", "release"):
+        return await reservation_command_messages(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "reservations":
+        return await reservations_list_messages(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "summary":
+        return await summary_messages(text, user, line_user_id, s)
+
+    if cmd.kind == "spec":
+        if cmd.error:
+            return [flex.text_message("⚠️ " + cmd.error)]
+        return await spec_messages(cmd.sku, text, user, line_user_id)
+
     if stock_pending and cmd.kind == "search":
         # While a stock-menu prompt is open, plain text is the "<qty> <ref_no> [note]" reply,
         # unless it looks like a product lookup (then handle it as a normal search).
@@ -2044,6 +2285,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
 
     if pact in TRANSFER_ACTS:
         return await handle_transfer_postback(pact, params, user, line_user_id, s)
+    if pact in RESERVE_ACTS:
+        return await handle_reserve_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -2408,6 +2651,11 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
         extra.append(("🗑️ ลบรูป", photo_delete_postback(s.action_signing_secret, "dia", user["id"],
                                                      int(product["id"]), int(images[0]["id"]))))
     manage: list[tuple[str, Any]] = []
+    if line_user_id and await _can_reserve_any(user):
+        manage.append(("📌 จองสต็อก", reserve_postback(s.action_signing_secret, "rvb", user["id"], int(product["id"]))))
+        manage.append(("🔓 ปลดจอง", reserve_postback(s.action_signing_secret, "rlb", user["id"], int(product["id"]))))
+    if line_user_id:
+        manage.append(("📤 แชร์สเปก", reserve_postback(s.action_signing_secret, "spc", user["id"], int(product["id"]))))
     if line_user_id:
         perms = await _product_perms(user)
         if perms["can_edit_products"]:
@@ -2643,6 +2891,22 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     if role != "admin" and "ไม่มี — สิทธิ์เต็มทุกระบบ" in cannot:
         cannot.remove("ไม่มี — สิทธิ์เต็มทุกระบบ")
 
+    # UO-18
+    spec_line = "แชร์สเปก/ใบเสนอราคาให้ลูกค้า: พิมพ์  สเปก <SKU>  หรือ  แชร์ <SKU>  (หรือกดปุ่ม 📤 แชร์สเปก ในการ์ดสินค้า)"
+    if await _can_reserve_any(user):
+        scope_note = ""
+        if role == "warehouse":
+            scope_note = " (เฉพาะคลังที่ได้รับมอบหมาย)"
+        can.append("จองสต็อกโครงการ" + scope_note + ": พิมพ์  จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]  หรือกดปุ่ม 📌 จองสต็อก ในการ์ดสินค้า")
+        can.append("ปลดจองสต็อก" + scope_note + ": พิมพ์  ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT>  หรือกดปุ่ม 🔓 ปลดจอง")
+    elif role != "viewer":
+        cannot.append("จอง/ปลดจองสต็อก (ยังไม่ได้รับมอบหมายคลัง)")
+    if role != "viewer":
+        can.append("ดูรายการจอง: พิมพ์  รายการจอง  หรือ  ดูจอง <SKU>")
+        can.append("สรุปสต็อกประจำวัน: พิมพ์  สรุปวันนี้  (หรือ  สรุปสต็อก)")
+    else:
+        cannot.append("จอง/ปลดจองสต็อก และดูรายการจอง")
+    can.append(spec_line)
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
     if role == "admin" or (role == "warehouse" and assigned):
@@ -3938,6 +4202,395 @@ def _scan_page_url() -> str | None:
         return f"https://liff.line.me/{s.liff_id}/scan"
     base = (getattr(s, "public_base_url", "") or "").rstrip("/")
     return f"{base}/liff/scan" if base.startswith("https://") else None
+
+
+
+
+# ------------------------------------------------------------------ UO-18: B2B reservations, export, daily summary, spec share
+RESERVE_TTL_SECONDS = 600
+RESERVE_ACTS = ("rvb", "rlb", "rvo", "rvc", "rlr", "spc")
+RESERVE_INVALID_MSG = "ปุ่มนี้ไม่ถูกต้อง กรุณาทำรายการใหม่อีกครั้ง"
+RESERVE_EXPIRED_MSG = "ปุ่มยืนยันหมดอายุแล้ว (เกิน 10 นาที) กรุณาทำรายการใหม่อีกครั้ง"
+RESERVE_VIEWER_MSG = db.RESERVE_FORBIDDEN_MSG
+BKK = None
+
+
+def _bkk_tz():
+    from datetime import timedelta, timezone
+    return timezone(timedelta(hours=7))
+
+
+def _rsv_sig(secret: str, *parts: Any) -> str:
+    msg = "uo18-reserve:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def reserve_postback(secret: str, act: str, user_id: int, product_id: int = 0, log_id: int = 0,
+                     reservation_id: int = 0, now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + RESERVE_TTL_SECONDS
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp}
+    if act in ("rvb", "rlb", "spc"):
+        fields["p"] = int(product_id)
+    if act in ("rvo", "rvc"):
+        fields["l"] = int(log_id)
+    if act == "rlr":
+        fields["r"] = int(reservation_id)
+    fields["s"] = _rsv_sig(secret, act, user_id, exp, fields.get("p", 0), fields.get("l", 0), fields.get("r", 0))
+    return urlencode(fields)
+
+
+async def _can_reserve_any(user: dict[str, Any]) -> bool:
+    try:
+        return (await db.reserve_permission_error(int(user["id"]))) is None
+    except Exception:
+        log.exception("reserve permission check failed")
+        return False
+
+
+async def create_reserve_confirm(user_id: int, line_user_id: str, product_id: int, payload: dict[str, Any]) -> int:
+    row = await db.fetch_one(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type) "
+        "VALUES (%s, %s, %s, %s, 'rsv_confirm') RETURNING id",
+        (user_id, line_user_id, json.dumps(payload, ensure_ascii=False), product_id))
+    return int(row["id"])
+
+
+async def get_reserve_confirm(log_id: int) -> dict[str, Any] | None:
+    row = await db.fetch_one(
+        "SELECT id, user_id, raw_query, response_type, matched_product_id, "
+        "created_at >= NOW() - make_interval(mins => 10) AS fresh FROM chatbot_logs "
+        "WHERE id = %s AND response_type IN ('rsv_confirm', 'rsv_done', 'rsv_cancelled')", (int(log_id),))
+    if not row:
+        return None
+    try:
+        row["data"] = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        row["data"] = {}
+    row["user_id"] = int(row["user_id"]) if row["user_id"] is not None else None
+    return row
+
+
+async def _reserve_confirm_card(kind: str, product: dict[str, Any], wh: dict[str, Any], qty: int, ref_no: str,
+                                project: str | None, user: dict[str, Any], line_user_id: str, s: Settings,
+                                reservation_id: int | None = None) -> list[dict[str, Any]]:
+    denied = await db.reserve_permission_error(int(user["id"]), wh["code"])
+    if denied:
+        return [flex.text_message(denied)]
+    stock = await db.get_stock_by_warehouse(int(product["id"]))
+    row = next((r for r in stock if r["code"] == wh["code"]), None)
+    on_hand = int(row["on_hand_qty"]) if row else 0
+    reserved = int(row["reserved_qty"]) if row else 0
+    unit = product.get("unit") or "ชิ้น"
+    if kind == "reserve" and on_hand - reserved < qty:
+        return [flex.text_message(
+            f"❌ จองไม่ได้: สต็อกที่ขายได้จริงใน{wh['name']} ({wh['code']}) ไม่พอ ต้องการจอง {qty} {unit} "
+            f"แต่ขายได้จริง {on_hand - reserved} {unit} (คงเหลือจริง {on_hand}, ติดจอง {reserved})")]
+    if kind == "release":
+        if reservation_id:
+            items = await db.list_active_reservations()
+            it = next((x for x in items if int(x["id"]) == int(reservation_id)), None)
+            if not it:
+                return [flex.text_message(f"รายการจอง #{reservation_id} ถูกปลดจอง/ปิดไปแล้ว")]
+            if qty > int(it["qty"]):
+                return [flex.text_message(f"❌ ปลดจองไม่ได้: รายการจอง #{reservation_id} คงเหลือจองอยู่ {int(it['qty'])} {unit}")]
+        elif reserved < qty:
+            return [flex.text_message(
+                f"❌ ปลดจองไม่ได้: {product['sku']} ใน{wh['name']} ({wh['code']}) ติดจองอยู่ {reserved} {unit} "
+                f"แต่ระบุปลด {qty} {unit}")]
+    payload = {"kind": kind, "sku": product["sku"], "wh": wh["code"], "qty": int(qty), "ref_no": ref_no,
+               "project": project, "reservation_id": reservation_id, "key": "lr-" + new_idempotency_key()}
+    log_id = await create_reserve_confirm(int(user["id"]), line_user_id, int(product["id"]), payload)
+    secret = s.action_signing_secret
+    return [flex.reservation_confirm_card(
+        kind, product, wh, qty, ref_no, project, on_hand, reserved,
+        reserve_postback(secret, "rvo", user["id"], log_id=log_id),
+        reserve_postback(secret, "rvc", user["id"], log_id=log_id), reservation_id)]
+
+
+async def reservation_command_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                       s: Settings) -> list[dict[str, Any]]:
+    kind = cmd.kind
+    if not await _can_reserve_any(user):
+        await _log(raw, user, line_user_id, None, "reserve_forbidden")
+        return [flex.text_message(RESERVE_VIEWER_MSG)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทส่วนตัวกับบอทครับ")]
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, "reserve_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+    product = await db.find_product_exact(cmd.sku) or await db.get_product_by_sku(cmd.sku)
+    if not product:
+        return [flex.text_message(f'ไม่พบรหัสสินค้า "{cmd.sku}"')]
+    wh = await db.resolve_warehouse_any(cmd.warehouse_code)
+    if not wh:
+        return [flex.text_message(f"ไม่พบคลัง {cmd.warehouse_code} หรือคลังถูกปิดใช้งาน")]
+    ref_no, err = validate_ref_no(cmd.ref_no)
+    if err or not ref_no:
+        return [flex.text_message("⚠️ " + (err or "กรุณาระบุเลขที่เอกสาร"))]
+    await _log(raw, user, line_user_id, int(product["id"]), f"{kind}_confirm_prompt")
+    return await _reserve_confirm_card(kind, product, wh, int(cmd.qty), ref_no, cmd.note, user, line_user_id, s)
+
+
+async def reservations_list_messages(cmd: Any, raw: str, user: dict[str, Any],
+                                     line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if user["role"] == "viewer":
+        await _log(raw, user, line_user_id, None, "reservations_forbidden")
+        return [flex.text_message("บัญชีผู้ดูข้อมูลไม่มีสิทธิ์ดูรายการจองสต็อก")]
+    sku = (cmd.query or "").strip().split()[0] if (cmd.query or "").strip() else None
+    items = await db.list_active_reservations(sku=sku, limit=200)
+    codes = await db.reservable_warehouse_codes(int(user["id"]), user["role"])
+    if codes is not None:
+        items = [i for i in items if i["warehouse_code"] in codes]
+    can = await _can_reserve_any(user)
+    buttons: dict[int, str] = {}
+    if can and line_user_id:
+        for it in items[:10]:
+            if codes is None or it["warehouse_code"] in codes:
+                buttons[int(it["id"])] = reserve_postback(s.action_signing_secret, "rlr", user["id"],
+                                                          reservation_id=int(it["id"]))
+    await _log(raw, user, line_user_id, None, "reservations_view")
+    return [flex.reservations_list_card(items, f" · {sku}" if sku else "", buttons)]
+
+
+async def handle_reserve_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    secret = s.action_signing_secret
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None:
+        return [flex.text_message(RESERVE_INVALID_MSG)]
+    pid = _menu_int(params, "p") or 0
+    lid = _menu_int(params, "l") or 0
+    rid = _menu_int(params, "r") or 0
+    if not hmac.compare_digest(sig, _rsv_sig(secret, act, uid, exp, pid if act in ("rvb", "rlb", "spc") else 0,
+                                             lid if act in ("rvo", "rvc") else 0, rid if act == "rlr" else 0)):
+        return [flex.text_message(RESERVE_INVALID_MSG)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message(RESERVE_EXPIRED_MSG)]
+
+    if act == "spc":
+        product = await db.get_product_by_id_active(pid) if pid else None
+        if not product:
+            return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+        return await spec_messages(product["sku"], "[postback] spec", user, line_user_id)
+
+    if act in ("rvb", "rlb"):
+        if not await _can_reserve_any(user):
+            return [flex.text_message(RESERVE_VIEWER_MSG)]
+        product = await db.get_product_by_id_active(pid) if pid else None
+        if not product:
+            return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+        sku = product["sku"]
+        stock = await db.get_stock_by_warehouse(pid)
+        codes = await db.reservable_warehouse_codes(int(user["id"]), user["role"])
+        lines = [f"• {r['name']} ({r['code']}): คงเหลือจริง {_fmt_menu_qty(r['on_hand_qty'])} · "
+                 f"ติดจอง {_fmt_menu_qty(r['reserved_qty'])} · ขายได้จริง {_fmt_menu_qty(r['available_qty'])}"
+                 for r in stock if codes is None or r["code"] in codes]
+        if act == "rvb":
+            head = (f"📌 จองสต็อก {sku}\nพิมพ์:  จอง {sku} <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]\n"
+                    f"เช่น  จอง {sku} 5 คลัง1 PO-001 โครงการบ้านคุณเอ")
+        else:
+            head = (f"🔓 ปลดจองสต็อก {sku}\nพิมพ์:  ปลดจอง {sku} <จำนวน> <คลัง> <PO/QT>\n"
+                    f"เช่น  ปลดจอง {sku} 5 คลัง1 PO-001\nหรือพิมพ์  ดูจอง {sku}  แล้วกดปุ่ม 🔓 ปลดจอง ของรายการที่ต้องการ")
+        return [flex.text_message(head + ("\n\n" + "\n".join(lines) if lines else "")
+                                  + "\n\nระบบจะแสดงการ์ดให้กดยืนยันก่อนบันทึก")]
+
+    if act == "rlr":
+        if not line_user_id:
+            return [flex.text_message(RESERVE_INVALID_MSG)]
+        if not await _can_reserve_any(user):
+            return [flex.text_message(RESERVE_VIEWER_MSG)]
+        items = await db.list_active_reservations()
+        it = next((x for x in items if int(x["id"]) == rid), None)
+        if not it:
+            return [flex.text_message(f"รายการจอง #{rid} ถูกปลดจอง/ปิดไปแล้ว")]
+        product = await db.get_product_by_id_active(int(it["product_id"])) or {
+            "id": it["product_id"], "sku": it["sku"], "name": it["product_name"], "unit": it["unit"]}
+        wh = {"code": it["warehouse_code"], "name": it["warehouse_name"]}
+        proj = " / ".join(x for x in (it.get("project_name"), it.get("customer_name")) if x) or None
+        return await _reserve_confirm_card("release", product, wh, int(it["qty"]), it.get("ref_no") or f"RSV-{rid}",
+                                           proj, user, line_user_id, s, reservation_id=rid)
+
+    row = await get_reserve_confirm(lid)
+    if not row or row["user_id"] != user["id"]:
+        return [flex.text_message("รายการยืนยันนี้ไม่ใช่ของคุณ" if row else RESERVE_INVALID_MSG)]
+    data = row["data"]
+    kind = data.get("kind") or "reserve"
+    if act == "rvc":
+        if row["response_type"] == "rsv_confirm":
+            await db.execute("UPDATE chatbot_logs SET response_type = 'rsv_cancelled' WHERE id = %s "
+                             "AND response_type = 'rsv_confirm'", (lid,))
+        return [flex.text_message("❌ ยกเลิกแล้ว ไม่มีการเปลี่ยนแปลงการจองสต็อก")]
+    if not row["fresh"]:
+        return [flex.text_message(RESERVE_EXPIRED_MSG)]
+    if row["response_type"] == "rsv_cancelled":
+        return [flex.text_message("รายการนี้ถูกยกเลิกแล้ว")]
+    # live permission re-check at confirmation time
+    denied = await db.reserve_permission_error(int(user["id"]), data.get("wh"))
+    if denied:
+        await _log(f"[postback] {kind} confirm denied", user, line_user_id, None, "reserve_forbidden")
+        return [flex.text_message(denied)]
+    if kind == "reserve":
+        result = await db.reserve_stock(int(user["id"]), data.get("sku", ""), data.get("wh", ""),
+                                        data.get("qty"), data.get("ref_no", ""), data.get("project"), None, None,
+                                        data.get("key"), source="line")
+    else:
+        result = await db.release_stock(int(user["id"]), data.get("sku"), data.get("wh"), data.get("qty"),
+                                        data.get("ref_no"), data.get("reservation_id"), None, data.get("key"),
+                                        source="line")
+    if result.get("success"):
+        await db.execute("UPDATE chatbot_logs SET response_type = 'rsv_done' WHERE id = %s "
+                         "AND response_type = 'rsv_confirm'", (lid,))
+    await _log(f"[postback] {kind} confirm {data.get('sku')} {data.get('wh')}", user, line_user_id,
+               result.get("product_id"), f"{kind}_success" if result.get("success") else f"{kind}_failed")
+    msgs = [flex.reservation_result_card(kind, result)]
+    if result.get("success") and kind == "release":
+        pass
+    if result.get("success"):
+        msgs = _append_low_stock(msgs, await low_stock_after_change(
+            result.get("product_id"), None, push=not result.get("already_done")))
+    return msgs
+
+
+# ---------------------------- spec / quote share
+async def _spec_product(sku: str) -> dict[str, Any] | None:
+    return await db.fetch_one(
+        "SELECT p.id, p.sku, p.barcode, p.name, p.brand, p.unit, p.sale_price, p.min_stock_level, "
+        "c.name AS category_name, COALESCE(img.thumbnail_url, img.image_url) AS thumbnail_url, "
+        "img.image_url AS image_url FROM products p LEFT JOIN categories c ON c.id = p.category_id "
+        "LEFT JOIN LATERAL (SELECT pi.image_url, pi.thumbnail_url FROM product_images pi WHERE pi.product_id = p.id "
+        "ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) img ON TRUE "
+        "WHERE p.is_active AND upper(p.sku) = upper(%s) LIMIT 1", ((sku or "").strip(),))
+
+
+async def spec_messages(sku: str, raw: str, user: dict[str, Any], line_user_id: str | None) -> list[dict[str, Any]]:
+    product = await _spec_product(sku)
+    if not product:
+        product2 = await db.find_product_for_scan(sku)
+        product = await _spec_product(product2[0]["sku"]) if product2[0] else None
+    if not product:
+        await _log(raw, user, line_user_id, None, "spec_not_found")
+        return [flex.text_message(f'ไม่พบรหัสสินค้า "{sku}"')]
+    totals = await db.product_stock_totals(int(product["id"])) or {}
+    avail = int(totals.get("total_available") or 0)
+    await _log(raw, user, line_user_id, int(product["id"]), "spec_share")
+    return [flex.spec_share_card(product, avail), flex.text_message(flex.spec_quote_text(product, avail))]
+
+
+# ---------------------------- daily summary
+def _bkk_day_bounds(date_str: str | None) -> tuple[Any, Any, str]:
+    from datetime import date, datetime, timedelta
+
+    tz = _bkk_tz()
+    if date_str and date_str.strip():
+        try:
+            d = date.fromisoformat(date_str.strip())
+        except ValueError:
+            raise _admin_error(400, "รูปแบบวันที่ไม่ถูกต้อง (ใช้ YYYY-MM-DD)")
+    else:
+        d = datetime.now(tz).date()
+    start = datetime(d.year, d.month, d.day, tzinfo=tz)
+    return start, start + timedelta(days=1), d.isoformat()
+
+
+async def build_daily_summary(date_str: str | None = None) -> dict[str, Any]:
+    from datetime import date
+
+    start, end, iso = _bkk_day_bounds(date_str)
+    raw = await db.daily_summary_data(start, end)
+    t = raw["totals"]
+    movements = {k: {"count": 0, "qty": 0} for k in ("IN", "OUT", "ADJUST", "TRANSFER", "RESERVE", "RELEASE")}
+    for m in raw["moves"]:
+        movements[m["movement_type"]] = {"count": int(m["n"]), "qty": int(m["qty"])}
+    low = raw["low"]
+    d = date.fromisoformat(iso)
+    return {
+        "date": iso, "date_display": d.strftime("%d/%m/%Y"), "timezone": "Asia/Bangkok (UTC+7)",
+        "total_skus": int(t.get("total_skus") or 0),
+        "total_on_hand": int(t.get("on_hand") or 0), "total_reserved": int(t.get("reserved") or 0),
+        "total_available": int(t.get("available") or 0),
+        "low_stock": {"count": len(low), "items": [
+            {"sku": x["sku"], "name": x["name"], "unit": x.get("unit"),
+             "min_stock_level": int(x["min_stock_level"]), "total_available": int(x["total_available"])}
+            for x in low[:10]]},
+        "movements": movements,
+        "movements_total_count": sum(v["count"] for v in movements.values()),
+        "active_reservations": int(raw["active_reservations"].get("n") or 0),
+        "active_reserved_qty": int(raw["active_reservations"].get("qty") or 0),
+        "top_moved": [{"sku": x["sku"], "name": x["name"], "unit": x.get("unit"), "count": int(x["n"]),
+                       "qty": int(x["qty"])} for x in raw["top"]],
+    }
+
+
+async def summary_messages(raw: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if user["role"] == "viewer":
+        await _log(raw, user, line_user_id, None, "summary_forbidden")
+        return [flex.text_message("บัญชีผู้ดูข้อมูลไม่มีสิทธิ์ดูสรุปสต็อกประจำวัน")]
+    data = await build_daily_summary(None)
+    url = (s.public_base_url or "").rstrip("/") + "/admin/stock"
+    await _log(raw, user, line_user_id, None, "summary_view")
+    return [flex.daily_summary_card(data, url if user["role"] == "admin" else None)]
+
+
+# ---------------------------- export helpers
+def _bkk_stamp(dt: Any) -> str:
+    from datetime import timezone
+
+    if dt is None or not hasattr(dt, "astimezone"):
+        return ""
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(_bkk_tz()).strftime("%d/%m/%Y %H:%M:%S")
+
+
+def _export_response(fmt: str | None, basename: str, sheet: str, headers: list[str], rows: list[list[Any]]) -> Any:
+    from datetime import datetime
+    from fastapi.responses import Response
+
+    f = (fmt or "csv").strip().lower()
+    if f not in ("csv", "xlsx"):
+        raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ csv หรือ xlsx)")
+    stamp = datetime.now(_bkk_tz()).strftime("%Y%m%d-%H%M")
+    if f == "csv":
+        content, media = exports.to_csv(headers, rows), "text/csv; charset=utf-8"
+    else:
+        content = exports.to_xlsx(sheet, headers, rows)
+        media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    filename = f"{basename}-{stamp}.{f}"
+    return Response(content=content, media_type=media, headers={
+        "Content-Disposition": f'attachment; filename="{filename}"',
+        "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+_MOVE_TH = {"IN": "รับเข้า", "OUT": "ตัดสต็อก", "ADJUST": "ปรับยอด", "TRANSFER": "โอนย้าย", "RESERVE": "จอง",
+            "RELEASE": "ปลดจอง"}
+
+
+
+
+class AdminReserveRequest(BaseModel):
+    sku: str = Field(default="", max_length=128)
+    warehouse_code: str = Field(default="", max_length=150)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=128)
+    project_name: str | None = Field(default=None, max_length=400)
+    customer_name: str | None = Field(default=None, max_length=400)
+    note: str | None = Field(default=None, max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=200)
+
+
+class AdminReleaseRequest(BaseModel):
+    sku: str | None = Field(default=None, max_length=128)
+    warehouse_code: str | None = Field(default=None, max_length=150)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=128)
+    reservation_id: Any = None
+    note: str | None = Field(default=None, max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=200)
 
 
 # UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined

@@ -124,6 +124,29 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-18: reservations / daily summary / spec share (checked before search and other prefixes).
+    if low in SUMMARY_WORDS:
+        return Command("summary")
+    if low in RESERVATION_LIST_WORDS:
+        return Command("reservations")
+    rest = _starts_with_prefix(cleaned, RESERVATION_LIST_PREFIXES)
+    if rest is not None:
+        return Command("reservations", query=rest)
+    rest = _starts_with_prefix(cleaned, RELEASE_PREFIXES)
+    if rest is not None:
+        return _parse_reservation("release", rest)
+    rest = _starts_with_prefix(cleaned, RESERVE_PREFIXES)
+    if rest is not None:
+        return _parse_reservation("reserve", rest)
+    rest = _starts_with_prefix(cleaned, SPEC_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("spec", error=SPEC_USAGE)
+        if len(toks) > 1:
+            return Command("spec", error="รหัสสินค้า (SKU) ต้องไม่มีช่องว่าง พิมพ์เช่น: สเปก SKU-001")
+        return Command("spec", sku=toks[0])
+
     if low in HELP_WORDS:
         return Command("help")
     if low in LOGOUT_WORDS:
@@ -474,3 +497,66 @@ def parse_transfer(rest: str) -> Command:
     if note and len(note) > NOTE_MAX:
         return Command("transfer", sku=sku, error=f"หมายเหตุยาวเกิน {NOTE_MAX} ตัวอักษร")
     return Command("transfer", sku=sku, warehouse_code=src, dest_warehouse_code=dst, qty=qty, ref_no=ref_no, note=note)
+
+
+# ------------------------------------------------------------------ UO-18: reservation / summary / spec commands
+RESERVE_PREFIXES = ("จองสต็อก", "จองสินค้า", "จอง")
+RELEASE_PREFIXES = ("ปลดจองสต็อก", "ยกเลิกจอง", "ปลดจอง")
+RESERVATION_LIST_WORDS = {"รายการจอง", "ดูจอง", "รายการที่จอง", "รายการจองทั้งหมด", "reservations"}
+RESERVATION_LIST_PREFIXES = ("รายการจอง", "ดูรายการจอง", "ดูจอง")
+SUMMARY_WORDS = {"สรุปวันนี้", "สรุปสต็อก", "รายงานวันนี้", "สรุปสต็อกวันนี้", "สรุปยอดวันนี้", "summary"}
+SPEC_PREFIXES = ("สเปกสินค้า", "แชร์สเปก", "สเปคสินค้า", "สเปก", "สเปค", "แชร์")
+RESERVE_USAGE = ("รูปแบบไม่ถูกต้อง พิมพ์เช่น:\n"
+                 "จอง SKU-101 5 คลัง1 PO-001 ชื่อโครงการ\n"
+                 "หรือ  จอง SKU-101 คลัง1 5 PO-001")
+RELEASE_USAGE = ("รูปแบบไม่ถูกต้อง พิมพ์เช่น:\n"
+                 "ปลดจอง SKU-101 5 คลัง1 PO-001\n"
+                 "หรือ  ปลดจอง SKU-101 คลัง1 5 PO-001")
+SPEC_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: สเปก SKU-001"
+
+
+def _parse_reservation(kind: str, rest: str) -> Command:
+    usage = RESERVE_USAGE if kind == "reserve" else RELEASE_USAGE
+    verb = "จอง" if kind == "reserve" else "ปลดจอง"
+    tokens = _split_warehouse_tokens(rest.split())
+    if len(tokens) < 4:
+        return Command(kind, error=usage)
+    wh_positions = [i for i, t in enumerate(tokens) if normalize_warehouse(t)]
+    if not wh_positions or wh_positions[0] == 0:
+        return Command(kind, error="ไม่พบรหัสคลัง " + usage)
+    wh_idx = wh_positions[0]
+    warehouse_code = normalize_warehouse(tokens[wh_idx]) or ""
+    before = tokens[:wh_idx]
+    after = tokens[wh_idx + 1:]
+    qty_tok = None
+    if len(before) >= 2 and _PLAIN_INT_RE.match(before[-1].replace(",", "")) and len(before) == 2:
+        # จอง SKU qty คลัง ...
+        sku = before[0]
+        qty_tok = before[1]
+        tail = after
+    elif len(before) == 1:
+        # จอง SKU คลัง qty ...
+        sku = before[0]
+        if not after:
+            return Command(kind, error=f"ไม่พบจำนวนที่ต้องการ{verb}\n" + usage)
+        qty_tok = after[0]
+        tail = after[1:]
+    else:
+        return Command(kind, error=usage)
+    qty_tok = qty_tok.replace(",", "")
+    if not _PLAIN_INT_RE.match(qty_tok):
+        return Command(kind, error=f"จำนวน{verb}ต้องเป็นตัวเลข\n" + usage)
+    qty = int(qty_tok)
+    if qty <= 0:
+        return Command(kind, error=f"จำนวน{verb}ต้องมากกว่า 0")
+    if qty > 1_000_000:
+        return Command(kind, error="จำนวนมากเกินไป")
+    if not tail:
+        return Command(kind, error=f"กรุณาระบุเลขที่เอกสาร PO/QT (บังคับ) พิมพ์เช่น: {verb} SKU-101 5 คลัง1 PO-001")
+    ref_no, err = validate_ref_no(tail[0])
+    if err:
+        return Command(kind, error=err)
+    project = " ".join(tail[1:]).strip() or None
+    if project and len(project) > 200:
+        return Command(kind, error="ชื่อโครงการยาวเกิน 200 ตัวอักษร")
+    return Command(kind, sku=sku, warehouse_code=warehouse_code, qty=qty, ref_no=ref_no, note=project)

@@ -170,6 +170,10 @@ def product_stock_card(
             ],
         }
     )
+    total_on_hand = sum(int(r.get("on_hand_qty") or 0) for r in stock_rows)
+    total_reserved = sum(int(r.get("reserved_qty") or 0) for r in stock_rows)
+    rows.append(_txt(f"คงเหลือจริง {_fmt_qty(total_on_hand)} · ติดจอง {_fmt_qty(total_reserved)} · "
+                     f"ขายได้จริง {_fmt_qty(total_available)} {unit}", size="xs", color=MUTED, margin="sm"))
     if min_level and total_available <= min_level:
         rows.append(_txt(f"⚠️ สต็อกต่ำกว่าจุดสั่งซื้อ ({_fmt_qty(min_level)} {unit})", size="xs", color=DANGER,
                          margin="sm"))
@@ -1260,3 +1264,198 @@ def low_stock_carousel(items: list[dict[str, Any]], total: int | None = None) ->
 def low_stock_push_message(alert: dict[str, Any]) -> dict[str, Any]:
     return text_message("🔔 " + low_stock_warning_text([alert]).split("\n", 1)[1] .replace("• ", "", 1)
                         + "\nพิมพ์  ของใกล้หมด  เพื่อดูรายการทั้งหมด")
+
+
+# ------------------------------------------------------------------ UO-18: reservations, daily summary, spec share card
+def _stock_triplet_rows(on_hand: int, reserved: int, unit: str) -> list[dict[str, Any]]:
+    return [
+        _kv_row("คงเหลือจริง", f"{_fmt_qty(on_hand)} {unit}"),
+        _kv_row("ติดจอง", f"{_fmt_qty(reserved)} {unit}"),
+        _kv_row("ขายได้จริง", f"{_fmt_qty(on_hand - reserved)} {unit}", bold=True,
+                color=DANGER if on_hand - reserved <= 0 else BRAND),
+    ]
+
+
+def reservation_confirm_card(kind: str, product: dict[str, Any], wh: dict[str, Any], qty: int, ref_no: str,
+                             project: str | None, on_hand: int, reserved: int, confirm_data: str,
+                             cancel_data: str, reservation_id: int | None = None) -> dict[str, Any]:
+    """kind: 'reserve' | 'release'."""
+    unit = product.get("unit") or "ชิ้น"
+    is_res = kind == "reserve"
+    title = "📌 ยืนยันการจองสต็อกโครงการ" if is_res else "🔓 ยืนยันการปลดจองสต็อก"
+    after_reserved = reserved + qty if is_res else reserved - qty
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="md", color=BLUE, wrap=True),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+        _txt(f"SKU: {product.get('sku', '-')}", size="sm", color=MUTED),
+        {"type": "separator", "margin": "md"},
+        _kv_row("คลัง", f"{wh.get('name') or wh.get('code')} ({wh.get('code')})"),
+        _kv_row("จำนวน" + ("จอง" if is_res else "ปลดจอง"), f"{_fmt_qty(qty)} {unit}", bold=True, color=BLUE),
+        _kv_row("เลขที่เอกสาร", ref_no or "-"),
+    ]
+    if reservation_id:
+        body.append(_kv_row("รายการจอง", f"#{reservation_id}"))
+    if project:
+        body.append(_kv_row("โครงการ/ลูกค้า", _short(project, 120)))
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_kv_row("คงเหลือจริง", f"{_fmt_qty(on_hand)} {unit}"))
+    body.append(_kv_row("ติดจอง", f"{_fmt_qty(reserved)} → {_fmt_qty(after_reserved)} {unit}"))
+    body.append(_kv_row("ขายได้จริง", f"{_fmt_qty(on_hand - reserved)} → {_fmt_qty(on_hand - after_reserved)} {unit}",
+                        bold=True))
+    body.append(_txt("กดยืนยันภายใน 10 นาที · ยังไม่มีการเปลี่ยนแปลงสต็อกจนกว่าจะกดยืนยัน", size="xs",
+                     color=MUTED, margin="md", wrap=True))
+    return _flex(f"{'ยืนยันจอง' if is_res else 'ยืนยันปลดจอง'} {product.get('sku', '')} {qty} {unit}", {
+        "type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "contents": [
+            _btn_pb("✅ ยืนยันจอง" if is_res else "✅ ยืนยันปลดจอง", confirm_data),
+            _btn_pb("ยกเลิก", cancel_data, "secondary")]}})
+
+
+def reservation_result_card(kind: str, result: dict[str, Any]) -> dict[str, Any]:
+    unit = result.get("unit") or "ชิ้น"
+    ok = bool(result.get("success"))
+    is_res = kind == "reserve"
+    if ok:
+        title = ("🔁 รายการนี้บันทึกไปแล้ว" if result.get("already_done")
+                 else ("✅ จองสต็อกเรียบร้อย" if is_res else "✅ ปลดจองสต็อกเรียบร้อย"))
+    else:
+        title = "❌ จองสต็อกไม่สำเร็จ" if is_res else "❌ ปลดจองไม่สำเร็จ"
+    body = [_txt(title, weight="bold", size="md", color=BRAND if ok else DANGER, wrap=True)]
+    if result.get("sku"):
+        body.append(_txt(f"{_short(result.get('product_name') or '')} · SKU: {result.get('sku')}", size="sm",
+                         margin="sm", wrap=True))
+    if ok:
+        body += [
+            {"type": "separator", "margin": "md"},
+            _kv_row("คลัง", f"{result.get('warehouse_name') or ''} ({result.get('warehouse_code')})"),
+            _kv_row("จำนวน" + ("จอง" if is_res else "ปลดจอง"), f"{_fmt_qty(result.get('qty'))} {unit}", bold=True),
+            _kv_row("เลขที่เอกสาร", str(result.get("ref_no") or "-")),
+        ]
+        if is_res and result.get("reservation_id"):
+            body.append(_kv_row("รายการจอง", f"#{result['reservation_id']}"))
+        if is_res and (result.get("project_name") or result.get("customer_name")):
+            body.append(_kv_row("โครงการ/ลูกค้า", _short(" / ".join(
+                x for x in (result.get("project_name"), result.get("customer_name")) if x), 120)))
+        body.append({"type": "separator", "margin": "md"})
+        body += _stock_triplet_rows(int(result.get("on_hand") or 0), int(result.get("reserved_qty") or 0), unit)
+    if not ok or result.get("already_done"):
+        body.append(_txt(str(result.get("message") or ""), size="sm", margin="md", wrap=True))
+    return _flex(f"{title} {result.get('sku') or ''}", {
+        "type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}})
+
+
+def reservations_list_card(items: list[dict[str, Any]], title_suffix: str = "",
+                           release_buttons: dict[int, str] | None = None) -> dict[str, Any]:
+    release_buttons = release_buttons or {}
+    body: list[dict[str, Any]] = [
+        _txt(f"📌 รายการจองสต็อกที่ยังมีผล{title_suffix}", weight="bold", size="md", color=BLUE, wrap=True),
+        _txt(f"ทั้งหมด {len(items)} รายการ" + (" · แสดง 10 รายการล่าสุด" if len(items) > 10 else ""),
+             size="xs", color=MUTED, margin="xs"),
+    ]
+    if not items:
+        body.append(_txt("ไม่มีรายการจองที่ยังมีผล", size="sm", margin="md"))
+    for it in items[:10]:
+        unit = it.get("unit") or "ชิ้น"
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"#{it['id']} · {it['sku']} · {_short_text(it.get('product_name'), 40)}", size="sm",
+                         weight="bold", margin="md"))
+        who = " / ".join(x for x in (it.get("project_name"), it.get("customer_name")) if x) or "-"
+        body.append(_txt(
+            f"{it.get('warehouse_name') or it.get('warehouse_code')} · จอง {_fmt_qty(it['qty'])} {unit} · "
+            f"เอกสาร {it.get('ref_no') or '-'}", size="xs", margin="xs"))
+        body.append(_txt(f"โครงการ/ลูกค้า: {_short_text(who, 60)} · โดย {it.get('full_name') or it.get('username') or '-'} · "
+                         f"{_bangkok_time(it.get('created_at'))}", size="xs", color=MUTED, margin="xs"))
+        data = release_buttons.get(int(it["id"]))
+        if data:
+            body.append({"type": "button", "style": "secondary", "height": "sm", "margin": "sm",
+                         "action": {"type": "postback", "label": f"🔓 ปลดจอง #{it['id']}"[:20], "data": data,
+                                    "displayText": f"ปลดจอง #{it['id']}"}})
+    return _flex("รายการจองสต็อก", {"type": "bubble", "size": "mega",
+                                   "body": {"type": "box", "layout": "vertical", "contents": body}})
+
+
+_SUMMARY_TYPES = (("IN", "รับเข้า"), ("OUT", "ตัดสต็อก"), ("ADJUST", "ปรับยอด"), ("TRANSFER", "โอนย้าย"),
+                  ("RESERVE", "จอง"), ("RELEASE", "ปลดจอง"))
+
+
+def daily_summary_card(s: dict[str, Any], stock_url: str | None = None) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        _txt("📊 สรุปสต็อกประจำวัน", weight="bold", size="lg", color=BRAND),
+        _txt(f"วันที่ {s.get('date_display') or s.get('date')} (เวลาไทย UTC+7)", size="xs", color=MUTED),
+        {"type": "separator", "margin": "md"},
+        _kv_row("จำนวน SKU", f"{_fmt_qty(s.get('total_skus'))} รายการ"),
+        _kv_row("คงเหลือจริงรวม", f"{_fmt_qty(s.get('total_on_hand'))} หน่วย"),
+        _kv_row("ติดจองรวม", f"{_fmt_qty(s.get('total_reserved'))} หน่วย"),
+        _kv_row("ขายได้จริงรวม", f"{_fmt_qty(s.get('total_available'))} หน่วย", bold=True, color=BRAND),
+        _kv_row("รายการจองที่ยังมีผล", f"{_fmt_qty(s.get('active_reservations'))} รายการ"),
+        {"type": "separator", "margin": "md"},
+        _txt("ความเคลื่อนไหววันนี้", weight="bold", size="sm", margin="md"),
+    ]
+    mv = s.get("movements") or {}
+    for code, label in _SUMMARY_TYPES:
+        m = mv.get(code) or {}
+        body.append(_kv_row(f"{label} ({code})", f"{_fmt_qty(m.get('count'))} ครั้ง · {_fmt_qty(m.get('qty'))} หน่วย"))
+    low = s.get("low_stock") or {}
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_txt(f"⚠️ สินค้าใกล้หมด {_fmt_qty(low.get('count'))} รายการ", weight="bold", size="sm", margin="md",
+                     color=DANGER if int(low.get("count") or 0) else DARK))
+    for it in (low.get("items") or [])[:5]:
+        body.append(_txt(f"• {it['sku']} {_short_text(it.get('name'), 30)}: ขายได้ {_fmt_qty(it.get('total_available'))} "
+                         f"/ จุดเตือน {_fmt_qty(it.get('min_stock_level'))}", size="xs", margin="xs"))
+    top = s.get("top_moved") or []
+    if top:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("🏆 สินค้าเคลื่อนไหวมากสุดวันนี้", weight="bold", size="sm", margin="md"))
+        for it in top[:5]:
+            body.append(_txt(f"• {it['sku']} {_short_text(it.get('name'), 30)}: {_fmt_qty(it.get('qty'))} "
+                             f"{it.get('unit') or ''} ({_fmt_qty(it.get('count'))} ครั้ง)", size="xs", margin="xs"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if stock_url and stock_url.startswith("https://"):
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [
+            {"type": "button", "style": "link", "height": "sm",
+             "action": {"type": "uri", "label": "📦 เปิดหน้าสต็อก", "uri": stock_url}}]}
+    return _flex(f"สรุปสต็อกประจำวัน {s.get('date_display') or s.get('date')}", bubble)
+
+
+def spec_share_card(product: dict[str, Any], total_available: int) -> dict[str, Any]:
+    """Customer-safe B2B spec card: no warehouse breakdown, refs, notes or internal data."""
+    unit = product.get("unit") or "ชิ้น"
+    body: list[dict[str, Any]] = [
+        _txt("📤 สเปกสินค้า", size="xs", color=MUTED),
+        _txt(_short(product.get("name"), 120), weight="bold", size="lg", color=DARK, margin="xs"),
+        _txt(f"รหัสสินค้า: {product.get('sku', '-')}", size="sm", color=MUTED),
+        {"type": "separator", "margin": "md"},
+    ]
+    if product.get("brand"):
+        body.append(_kv_row("แบรนด์", _short_text(product["brand"], 60)))
+    if product.get("category_name"):
+        body.append(_kv_row("หมวดหมู่", _short_text(product["category_name"], 60)))
+    body.append(_kv_row("หน่วย", unit))
+    body.append(_kv_row("ราคา", f"{_fmt_price(product.get('sale_price', 0))} บาท / {unit}", bold=True, color=BLUE))
+    avail = int(total_available or 0)
+    body.append(_kv_row("สินค้าพร้อมส่ง", f"{_fmt_qty(avail)} {unit}" if avail > 0 else "สอบถามเพิ่มเติม",
+                        bold=True, color=BRAND if avail > 0 else DANGER))
+    body.append(_txt("ราคาอาจเปลี่ยนแปลงได้ กรุณายืนยันราคากับฝ่ายขายอีกครั้ง", size="xxs", color=MUTED,
+                     margin="md", wrap=True))
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
+    hero = _hero(product_image(product))
+    if hero:
+        bubble["hero"] = hero
+    return _flex(f"สเปกสินค้า {product.get('name', '')} ({product.get('sku', '')})", bubble)
+
+
+def spec_quote_text(product: dict[str, Any], total_available: int) -> str:
+    unit = product.get("unit") or "ชิ้น"
+    avail = int(total_available or 0)
+    lines = ["📋 ใบเสนอราคาสินค้า (คัดลอกส่งลูกค้าได้)",
+             f"สินค้า: {product.get('name', '-')}",
+             f"รหัสสินค้า: {product.get('sku', '-')}"]
+    if product.get("brand"):
+        lines.append(f"แบรนด์: {product['brand']}")
+    if product.get("category_name"):
+        lines.append(f"หมวดหมู่: {product['category_name']}")
+    lines.append(f"ราคา: {_fmt_price(product.get('sale_price', 0))} บาท / {unit}")
+    lines.append(f"สินค้าพร้อมส่ง: {_fmt_qty(avail)} {unit}" if avail > 0 else "สินค้าพร้อมส่ง: สอบถามเพิ่มเติม")
+    lines.append("สนใจสั่งจองหรือขอใบเสนอราคาสำหรับโครงการ แจ้งจำนวนได้เลยครับ")
+    return "\n".join(lines)

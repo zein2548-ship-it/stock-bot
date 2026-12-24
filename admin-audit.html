@@ -186,6 +186,8 @@
         <input id="fTo" type="date" aria-label="ถึงวันที่" />
         <button type="submit" class="btn primary">ค้นหา</button>
         <button id="clearBtn" type="button" class="btn">ล้างตัวกรอง</button>
+        <button id="exportCsvBtn" type="button" class="btn">📥 ส่งออก CSV</button>
+        <button id="exportXlsxBtn" type="button" class="btn">📥 ส่งออก Excel</button>
       </form>
       <p class="hint" id="auditSummary">เวลาแสดงเป็นเวลาไทย (UTC+7)</p>
       <div class="table-wrap">
@@ -373,6 +375,37 @@
       $("prevBtn").addEventListener("click", function () { if (state.page > 1) load(state.page - 1); });
       $("nextBtn").addEventListener("click", function () { if (state.page < state.pages) load(state.page + 1); });
 
+
+      // UO-18: export audit log (uses the filters currently shown)
+      async function exportAudit(fmtName) {
+        var p = new URLSearchParams();
+        var map = { actor: "fActor", action: "fAction", sku: "fSku", date_from: "fFrom", date_to: "fTo" };
+        Object.keys(map).forEach(function (k) {
+          var v = $(map[k]).value;
+          if (v && v.trim()) p.set(k, v.trim());
+        });
+        p.set("format", fmtName);
+        try {
+          var res = await fetch("/api/admin/export/audit?" + p.toString(), { credentials: "same-origin", cache: "no-store" });
+          if (!res.ok) {
+            var d = await res.json().catch(function () { return {}; });
+            showBanner("auditError", d.detail || ("ส่งออกไม่สำเร็จ (" + res.status + ")"));
+            return;
+          }
+          var blob = await res.blob();
+          var m = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+          var a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = m ? m[1] : ("audit-log." + fmtName);
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        } catch (err) {
+          showBanner("auditError", "ส่งออกไม่สำเร็จ กรุณาลองใหม่");
+        }
+      }
+      $("exportCsvBtn").addEventListener("click", function () { exportAudit("csv"); });
+      $("exportXlsxBtn").addEventListener("click", function () { exportAudit("xlsx"); });
       (async function boot() {
         try {
           var data = await api("/api/admin/me");

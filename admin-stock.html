@@ -182,6 +182,7 @@
         <button id="tabMov" type="button" role="tab" aria-selected="false">🧾 ประวัติความเคลื่อนไหว</button>
         <button id="tabWh" type="button" role="tab" aria-selected="false">🏬 คลังสินค้า</button>
         <button id="tabLow" type="button" role="tab" aria-selected="false">⚠️ สินค้าใกล้หมด <span id="lowCount" class="badge"></span></button>
+        <button id="tabRsv" type="button" role="tab" aria-selected="false">📌 จองสต็อกโครงการ <span id="rsvCount" class="badge"></span></button>
       </div>
       <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
 
@@ -193,13 +194,15 @@
           <button id="openReceiveBtn" type="button" class="btn primary">+ รับเข้าสต็อก</button>
           <button id="openAdjustBtn" type="button" class="btn blue">ปรับยอด</button>
           <button id="openTransferBtn" type="button" class="btn">🔄 โอนย้ายระหว่างคลัง</button>
+          <button id="openReserveBtn" type="button" class="btn">📌 จองสต็อก</button>
+          <button id="exportInvBtn" type="button" class="btn">📥 ส่งออก CSV/Excel</button>
         </div>
         <div class="table-wrap">
           <table>
             <thead>
               <tr>
-                <th>SKU</th><th>สินค้า</th><th>คลัง</th><th class="num">คงเหลือ</th><th class="num">จอง</th>
-                <th class="num">พร้อมขาย</th><th>จัดการ</th>
+                <th>SKU</th><th>สินค้า</th><th>คลัง</th><th class="num">คงเหลือจริง (On Hand)</th><th class="num">ติดจอง (Reserved)</th>
+                <th class="num">ขายได้จริง (Available)</th><th>จัดการ</th>
               </tr>
             </thead>
             <tbody id="invRows"></tbody>
@@ -223,6 +226,32 @@
         <div id="lowEmpty" class="empty" hidden>✅ ไม่มีสินค้าใกล้หมด</div>
       </section>
 
+      <!-- ---------- reservations (UO-18) ---------- -->
+      <section id="rsvSection" hidden>
+        <p class="hint">รายการจองสต็อกโครงการที่ยังมีผล · จองแล้วสต็อกจะถูกนับเป็น "ติดจอง" และหักออกจาก "ขายได้จริง" (คงเหลือจริงไม่เปลี่ยน) · กด 🔓 ปลดจอง เพื่อคืนยอดที่ขายได้</p>
+        <div class="filters">
+          <input id="rsvSearch" type="search" placeholder="กรองตาม SKU" aria-label="กรองรายการจองตาม SKU" />
+          <select id="rsvWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
+          <button id="rsvFilterBtn" type="button" class="btn primary">ค้นหา</button>
+          <button id="openReserveBtn2" type="button" class="btn">📌 จองสต็อก</button>
+          <button id="exportRsvBtn" type="button" class="btn">📥 ส่งออก CSV/Excel</button>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>#</th><th>วันที่จอง</th><th>สินค้า</th><th>คลัง</th><th class="num">จำนวนจอง</th>
+                <th>PO/QT</th><th>โครงการ / ลูกค้า</th><th>ผู้จอง</th><th>จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="rsvRows"></tbody>
+          </table>
+          <div id="rsvTableEmpty" class="empty" hidden>ไม่มีรายการจองที่ยังมีผล</div>
+        </div>
+        <div id="rsvCards" class="cards"></div>
+        <div id="rsvCardsEmpty" class="empty" hidden>ไม่มีรายการจองที่ยังมีผล</div>
+      </section>
+
       <!-- ---------- movements ---------- -->
       <section id="movSection" hidden>
         <div class="filters">
@@ -239,6 +268,7 @@
             <option value="TRANSFER">โอนย้าย (TRANSFER)</option>
           </select>
           <button id="movFilterBtn" type="button" class="btn primary">ค้นหา</button>
+          <button id="exportMovBtn" type="button" class="btn">📥 ส่งออก CSV/Excel</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -351,6 +381,78 @@
     </form>
   </dialog>
 
+  <!-- ======================= RESERVE MODAL (UO-18) ======================= -->
+  <dialog id="reserveDialog" aria-labelledby="reserveTitle">
+    <form id="reserveForm" class="modal-body" novalidate>
+      <h2 id="reserveTitle">📌 จองสต็อกโครงการ (RESERVE)</h2>
+      <div class="grid2">
+        <div>
+          <label for="vSku">สินค้า (SKU)</label>
+          <select id="vSku"></select>
+        </div>
+        <div>
+          <label for="vWh">คลัง</label>
+          <select id="vWh"></select>
+        </div>
+      </div>
+      <label for="vQty">จำนวนที่ต้องการจอง <span class="req">*</span></label>
+      <input id="vQty" type="number" inputmode="numeric" min="1" max="1000000" step="1" />
+      <label for="vRef">เลขที่เอกสาร PO/QT/โครงการ <span class="req">*</span></label>
+      <input id="vRef" type="text" maxlength="64" autocomplete="off" placeholder="เช่น PO-001 หรือ QT-2569-01" />
+      <div class="grid2">
+        <div>
+          <label for="vProject">ชื่อโครงการ (ไม่บังคับ)</label>
+          <input id="vProject" type="text" maxlength="200" autocomplete="off" />
+        </div>
+        <div>
+          <label for="vCustomer">ชื่อลูกค้า (ไม่บังคับ)</label>
+          <input id="vCustomer" type="text" maxlength="200" autocomplete="off" />
+        </div>
+      </div>
+      <label for="vNote">หมายเหตุ (ไม่บังคับ)</label>
+      <textarea id="vNote" maxlength="400"></textarea>
+      <div id="vPreview" class="preview" aria-live="polite"></div>
+      <div id="vError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="reserveDialog">ยกเลิก</button>
+        <button id="vSaveBtn" type="submit" class="btn primary">ยืนยันจองสต็อก</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= RELEASE MODAL (UO-18) ======================= -->
+  <dialog id="releaseDialog" aria-labelledby="releaseTitle">
+    <form id="releaseForm" class="modal-body" novalidate>
+      <h2 id="releaseTitle">🔓 ปลดจองสต็อก (RELEASE)</h2>
+      <div id="relInfo" class="preview"></div>
+      <label for="relQty">จำนวนที่ต้องการปลดจอง <span class="req">*</span></label>
+      <input id="relQty" type="number" inputmode="numeric" min="1" max="1000000" step="1" />
+      <label for="relRef">เลขที่เอกสารปลดจอง (ไม่บังคับ)</label>
+      <input id="relRef" type="text" maxlength="64" autocomplete="off" placeholder="เว้นว่าง = ใช้เลขที่เอกสารของรายการจอง" />
+      <label for="relNote">หมายเหตุ (ไม่บังคับ)</label>
+      <textarea id="relNote" maxlength="400"></textarea>
+      <div id="relError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="releaseDialog">ยกเลิก</button>
+        <button id="relSaveBtn" type="submit" class="btn primary">ยืนยันปลดจอง</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= EXPORT MODAL (UO-18) ======================= -->
+  <dialog id="exportDialog" aria-labelledby="exportTitle">
+    <div class="modal-body">
+      <h2 id="exportTitle">📥 ส่งออก CSV/Excel</h2>
+      <p id="exportWhat" class="hint"></p>
+      <p class="hint">ไฟล์ CSV เป็น UTF-8 (มี BOM) เปิดภาษาไทยใน Excel ได้ทันที · ไฟล์ Excel (.xlsx) เปิดได้ใน Excel / Google Sheets</p>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="exportDialog">ปิด</button>
+        <button id="exportCsvBtn" type="button" class="btn primary">ดาวน์โหลด CSV</button>
+        <button id="exportXlsxBtn" type="button" class="btn blue">ดาวน์โหลด Excel</button>
+      </div>
+    </div>
+  </dialog>
+
   <!-- ======================= WAREHOUSE EDIT MODAL ======================= -->
   <dialog id="whDialog" aria-labelledby="whTitle">
     <form id="whForm" class="modal-body" novalidate>
@@ -452,7 +554,7 @@
       function showBanner(id, text, warn) {
         var b = $(id);
         b.textContent = text || "";
-        b.className = "banner" + (warn ? " warn" : "") + (["rError", "aError", "tError", "wError"].indexOf(id) !== -1 ? " form-error" : "");
+        b.className = "banner" + (warn ? " warn" : "") + (["rError", "aError", "tError", "wError", "vError", "relError"].indexOf(id) !== -1 ? " form-error" : "");
         b.hidden = !text;
       }
 
@@ -512,7 +614,7 @@
         state.warehouses = wh.warehouses || [];
         var pr = await api("/api/admin/products?limit=1000");
         state.products = pr.products || [];
-        ["invWh", "movWh"].forEach(function (id) { fillWarehouseSelect($(id), true); });
+        ["invWh", "movWh", "rsvWh"].forEach(function (id) { fillWarehouseSelect($(id), true); });
         ["rWh", "aWh"].forEach(function (id) { fillWarehouseSelect($(id), false); });
         ["rSku", "aSku"].forEach(function (id) { fillProductSelect($(id)); });
       }
@@ -552,6 +654,10 @@
         adj.type = "button";
         adj.addEventListener("click", function () { openAdjust(item); });
         box.appendChild(rin); box.appendChild(adj);
+        var rsv = el("button", "btn small", "📌 จอง");
+        rsv.type = "button";
+        rsv.addEventListener("click", function () { openReserve(item); });
+        box.appendChild(rsv);
         return box;
       }
 
@@ -582,7 +688,7 @@
           c.appendChild(head);
           if (!it.has_inventory_row) c.appendChild(el("div", "hint", "ยังไม่มีรายการสต็อกในคลังนี้"));
           var g = el("div", "qtygrid");
-          [["คงเหลือ", it.on_hand_qty, false], ["จอง", it.reserved_qty, false], ["พร้อมขาย", it.available_qty, it.available_qty <= 0]].forEach(function (q) {
+          [["คงเหลือจริง", it.on_hand_qty, false], ["ติดจอง", it.reserved_qty, false], ["ขายได้จริง", it.available_qty, it.available_qty <= 0]].forEach(function (q) {
             var d = el("div");
             d.appendChild(el("div", "lbl", q[0]));
             d.appendChild(el("div", "val" + (q[2] ? " low" : ""), fmt(q[1])));
@@ -648,13 +754,15 @@
         $("movSection").hidden = tab !== "mov";
         $("whSection").hidden = tab !== "wh";
         $("lowSection").hidden = tab !== "low";
-        [["tabInv", "inv"], ["tabMov", "mov"], ["tabWh", "wh"], ["tabLow", "low"]].forEach(function (pair) {
+        $("rsvSection").hidden = tab !== "rsv";
+        [["tabInv", "inv"], ["tabMov", "mov"], ["tabWh", "wh"], ["tabLow", "low"], ["tabRsv", "rsv"]].forEach(function (pair) {
           $(pair[0]).classList.toggle("active", tab === pair[1]);
           $(pair[0]).setAttribute("aria-selected", tab === pair[1] ? "true" : "false");
         });
         if (tab === "mov") loadMovements().catch(handleApiError);
         else if (tab === "wh") loadWarehousesManage().catch(handleApiError);
         else if (tab === "low") loadLowStock().then(renderLowStock).catch(handleApiError);
+        else if (tab === "rsv") loadReservations().catch(handleApiError);
         else loadInventory().catch(handleApiError);
         loadLowStock();
       }
@@ -670,7 +778,7 @@
         if (typeof d.close === "function") { if (d.open) d.close(); }
         else d.removeAttribute("open");
       }
-      function closeAllDialogs() { ["receiveDialog", "adjustDialog", "transferDialog", "whDialog"].forEach(closeDialog); }
+      function closeAllDialogs() { ["receiveDialog", "adjustDialog", "transferDialog", "whDialog", "reserveDialog", "releaseDialog", "exportDialog"].forEach(closeDialog); }
 
       function findItem(sku, wh) {
         return state.inventory.filter(function (x) { return x.sku === sku && x.warehouse_code === wh; })[0] || null;
@@ -1131,6 +1239,225 @@
           return a.sku + " เหลือ " + fmt(a.total_available) + "/" + fmt(a.min_stock_level);
         }).join(", ");
       }
+
+
+      // ---------------------------------------------------------- UO-18 reservations + export
+      async function loadReservations() {
+        var data = await api("/api/admin/stock/reservations" + qs({ sku: $("rsvSearch").value, warehouse_code: $("rsvWh").value }));
+        state.reservations = data.reservations || [];
+        renderReservations();
+      }
+      async function refreshRsvCount() {
+        try {
+          var data = await api("/api/admin/stock/reservations");
+          $("rsvCount").textContent = (data.count || 0) ? String(data.count) : "";
+        } catch (e) { /* ignore */ }
+      }
+      function who(r) {
+        var parts = [];
+        if (r.project_name) parts.push(r.project_name);
+        if (r.customer_name) parts.push(r.customer_name);
+        return parts.join(" / ") || "-";
+      }
+      function releaseBtn(r) {
+        var b = el("button", "btn small", "🔓 ปลดจอง");
+        b.type = "button";
+        b.addEventListener("click", function () { openRelease(r); });
+        return b;
+      }
+      function renderReservations() {
+        var list = state.reservations || [];
+        var tbody = $("rsvRows"), cards = $("rsvCards");
+        clear(tbody); clear(cards);
+        list.forEach(function (r) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", "#" + r.id));
+          tr.appendChild(el("td", "", r.created_at_display || ""));
+          var tdP = el("td", "", r.product_name); tdP.appendChild(el("div", "sku", r.sku)); tr.appendChild(tdP);
+          var tdW = el("td"); tdW.appendChild(el("span", "badge wh", r.warehouse_code + " " + (r.warehouse_name || ""))); tr.appendChild(tdW);
+          tr.appendChild(el("td", "num", fmt(r.qty) + " " + (r.unit || "")));
+          tr.appendChild(el("td", "", r.ref_no || "-"));
+          var tdWho = el("td", "", who(r));
+          if (r.note) tdWho.appendChild(el("div", "hint", "📝 " + r.note));
+          tr.appendChild(tdWho);
+          tr.appendChild(el("td", "", r.full_name || r.username || "-"));
+          var tdA = el("td"); tdA.appendChild(releaseBtn(r)); tr.appendChild(tdA);
+          tbody.appendChild(tr);
+
+          var c = el("div", "icard");
+          var head = el("div", "icard-head");
+          var left = el("div");
+          left.appendChild(el("div", "sku", "#" + r.id + " · " + r.sku));
+          left.appendChild(el("div", "pname", r.product_name));
+          head.appendChild(left);
+          head.appendChild(el("span", "badge wh", r.warehouse_code));
+          c.appendChild(head);
+          c.appendChild(el("div", "", "จอง " + fmt(r.qty) + " " + (r.unit || "") + " · PO/QT: " + (r.ref_no || "-")));
+          c.appendChild(el("div", "hint", "โครงการ/ลูกค้า: " + who(r)));
+          c.appendChild(el("div", "hint", (r.created_at_display || "") + " · โดย " + (r.full_name || r.username || "-")));
+          c.appendChild(releaseBtn(r));
+          cards.appendChild(c);
+        });
+        $("rsvTableEmpty").hidden = list.length !== 0;
+        $("rsvCardsEmpty").hidden = list.length !== 0;
+      }
+
+      function openReserve(item) {
+        state.reserveKey = newKey();
+        $("reserveForm").reset();
+        showBanner("vError", "");
+        fillProductSelect($("vSku"));
+        fillWarehouseSelect($("vWh"), false);
+        if (item) {
+          ensureOption($("vSku"), item.sku);
+          ensureOption($("vWh"), item.warehouse_code);
+        }
+        $("vQty").value = "";
+        updateReservePreview();
+        openDialog("reserveDialog");
+      }
+      async function updateReservePreview() {
+        var box = $("vPreview");
+        clear(box);
+        var sku = $("vSku").value, wh = $("vWh").value;
+        if (!sku || !wh) { box.appendChild(el("div", "", "เลือกสินค้าและคลัง")); return; }
+        try {
+          var st = await currentStock(sku, wh);
+          var qty = parseIntOrNull($("vQty").value);
+          box.appendChild(el("div", "", sku + " · " + wh + " · คงเหลือจริง " + fmt(st.on_hand_qty) + " · ติดจอง " + fmt(st.reserved_qty) +
+            " · ขายได้จริง " + fmt(st.available_qty)));
+          if (qty !== null && qty > 0) {
+            box.appendChild(el("div", "", qty > st.available_qty
+              ? "⚠️ จำนวนจองมากกว่ายอดขายได้จริง (" + fmt(st.available_qty) + ") จองไม่ได้"
+              : "หลังจอง: ติดจอง " + fmt(st.reserved_qty + qty) + " · ขายได้จริง " + fmt(st.available_qty - qty)));
+          }
+        } catch (e) { box.appendChild(el("div", "", "โหลดยอดสต็อกไม่สำเร็จ")); }
+      }
+
+      function openRelease(r) {
+        state.releaseTarget = r;
+        state.releaseKey = newKey();
+        $("releaseForm").reset();
+        showBanner("relError", "");
+        $("relInfo").textContent = "#" + r.id + " · " + r.sku + " " + r.product_name + " · " + r.warehouse_code +
+          " · จองอยู่ " + fmt(r.qty) + " " + (r.unit || "") + " · PO/QT: " + (r.ref_no || "-") + " · " + who(r);
+        $("relQty").value = String(r.qty);
+        openDialog("releaseDialog");
+      }
+
+      function openExport(kind) {
+        state.exportKind = kind;
+        var names = { inventory: "สต็อกคงเหลือ (ทุก SKU แยกตามคลัง พร้อมคงเหลือจริง/ติดจอง/ขายได้จริง)",
+                      movements: "ประวัติความเคลื่อนไหวสต็อก (ตามตัวกรองที่เลือกอยู่)",
+                      reservations: "รายการจองสต็อกที่ยังมีผล" };
+        $("exportWhat").textContent = "ข้อมูล: " + names[kind];
+        openDialog("exportDialog");
+      }
+      async function downloadExport(fmtName) {
+        var kind = state.exportKind || "inventory";
+        var params = { format: fmtName };
+        if (kind === "movements") {
+          params.search = "";
+          params.sku = $("movSearch").value;
+          params.movement_type = $("movType").value;
+        }
+        if (kind === "reservations") { params.sku = $("rsvSearch").value; }
+        try {
+          var res = await fetch("/api/admin/export/" + kind + qs(params), { credentials: "same-origin", cache: "no-store" });
+          if (!res.ok) {
+            var d = await res.json().catch(function () { return {}; });
+            throw new Error(d.detail || ("ส่งออกไม่สำเร็จ (" + res.status + ")"));
+          }
+          var blob = await res.blob();
+          var cd = res.headers.get("Content-Disposition") || "";
+          var m = /filename="([^"]+)"/.exec(cd);
+          var a = document.createElement("a");
+          a.href = URL.createObjectURL(blob);
+          a.download = m ? m[1] : (kind + "." + fmtName);
+          document.body.appendChild(a);
+          a.click();
+          setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+          closeDialog("exportDialog");
+          toast("ส่งออกไฟล์เรียบร้อย", "ok");
+        } catch (err) {
+          toast(err.message || "ส่งออกไม่สำเร็จ", "err");
+        }
+      }
+
+      $("tabRsv").addEventListener("click", function () { setTab("rsv"); });
+      $("rsvFilterBtn").addEventListener("click", function () { loadReservations().catch(handleApiError); });
+      $("rsvSearch").addEventListener("keydown", function (ev) { if (ev.key === "Enter") loadReservations().catch(handleApiError); });
+      $("openReserveBtn").addEventListener("click", function () { openReserve(null); });
+      $("openReserveBtn2").addEventListener("click", function () { openReserve(null); });
+      $("exportInvBtn").addEventListener("click", function () { openExport("inventory"); });
+      $("exportMovBtn").addEventListener("click", function () { openExport("movements"); });
+      $("exportRsvBtn").addEventListener("click", function () { openExport("reservations"); });
+      $("exportCsvBtn").addEventListener("click", function () { downloadExport("csv"); });
+      $("exportXlsxBtn").addEventListener("click", function () { downloadExport("xlsx"); });
+      ["vSku", "vWh", "vQty"].forEach(function (id) {
+        $(id).addEventListener("change", updateReservePreview);
+        $(id).addEventListener("input", updateReservePreview);
+      });
+      $("reserveForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (state.busy) return;
+        var sku = $("vSku").value, wh = $("vWh").value;
+        var qty = parseIntOrNull($("vQty").value);
+        var ref = $("vRef").value.trim();
+        if (!sku || !wh) { showBanner("vError", "กรุณาเลือกสินค้าและคลัง"); return; }
+        if (qty === null || qty <= 0) { showBanner("vError", "จำนวนจองต้องเป็นจำนวนเต็มมากกว่า 0"); return; }
+        var refErr = checkRef(ref);
+        if (refErr) { showBanner("vError", refErr); return; }
+        state.busy = true;
+        $("vSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/stock/reserve", { method: "POST", body: {
+            sku: sku, warehouse_code: wh, qty: qty, ref_no: ref,
+            project_name: $("vProject").value.trim() || null, customer_name: $("vCustomer").value.trim() || null,
+            note: $("vNote").value.trim() || null, idempotency_key: state.reserveKey
+          } });
+          closeDialog("reserveDialog");
+          await afterSaved("จอง " + sku + " จำนวน " + fmt(qty) + " ที่ " + wh + " สำเร็จ · ติดจอง " + fmt(data.reserved_qty) +
+            " · ขายได้จริง " + fmt(data.available_qty != null ? data.available_qty : data.available));
+          refreshRsvCount();
+          if (state.tab === "rsv") await loadReservations();
+        } catch (err) {
+          handleApiError(err, "vError");
+        } finally {
+          state.busy = false;
+          $("vSaveBtn").disabled = false;
+        }
+      });
+      $("releaseForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (state.busy || !state.releaseTarget) return;
+        var r = state.releaseTarget;
+        var qty = parseIntOrNull($("relQty").value);
+        if (qty === null || qty <= 0) { showBanner("relError", "จำนวนปลดจองต้องเป็นจำนวนเต็มมากกว่า 0"); return; }
+        if (qty > r.qty) { showBanner("relError", "ปลดจองได้ไม่เกินจำนวนที่จองอยู่ (" + fmt(r.qty) + ")"); return; }
+        var ref = $("relRef").value.trim();
+        if (ref) {
+          var refErr = checkRef(ref);
+          if (refErr) { showBanner("relError", refErr); return; }
+        }
+        state.busy = true;
+        $("relSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/stock/release", { method: "POST", body: {
+            reservation_id: r.id, qty: qty, ref_no: ref || null,
+            note: $("relNote").value.trim() || null, idempotency_key: state.releaseKey
+          } });
+          closeDialog("releaseDialog");
+          await afterSaved("ปลดจอง #" + r.id + " จำนวน " + fmt(data.qty) + " สำเร็จ · ขายได้จริง " + fmt(data.available));
+          refreshRsvCount();
+          if (state.tab === "rsv") await loadReservations();
+        } catch (err) {
+          handleApiError(err, "relError");
+        } finally {
+          state.busy = false;
+          $("relSaveBtn").disabled = false;
+        }
+      });
 
       // ---------------------------------------------------------- boot
       (async function boot() {

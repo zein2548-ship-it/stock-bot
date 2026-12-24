@@ -2448,3 +2448,591 @@ async def scan_user_warehouse_flags(user_id: int) -> dict[str, dict[str, bool]]:
     )
     return {r["code"]: {"can_receive": bool(r["can_receive"]), "can_deduct": bool(r["can_deduct"]),
                         "can_transfer": bool(r["can_transfer"])} for r in rows}
+
+
+# ------------------------------------------------------------------ UO-18: B2B project stock reservation (RESERVE / RELEASE)
+# Uses the existing tables only: inventory.reserved_qty, stock_movements (RESERVE/RELEASE are allowed by the
+# existing CHECK constraint), reservations (one row per reservation) and chatbot_logs (optional project/customer/
+# note metadata per reservation, keyed by reservation id). No schema change.
+RESERVE_ROLES = ("admin", "warehouse", "sales")
+RESERVATION_META_EVENT = "rsv_meta"
+RESERVE_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์จอง/ปลดจองสต็อก (สำหรับผู้ดูแลระบบ พนักงานคลัง และฝ่ายขายเท่านั้น)"
+
+
+def _rsv_fail(message: str, **extra: Any) -> dict[str, Any]:
+    base: dict[str, Any] = {"success": False, "message": message, "already_done": False}
+    base.update(extra)
+    return base
+
+
+def encode_reservation_label(project_name: str | None, customer_name: str | None, ref_no: str) -> str:
+    project = " ".join(str(project_name or "").split())
+    customer = " ".join(str(customer_name or "").split())
+    if project and customer:
+        label = f"{project} / {customer}"
+    else:
+        label = project or customer or f"เอกสาร {ref_no}"
+    return label[:255]
+
+
+def decode_reservation_label(label: Any, ref_no: Any = None) -> tuple[str, str]:
+    text = str(label or "")
+    if ref_no and text == f"เอกสาร {ref_no}":
+        return "", ""
+    if " / " in text:
+        a, b = text.split(" / ", 1)
+        return a, b
+    return text, ""
+
+
+async def _reserve_permission(conn: Any, user_id: int, warehouse_id: int, wh_label: str) -> str | None:
+    """admin: always. sales: always (all warehouses). warehouse: must be assigned to the warehouse
+    (can_deduct / can_transfer / can_receive). viewer: never."""
+    cur = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,))
+    u = await cur.fetchone()
+    if not u:
+        return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
+    role = u["role"]
+    if role not in RESERVE_ROLES:
+        return RESERVE_FORBIDDEN_MSG
+    if role == "warehouse":
+        cur = await conn.execute(
+            "SELECT can_deduct, can_receive, can_transfer FROM user_warehouses "
+            "WHERE user_id = %s AND warehouse_id = %s", (user_id, warehouse_id))
+        p = await cur.fetchone()
+        if not p or not (p["can_deduct"] or p["can_transfer"] or p["can_receive"]):
+            return f"คุณไม่ได้รับมอบหมายให้ดูแล{wh_label} จึงจอง/ปลดจองสต็อกในคลังนี้ไม่ได้"
+    return None
+
+
+async def reserve_permission_error(user_id: int, warehouse_code: str | None = None) -> str | None:
+    """Live permission check. Without a warehouse: role-level check only (plus 'assigned to any warehouse')."""
+    async with _get_pool().connection() as conn:
+        if warehouse_code:
+            cur = await conn.execute("SELECT id, code, name FROM warehouses WHERE upper(code) = upper(%s)",
+                                     (warehouse_code,))
+            w = await cur.fetchone()
+            if not w:
+                return f"ไม่พบคลัง {warehouse_code}"
+            return await _reserve_permission(conn, user_id, int(w["id"]), f"{w['name']} ({w['code']})")
+        cur = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,))
+        u = await cur.fetchone()
+        if not u:
+            return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
+        if u["role"] not in RESERVE_ROLES:
+            return RESERVE_FORBIDDEN_MSG
+        if u["role"] == "warehouse":
+            cur = await conn.execute("SELECT 1 FROM user_warehouses WHERE user_id = %s AND "
+                                     "(can_deduct OR can_transfer OR can_receive) LIMIT 1", (user_id,))
+            if not await cur.fetchone():
+                return "คุณยังไม่ได้รับมอบหมายคลังใด จึงจอง/ปลดจองสต็อกไม่ได้"
+        return None
+
+
+async def reservable_warehouse_codes(user_id: int, role: str) -> list[str] | None:
+    """None = all warehouses; otherwise the list of assigned warehouse codes."""
+    if role in ("admin", "sales"):
+        return None
+    if role != "warehouse":
+        return []
+    rows = await fetch_all(
+        "SELECT w.code FROM user_warehouses uw JOIN warehouses w ON w.id = uw.warehouse_id "
+        "WHERE uw.user_id = %s AND (uw.can_deduct OR uw.can_transfer OR uw.can_receive)", (int(user_id),))
+    return [r["code"] for r in rows]
+
+
+async def _rsv_prev(conn: Any, key: str) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        SELECT m.id, m.movement_type, m.qty_change, m.ref_no, m.note, m.product_id, m.warehouse_id,
+               p.sku, p.name AS product_name, p.unit, w.code AS warehouse_code, w.name AS warehouse_name,
+               COALESCE(i.on_hand_qty, 0) AS on_hand, COALESCE(i.reserved_qty, 0) AS reserved
+        FROM stock_movements m JOIN products p ON p.id = m.product_id JOIN warehouses w ON w.id = m.warehouse_id
+        LEFT JOIN inventory i ON i.product_id = m.product_id AND i.warehouse_id = m.warehouse_id
+        WHERE m.idempotency_key = %s
+        """,
+        (key,),
+    )
+    return await cur.fetchone()
+
+
+def _rsv_done(prev: dict[str, Any], movement_type: str) -> dict[str, Any]:
+    if prev["movement_type"] != movement_type:
+        return _rsv_fail("รหัสกันทำซ้ำนี้ถูกใช้กับรายการประเภทอื่นแล้ว")
+    on_hand, reserved = int(prev["on_hand"]), int(prev["reserved"])
+    return {
+        "success": True, "already_done": True,
+        "message": "รายการนี้ถูกบันทึกไปแล้วก่อนหน้านี้ (ไม่บันทึกซ้ำ)",
+        "movement_id": int(prev["id"]), "sku": prev["sku"], "product_name": prev["product_name"],
+        "unit": prev["unit"], "warehouse_code": prev["warehouse_code"], "warehouse_name": prev["warehouse_name"],
+        "qty": abs(int(prev["qty_change"])), "ref_no": prev["ref_no"],
+        "on_hand": on_hand, "reserved_qty": reserved, "available": on_hand - reserved,
+        "on_hand_after": on_hand, "reserved_after": reserved, "available_after": on_hand - reserved,
+    }
+
+
+async def _rsv_target(conn: Any, sku: str, warehouse_code: str) -> tuple[dict[str, Any] | None, str | None]:
+    cur = await conn.execute(
+        "SELECT id, sku, name, unit FROM products WHERE upper(sku) = upper(%s) AND is_active = TRUE",
+        ((sku or "").strip(),))
+    product = await cur.fetchone()
+    if not product:
+        return None, f"ไม่พบรหัสสินค้า {sku} หรือสินค้าถูกปิดใช้งาน"
+    cur = await conn.execute(
+        "SELECT id, code, name, is_active FROM warehouses WHERE upper(code) = upper(%s)",
+        ((warehouse_code or "").strip(),))
+    wh = await cur.fetchone()
+    if not wh or not wh["is_active"]:
+        return None, f"ไม่พบคลัง {warehouse_code} หรือคลังถูกปิดใช้งาน"
+    return {"product": product, "warehouse": wh}, None
+
+
+def _rsv_validate(qty: Any, ref_no: Any, verb: str) -> tuple[int, str, str | None]:
+    try:
+        q = int(str(qty).replace(",", "").strip())
+    except (TypeError, ValueError):
+        return 0, "", f"จำนวน{verb}ต้องเป็นจำนวนเต็ม"
+    if q <= 0:
+        return 0, "", f"จำนวน{verb}ต้องมากกว่า 0"
+    if q > MAX_STOCK_QTY:
+        return 0, "", "จำนวนมากเกินไป"
+    ref = str(ref_no or "").strip()
+    if not ref:
+        return q, "", "กรุณาระบุเลขที่เอกสาร (PO/QT/เลขที่โครงการ) ซึ่งเป็นข้อมูลบังคับ"
+    if len(ref) > 64:
+        return q, "", "เลขที่เอกสารยาวเกิน 64 ตัวอักษร"
+    return q, ref, None
+
+
+async def reserve_stock(
+    user_id: int,
+    sku: str,
+    warehouse_code: str,
+    qty: Any,
+    ref_no: str,
+    project_name: str | None = None,
+    customer_name: str | None = None,
+    note: str | None = None,
+    idempotency_key: str | None = None,
+    source: str = "web",
+) -> dict[str, Any]:
+    """Atomically reserve qty for a project: lock inventory FOR UPDATE, require available >= qty,
+    increase reserved_qty, insert a reservations row, a RESERVE movement and metadata (one transaction)."""
+    import json
+    from psycopg.errors import UniqueViolation
+
+    qty_i, ref, err = _rsv_validate(qty, ref_no, "จอง")
+    if err:
+        return _rsv_fail(err)
+    project_name = " ".join(str(project_name or "").split())[:200] or None
+    customer_name = " ".join(str(customer_name or "").split())[:200] or None
+    note = " ".join(str(note or "").split())[:400] or None
+    key = _clean_idem_key(idempotency_key)
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                target, terr = await _rsv_target(conn, sku, warehouse_code)
+                if terr or not target:
+                    return _rsv_fail(terr or "ไม่พบสินค้า")
+                product, wh = target["product"], target["warehouse"]
+                denied = await _reserve_permission(conn, user_id, int(wh["id"]), f"{wh['name']} ({wh['code']})")
+                if denied:
+                    return _rsv_fail(denied, forbidden=True)
+                if key:
+                    prev = await _rsv_prev(conn, key)
+                    if prev:
+                        return _rsv_done(prev, "RESERVE")
+                on_hand, reserved = await _lock_inventory(conn, int(product["id"]), int(wh["id"]))
+                if key:
+                    prev = await _rsv_prev(conn, key)
+                    if prev:
+                        return _rsv_done(prev, "RESERVE")
+                available = on_hand - reserved
+                unit = product["unit"] or "ชิ้น"
+                if available < qty_i:
+                    return _rsv_fail(
+                        f"จองไม่ได้: สต็อกที่ขายได้จริงใน{wh['name']} ({wh['code']}) ไม่พอ "
+                        f"ต้องการจอง {qty_i} {unit} แต่ขายได้จริง {available} {unit} "
+                        f"(คงเหลือจริง {on_hand}, ติดจอง {reserved})",
+                        available=available, conflict=True)
+                new_reserved = reserved + qty_i
+                await conn.execute(
+                    "UPDATE inventory SET reserved_qty = %s, updated_at = NOW() "
+                    "WHERE product_id = %s AND warehouse_id = %s",
+                    (new_reserved, product["id"], wh["id"]))
+                cur = await conn.execute(
+                    """
+                    INSERT INTO reservations (product_id, warehouse_id, qty, customer_or_project, ref_no, status,
+                                              created_by)
+                    VALUES (%s, %s, %s, %s, %s, 'ACTIVE', %s) RETURNING id
+                    """,
+                    (product["id"], wh["id"], qty_i,
+                     encode_reservation_label(project_name, customer_name, ref), ref, user_id))
+                rid = int((await cur.fetchone())["id"])
+                label = encode_reservation_label(project_name, customer_name, ref)
+                mv_note = f"[จอง #{rid}] {label}" + (f" · {note}" if note else "")
+                cur = await conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                                 created_by, idempotency_key)
+                    VALUES (%s, %s, 'RESERVE', %s, %s, %s, %s, %s) RETURNING id
+                    """,
+                    (product["id"], wh["id"], qty_i, ref, mv_note[:500], user_id, key))
+                mid = int((await cur.fetchone())["id"])
+                await conn.execute(
+                    "INSERT INTO chatbot_logs (user_id, raw_query, matched_product_id, response_type) "
+                    "VALUES (%s, %s, %s, %s)",
+                    (user_id, json.dumps({"reservation_id": rid, "movement_id": mid, "project_name": project_name,
+                                          "customer_name": customer_name, "note": note, "source": source,
+                                          "original_qty": qty_i}, ensure_ascii=False),
+                     product["id"], RESERVATION_META_EVENT))
+    except UniqueViolation:
+        if key:
+            async with _get_pool().connection() as conn:
+                prev = await _rsv_prev(conn, key)
+            if prev:
+                return _rsv_done(prev, "RESERVE")
+        return _rsv_fail("รายการนี้กำลังถูกประมวลผล กรุณาลองใหม่อีกครั้ง")
+    return {
+        "success": True, "already_done": False, "message": "จองสต็อกเรียบร้อย",
+        "reservation_id": rid, "movement_id": mid, "product_id": int(product["id"]),
+        "sku": product["sku"], "product_name": product["name"], "unit": unit, "qty": qty_i, "ref_no": ref,
+        "project_name": project_name, "customer_name": customer_name, "note": note,
+        "warehouse_code": wh["code"], "warehouse_name": wh["name"],
+        "on_hand": on_hand, "on_hand_after": on_hand,
+        "reserved_before": reserved, "reserved_qty": new_reserved, "reserved_after": new_reserved,
+        "available_before": available, "available": available - qty_i, "available_after": available - qty_i,
+    }
+
+
+async def _reservation_meta(conn: Any, ids: list[int]) -> dict[int, dict[str, Any]]:
+    import json
+
+    if not ids:
+        return {}
+    cur = await conn.execute(
+        "SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC", (RESERVATION_META_EVENT,))
+    out: dict[int, dict[str, Any]] = {}
+    wanted = set(ids)
+    for r in await cur.fetchall():
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+            rid = int(d.get("reservation_id"))
+        except Exception:
+            continue
+        if rid in wanted:
+            out[rid] = d
+    return out
+
+
+async def release_stock(
+    user_id: int,
+    sku: str | None = None,
+    warehouse_code: str | None = None,
+    qty: Any = None,
+    ref_no: str | None = None,
+    reservation_id: int | None = None,
+    note: str | None = None,
+    idempotency_key: str | None = None,
+    source: str = "web",
+) -> dict[str, Any]:
+    """Atomically release reserved qty. Either reservation_id (release that reservation row, fully or partially)
+    or sku + warehouse (+ optional ref_no: reservations with that ref are released first, oldest first)."""
+    from psycopg.errors import UniqueViolation
+
+    note = " ".join(str(note or "").split())[:400] or None
+    key = _clean_idem_key(idempotency_key)
+    rid_in = int(reservation_id) if reservation_id else None
+    ref_in = str(ref_no or "").strip()
+    if len(ref_in) > 64:
+        return _rsv_fail("เลขที่เอกสารยาวเกิน 64 ตัวอักษร")
+    if rid_in is None:
+        if not (sku or "").strip() or not (warehouse_code or "").strip():
+            return _rsv_fail("กรุณาระบุรหัสสินค้าและคลัง หรือระบุรายการจองที่ต้องการปลด")
+        if not ref_in:
+            return _rsv_fail("กรุณาระบุเลขที่เอกสาร (PO/QT ของรายการจอง หรือเลขที่เอกสารปลดจอง)")
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                row = None
+                if rid_in is not None:
+                    cur = await conn.execute(
+                        "SELECT r.*, p.sku, w.code AS warehouse_code FROM reservations r "
+                        "JOIN products p ON p.id = r.product_id JOIN warehouses w ON w.id = r.warehouse_id "
+                        "WHERE r.id = %s", (rid_in,))
+                    row = await cur.fetchone()
+                    if not row:
+                        return _rsv_fail(f"ไม่พบรายการจอง #{rid_in}")
+                    sku, warehouse_code = row["sku"], row["warehouse_code"]
+                target, terr = await _rsv_target(conn, sku or "", warehouse_code or "")
+                if terr or not target:
+                    # archived product: still allow releasing its reservation by id
+                    if rid_in is None:
+                        return _rsv_fail(terr or "ไม่พบสินค้า")
+                    cur = await conn.execute("SELECT id, sku, name, unit FROM products WHERE id = %s",
+                                             (row["product_id"],))
+                    product = await cur.fetchone()
+                    cur = await conn.execute("SELECT id, code, name FROM warehouses WHERE id = %s",
+                                             (row["warehouse_id"],))
+                    wh = await cur.fetchone()
+                else:
+                    product, wh = target["product"], target["warehouse"]
+                denied = await _reserve_permission(conn, user_id, int(wh["id"]), f"{wh['name']} ({wh['code']})")
+                if denied:
+                    return _rsv_fail(denied, forbidden=True)
+                if key:
+                    prev = await _rsv_prev(conn, key)
+                    if prev:
+                        return _rsv_done(prev, "RELEASE")
+                on_hand, reserved = await _lock_inventory(conn, int(product["id"]), int(wh["id"]))
+                if key:
+                    prev = await _rsv_prev(conn, key)
+                    if prev:
+                        return _rsv_done(prev, "RELEASE")
+                unit = product["unit"] or "ชิ้น"
+
+                if rid_in is not None:
+                    cur = await conn.execute("SELECT * FROM reservations WHERE id = %s FOR UPDATE", (rid_in,))
+                    row = await cur.fetchone()
+                    if row["status"] != "ACTIVE":
+                        return _rsv_fail(f"รายการจอง #{rid_in} ถูกปลดจอง/ปิดไปแล้ว", conflict=True)
+                    if qty in (None, ""):
+                        qty_i = int(row["qty"])
+                    else:
+                        qty_i, _, err = _rsv_validate(qty, "x", "ปลดจอง")
+                        if err:
+                            return _rsv_fail(err)
+                    if qty_i > int(row["qty"]):
+                        return _rsv_fail(
+                            f"ปลดจองไม่ได้: รายการจอง #{rid_in} คงเหลือจองอยู่ {int(row['qty'])} {unit} "
+                            f"แต่ระบุปลด {qty_i} {unit}", conflict=True)
+                    ref = ref_in or (row["ref_no"] or f"RSV-{rid_in}")
+                    targets = [row]
+                else:
+                    qty_i, ref, err = _rsv_validate(qty, ref_in, "ปลดจอง")
+                    if err:
+                        return _rsv_fail(err)
+                    cur = await conn.execute(
+                        "SELECT * FROM reservations WHERE product_id = %s AND warehouse_id = %s AND status = 'ACTIVE' "
+                        "ORDER BY (upper(COALESCE(ref_no, '')) = upper(%s)) DESC, id ASC FOR UPDATE",
+                        (product["id"], wh["id"], ref))
+                    targets = await cur.fetchall()
+                    matching = [t for t in targets if (t["ref_no"] or "").upper() == ref.upper()]
+                    if matching:
+                        # the ref names existing reservations: only those may be released
+                        targets = matching
+                        match_total = sum(int(t["qty"]) for t in matching)
+                        if qty_i > match_total:
+                            return _rsv_fail(
+                                f"ปลดจองไม่ได้: รายการจองเอกสาร {ref} ของ {product['sku']} ใน{wh['name']} "
+                                f"({wh['code']}) คงเหลือจองอยู่ {match_total} {unit} แต่ระบุปลด {qty_i} {unit}",
+                                conflict=True)
+                    rows_total = sum(int(t["qty"]) for t in targets)
+                    releasable = max(reserved, 0)
+                    if qty_i > releasable:
+                        return _rsv_fail(
+                            f"ปลดจองไม่ได้: {product['sku']} ใน{wh['name']} ({wh['code']}) ติดจองอยู่ {reserved} {unit} "
+                            f"แต่ระบุปลด {qty_i} {unit}", conflict=True)
+                    del rows_total
+                if qty_i > reserved:
+                    return _rsv_fail(
+                        f"ปลดจองไม่ได้: {product['sku']} ใน{wh['name']} ({wh['code']}) ติดจองอยู่ {reserved} {unit} "
+                        f"แต่ระบุปลด {qty_i} {unit}", conflict=True)
+
+                remaining = qty_i
+                released_rows: list[dict[str, Any]] = []
+                for t in targets:
+                    if remaining <= 0:
+                        break
+                    take = min(remaining, int(t["qty"]))
+                    left = int(t["qty"]) - take
+                    if left == 0:
+                        await conn.execute(
+                            "UPDATE reservations SET status = 'CANCELLED', updated_at = NOW() WHERE id = %s",
+                            (t["id"],))
+                    else:
+                        await conn.execute(
+                            "UPDATE reservations SET qty = %s, updated_at = NOW() WHERE id = %s", (left, t["id"]))
+                    released_rows.append({"reservation_id": int(t["id"]), "qty": take, "ref_no": t["ref_no"],
+                                          "closed": left == 0})
+                    remaining -= take
+                new_reserved = reserved - qty_i
+                await conn.execute(
+                    "UPDATE inventory SET reserved_qty = %s, updated_at = NOW() "
+                    "WHERE product_id = %s AND warehouse_id = %s",
+                    (new_reserved, product["id"], wh["id"]))
+                ids_txt = ",".join(f"#{x['reservation_id']}" for x in released_rows)
+                mv_note = (f"[ปลดจอง {ids_txt}]" if ids_txt else "[ปลดจอง]") + (f" {note}" if note else "")
+                cur = await conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                                 created_by, idempotency_key)
+                    VALUES (%s, %s, 'RELEASE', %s, %s, %s, %s, %s) RETURNING id
+                    """,
+                    (product["id"], wh["id"], -qty_i, ref, mv_note[:500], user_id, key))
+                mid = int((await cur.fetchone())["id"])
+    except UniqueViolation:
+        if key:
+            async with _get_pool().connection() as conn:
+                prev = await _rsv_prev(conn, key)
+            if prev:
+                return _rsv_done(prev, "RELEASE")
+        return _rsv_fail("รายการนี้กำลังถูกประมวลผล กรุณาลองใหม่อีกครั้ง")
+    return {
+        "success": True, "already_done": False, "message": "ปลดจองสต็อกเรียบร้อย",
+        "movement_id": mid, "product_id": int(product["id"]), "sku": product["sku"],
+        "product_name": product["name"], "unit": unit, "qty": qty_i, "ref_no": ref, "note": note,
+        "reservation_id": rid_in, "released": released_rows,
+        "warehouse_code": wh["code"], "warehouse_name": wh["name"],
+        "on_hand": on_hand, "on_hand_after": on_hand,
+        "reserved_before": reserved, "reserved_qty": new_reserved, "reserved_after": new_reserved,
+        "available_before": on_hand - reserved, "available": on_hand - new_reserved,
+        "available_after": on_hand - new_reserved,
+    }
+
+
+async def list_active_reservations(sku: str | None = None, warehouse_code: str | None = None,
+                                   ref_no: str | None = None, limit: int = 1000) -> list[dict[str, Any]]:
+    import json
+
+    conds = ["r.status = 'ACTIVE'"]
+    params: dict[str, Any] = {"limit": max(1, min(int(limit or 1000), 5000))}
+    if sku and sku.strip():
+        conds.append("upper(p.sku) = upper(%(sku)s)")
+        params["sku"] = sku.strip()
+    if warehouse_code and warehouse_code.strip():
+        conds.append("upper(w.code) = upper(%(wh)s)")
+        params["wh"] = warehouse_code.strip()
+    if ref_no and ref_no.strip():
+        conds.append("upper(COALESCE(r.ref_no, '')) = upper(%(ref)s)")
+        params["ref"] = ref_no.strip()
+    rows = await fetch_all(
+        f"""
+        SELECT r.id, r.qty, r.ref_no, r.customer_or_project, r.status, r.expires_at, r.created_at, r.updated_at,
+               p.id AS product_id, p.sku, p.name AS product_name, p.unit,
+               w.code AS warehouse_code, w.name AS warehouse_name,
+               u.username, u.full_name,
+               COALESCE(i.on_hand_qty, 0) AS on_hand_qty, COALESCE(i.reserved_qty, 0) AS reserved_qty
+        FROM reservations r
+        JOIN products p ON p.id = r.product_id
+        JOIN warehouses w ON w.id = r.warehouse_id
+        LEFT JOIN users u ON u.id = r.created_by
+        LEFT JOIN inventory i ON i.product_id = r.product_id AND i.warehouse_id = r.warehouse_id
+        WHERE {" AND ".join(conds)}
+        ORDER BY r.created_at DESC, r.id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+    meta: dict[int, dict[str, Any]] = {}
+    if rows:
+        for m in await fetch_all("SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+                                 (RESERVATION_META_EVENT,)):
+            try:
+                d = json.loads(m["raw_query"] or "{}")
+                meta[int(d.get("reservation_id"))] = d
+            except Exception:
+                continue
+    out = []
+    for r in rows:
+        d = meta.get(int(r["id"])) or {}
+        project, customer = decode_reservation_label(r["customer_or_project"], r["ref_no"])
+        if d:
+            project = d.get("project_name") or ""
+            customer = d.get("customer_name") or ""
+        item = dict(r)
+        item["project_name"] = project
+        item["customer_name"] = customer
+        item["note"] = d.get("note")
+        item["original_qty"] = d.get("original_qty") or int(r["qty"])
+        item["source"] = d.get("source")
+        out.append(item)
+    return out
+
+
+# ------------------------------------------------------------------ UO-18: export data + daily summary
+async def export_inventory_rows() -> list[dict[str, Any]]:
+    return await fetch_all(
+        """
+        SELECT p.id AS product_id, p.sku, p.barcode, p.name, p.brand, c.name AS category_name, p.unit, p.sale_price,
+               p.min_stock_level, p.is_active,
+               w.code AS warehouse_code, w.name AS warehouse_name, w.is_active AS warehouse_active,
+               COALESCE(i.on_hand_qty, 0) AS on_hand_qty, COALESCE(i.reserved_qty, 0) AS reserved_qty,
+               COALESCE(i.available_qty, 0) AS available_qty, COALESCE(i.incoming_qty, 0) AS incoming_qty
+        FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id
+        CROSS JOIN warehouses w
+        LEFT JOIN inventory i ON i.product_id = p.id AND i.warehouse_id = w.id
+        WHERE p.is_active
+        ORDER BY p.sku, w.code
+        """
+    )
+
+
+async def export_movement_rows(date_from: Any = None, date_to: Any = None, sku: str | None = None,
+                               movement_type: str | None = None, limit: int = 50000) -> list[dict[str, Any]]:
+    conds = ["TRUE"]
+    params: dict[str, Any] = {"limit": limit}
+    if date_from is not None:
+        conds.append("m.created_at >= %(df)s")
+        params["df"] = date_from
+    if date_to is not None:
+        conds.append("m.created_at < %(dt)s")
+        params["dt"] = date_to
+    if sku and sku.strip():
+        conds.append("(upper(p.sku) = upper(%(sku)s) OR p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\')")
+        params["sku"] = sku.strip()
+        params["like"] = _like_pattern(sku.strip())
+    if movement_type and movement_type.strip():
+        conds.append("m.movement_type = %(mt)s")
+        params["mt"] = movement_type.strip().upper()
+    return await fetch_all(
+        f"""
+        SELECT m.id, m.created_at, m.movement_type, m.qty_change, m.ref_no, m.note,
+               p.sku, p.name AS product_name, p.unit, w.code AS warehouse_code, w.name AS warehouse_name,
+               u.username, u.full_name
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        JOIN warehouses w ON w.id = m.warehouse_id
+        JOIN users u ON u.id = m.created_by
+        WHERE {" AND ".join(conds)}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+
+
+async def daily_summary_data(start: Any, end: Any) -> dict[str, Any]:
+    """Raw figures for the daily summary between start (inclusive) and end (exclusive)."""
+    totals = await fetch_one(
+        """
+        SELECT (SELECT count(*) FROM products WHERE is_active) AS total_skus,
+               COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
+               COALESCE(SUM(i.available_qty), 0) AS available
+        FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
+        JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
+        """
+    ) or {}
+    moves = await fetch_all(
+        """
+        SELECT m.movement_type, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+        FROM stock_movements m WHERE m.created_at >= %s AND m.created_at < %s
+        GROUP BY m.movement_type
+        """,
+        (start, end),
+    )
+    top = await fetch_all(
+        """
+        SELECT p.sku, p.name, p.unit, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+        FROM stock_movements m JOIN products p ON p.id = m.product_id
+        WHERE m.created_at >= %s AND m.created_at < %s
+        GROUP BY p.id, p.sku, p.name, p.unit
+        ORDER BY qty DESC, n DESC, p.sku LIMIT 5
+        """,
+        (start, end),
+    )
+    low = await list_low_stock(limit=1000)
+    active = await fetch_one(
+        "SELECT count(*) AS n, COALESCE(SUM(qty), 0) AS qty FROM reservations WHERE status = 'ACTIVE'") or {}
+    return {"totals": totals, "moves": moves, "top": top, "low": low, "active_reservations": active}

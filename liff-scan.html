@@ -160,7 +160,7 @@
         </div>
       </div>
       <table>
-        <thead><tr><th>คลัง</th><th>คงเหลือ</th><th>จอง</th><th>พร้อมขาย</th></tr></thead>
+        <thead><tr><th>คลัง</th><th>คงเหลือจริง</th><th>ติดจอง</th><th>ขายได้จริง</th></tr></thead>
         <tbody id="whBody"></tbody>
       </table>
       <div class="actions" id="actionBar"></div>
@@ -380,7 +380,7 @@
         if (p.low_stock) badges += '<span class="badge low">⚠️ ใกล้หมด (ขั้นต่ำ ' + fmt(p.min_stock_level) + ')</span>';
         $("badges").innerHTML = badges;
         $("availLine").textContent = fmt(p.total_available);
-        $("unitLine").textContent = (p.unit || "ชิ้น") + " พร้อมขาย · คงเหลือรวม " + fmt(p.total_on_hand) + " · จอง " + fmt(p.total_reserved);
+        $("unitLine").textContent = (p.unit || "ชิ้น") + " ขายได้จริง · คงเหลือจริงรวม " + fmt(p.total_on_hand) + " · ติดจอง " + fmt(p.total_reserved);
         $("priceLine").textContent = p.price != null ? "ราคา " + Number(p.price).toLocaleString("th-TH", { minimumFractionDigits: 2 }) + " บาท" : "";
         $("whBody").innerHTML = (p.warehouses || []).map(function (w) {
           return "<tr><td>" + esc(w.name) + ' <span class="sku">(' + esc(w.code) + ")</span></td><td>" + fmt(w.on_hand_qty) +
@@ -394,8 +394,41 @@
         if (canSendToChat()) btns.push('<button type="button" data-act="send">💬 ส่งไปแชท LINE</button>');
         if (perm.canEditProducts) btns.push('<a class="btn" href="/admin/products?q=' + encodeURIComponent(p.sku) + '">✏️ แก้สินค้า</a>');
         btns.push('<button type="button" data-act="qr">🏷️ ป้าย QR</button>');
+        btns.push('<button type="button" data-act="spec">📤 แชร์สเปก</button>');
         $("actionBar").innerHTML = btns.join("");
         closeForm();
+      }
+
+      // UO-18: customer-safe spec / quote text (no warehouse breakdown, refs or internal data)
+      function shareSpec() {
+        var p = state.current && state.current.product;
+        if (!p) return;
+        var unit = p.unit || "ชิ้น";
+        var avail = Number(p.total_available || 0);
+        var price = p.price != null ? Number(p.price).toLocaleString("th-TH", { minimumFractionDigits: 2 }) : "0.00";
+        var lines = ["📋 ใบเสนอราคาสินค้า (คัดลอกส่งลูกค้าได้)", "สินค้า: " + p.name, "รหัสสินค้า: " + p.sku];
+        if (p.brand) lines.push("แบรนด์: " + p.brand);
+        lines.push("ราคา: " + price + " บาท / " + unit);
+        lines.push(avail > 0 ? "สินค้าพร้อมส่ง: " + fmt(avail) + " " + unit : "สินค้าพร้อมส่ง: สอบถามเพิ่มเติม");
+        lines.push("สนใจสั่งจองหรือขอใบเสนอราคาสำหรับโครงการ แจ้งจำนวนได้เลยครับ");
+        var text = lines.join("\n");
+        var form = $("actionForm");
+        form.innerHTML = '<h3>📤 แชร์สเปก / ใบเสนอราคา</h3><textarea id="specText" rows="9" readonly style="width:100%;box-sizing:border-box"></textarea>' +
+          '<div class="nf-actions"><button type="button" id="specCopyBtn">📋 คัดลอกข้อความ</button>' +
+          '<button type="button" id="specCloseBtn">ปิด</button></div>';
+        form.classList.remove("hidden");
+        $("specText").value = text;
+        $("specCopyBtn").addEventListener("click", async function () {
+          try {
+            if (navigator.clipboard && navigator.clipboard.writeText) await navigator.clipboard.writeText(text);
+            else { $("specText").select(); document.execCommand("copy"); }
+            setStatus("คัดลอกข้อความสเปกแล้ว", "ok");
+          } catch (e) {
+            $("specText").select();
+            try { document.execCommand("copy"); setStatus("คัดลอกข้อความสเปกแล้ว", "ok"); } catch (e2) { setStatus("คัดลอกไม่สำเร็จ กรุณาคัดลอกเอง", "err"); }
+          }
+        });
+        $("specCloseBtn").addEventListener("click", function () { form.classList.add("hidden"); form.innerHTML = ""; });
       }
 
       function canSendToChat() {
@@ -870,6 +903,7 @@
         $("resultBanner").innerHTML = "";
         if (act === "send") sendToChat();
         else if (act === "qr") showQr();
+        else if (act === "spec") shareSpec();
         else openForm(act);
       });
       $("recentList").addEventListener("click", function (ev) {
