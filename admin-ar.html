@@ -136,6 +136,7 @@
         <a href="/admin/stocktake">📋 นับสต็อก</a>
         <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
         <a href="/admin/ar" class="active" aria-current="page">💼 ลูกค้า/ลูกหนี้</a>
+        <a href="/admin/quote">📄 ใบเสนอราคา</a>
         <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
@@ -445,6 +446,7 @@
           card.appendChild(creditBar(c));
           var a = el("div", "actions");
           var v = el("button", "btn small blue", "🧾 ดูบิล (" + (c.invoice_count || 0) + ")"); v.type = "button"; v.addEventListener("click", function () { openCust(c); }); a.appendChild(v);
+          if (c.is_active !== false) { var ql = el("a", "btn small", "📄 สร้างใบเสนอราคา"); ql.href = "/admin/quote?customer=" + encodeURIComponent(c.customer_id) + "&new=1"; a.appendChild(ql); }
           if (canManage()) {
             var e = el("button", "btn small", "✏️ แก้ไข"); e.type = "button"; e.addEventListener("click", function () { editCustomer(c); }); a.appendChild(e);
             var t = el("button", "btn small " + (c.is_active === false ? "primary" : "danger"), c.is_active === false ? "เปิดใช้งาน" : "ปิดใช้งาน"); t.type = "button";

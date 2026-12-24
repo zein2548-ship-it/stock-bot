@@ -128,6 +128,10 @@ def parse_message(text: str | None) -> Command:
     if low in AR_WORDS:
         return Command("ar_aging")
 
+    # UO-24: quotations
+    if low in QUOTE_WORDS:
+        return Command("quote_list")
+
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
     if _u22 is not None:
@@ -749,4 +753,5 @@ def _parse_uo22(cleaned: str, low: str) -> Command | None:
 
 
 # ------------------------------------------------------------------ UO-23: AR aging
+QUOTE_WORDS = {"ใบเสนอราคา", "เสนอราคา", "quote", "quotes", "quotation", "ใบเสนอราคาล่าสุด"}
 AR_WORDS = {"บิลค้างชำระ", "ลูกหนี้", "ar", "บิลเกินกำหนด", "อายุหนี้", "บิลค้าง", "ar aging"}

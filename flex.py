@@ -102,6 +102,12 @@ def login_prompt_card(liff_url: str, reason: str | None = None) -> dict[str, Any
     return _flex("กรุณาเข้าสู่ระบบเพื่อใช้งานระบบเช็กสต็อก", bubble)
 
 
+def _label_is_long(label: str) -> bool:
+    """Thai/Latin label too long to share a half-width button on a mobile LINE bubble."""
+    core = "".join(ch for ch in str(label) if ch.isalnum() or ch.isspace() or "\u0e00" <= ch <= "\u0e7f")
+    return len(core.replace(" ", "")) > 9
+
+
 def product_stock_card(
     product: dict[str, Any],
     stock_rows: list[dict[str, Any]],
@@ -197,61 +203,61 @@ def product_stock_card(
 
     menu = stock_menu_buttons or []
     extra = extra_buttons or []
-    footer_rows: list[dict[str, Any]] = []
-    if menu:
-        footer_rows.append({
-            "type": "box",
-            "layout": "horizontal" if len(menu) <= 3 else "vertical",
-            "spacing": "sm",
-            "contents": [
-                {
-                    "type": "button",
-                    "style": "primary" if i == 0 else "secondary",
-                    "height": "sm",
-                    **({"color": BRAND} if i == 0 else {}),
-                    "action": {"type": "postback", "label": label[:20], "data": data, "displayText": label},
-                }
-                for i, (label, data) in enumerate(menu)
-            ],
-        })
-    if extra:
-        footer_rows.append({
-            "type": "box",
-            "layout": "horizontal",
-            "spacing": "sm",
-            "margin": "sm" if footer_rows else "none",
-            "contents": [
-                {
-                    "type": "button",
-                    "style": "secondary",
-                    "height": "sm",
-                    "action": (dict(data, label=label[:20]) if isinstance(data, dict)
-                               else {"type": "postback", "label": label[:20], "data": data}),
-                }
-                for label, data in extra
-            ],
-        })
     manage = manage_buttons or []
+    footer_rows: list[dict[str, Any]] = []
+
+    def _btn(label: str, data: Any, primary: bool = False) -> dict[str, Any]:
+        if isinstance(data, dict):
+            action = dict(data, label=label[:40])
+        else:
+            action = {"type": "postback", "label": label[:40], "data": data, "displayText": label}
+        b: dict[str, Any] = {"type": "button", "style": "primary" if primary else "secondary",
+                             "height": "sm", "action": action}
+        if primary:
+            b["color"] = BRAND
+        return b
+
+    def _row(btns: list[dict[str, Any]]) -> None:
+        # UO-24: at most 2 buttons per horizontal row (and 1 full-width button when alone)
+        # so every label stays fully readable on mobile LINE (~300px mega bubble).
+        row: dict[str, Any] = {"type": "box", "layout": "horizontal" if len(btns) == 2 else "vertical",
+                               "spacing": "sm", "contents": btns}
+        if footer_rows:
+            row["margin"] = "sm"
+        footer_rows.append(row)
+
+    def _pairs(btns: list[dict[str, Any]]) -> None:
+        for i in range(0, len(btns), 2):
+            _row(btns[i:i + 2])
+
+    if menu:
+        m_btns = [_btn(label, data, primary=(i == 0)) for i, (label, data) in enumerate(menu)]
+        if len(m_btns) >= 4:
+            for b in m_btns:  # keep the familiar full-width stack for รับเข้า / ตัดสต็อก / ปรับยอด / โอนคลัง
+                _row([b])
+        else:
+            _pairs(m_btns)
+    if extra:
+        # long labels (e.g. "📋 ประวัติเข้า-ออก") get their own full-width row; short ones are paired
+        pending: list[dict[str, Any]] = []
+        for label, data in extra:
+            b = _btn(label, data)
+            if _label_is_long(label):
+                if pending:
+                    _pairs(pending)
+                    pending = []
+                _row([b])
+            else:
+                pending.append(b)
+                if len(pending) == 2:
+                    _pairs(pending)
+                    pending = []
+        if pending:
+            _pairs(pending)
     if manage:
-        footer_rows.append({
-            "type": "box",
-            "layout": "horizontal",
-            "spacing": "sm",
-            "margin": "sm" if footer_rows else "none",
-            "contents": [
-                {
-                    "type": "button",
-                    "style": "secondary",
-                    "height": "sm",
-                    "action": (dict(data, label=label[:20]) if isinstance(data, dict)
-                               else {"type": "postback", "label": label[:20], "data": data}),
-                }
-                for label, data in manage
-            ],
-        })
+        _pairs([_btn(label, data) for label, data in manage])
     if footer_rows:
-        bubble["footer"] = ({"type": "box", "layout": "vertical", "contents": footer_rows}
-                            if (extra or manage or len(footer_rows) > 1) else footer_rows[0])
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": footer_rows}
 
     alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
     return _flex(alt, bubble)
@@ -1816,6 +1822,13 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "📥 นำเข้าสินค้า CSV/Excel: /admin/products → นำเข้า CSV/Excel → ตรวจสอบก่อน → ยืนยัน (admin)",
         "💾 สำรองข้อมูลทั้งหมด (.zip): /admin/audit → สำรองข้อมูลทั้งหมด (admin, ไม่มีรหัสผ่าน/คีย์ลับ)",
     ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ")]},
+    {"title": "7️⃣ ใบเสนอราคา (มีรูปสินค้า)", "lines": [
+        "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  หรือ  เสนอราคา  หรือ  quote  (admin และฝ่ายขาย)",
+        "สร้าง/แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
+        "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
+        "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
+        "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... ทาง LINE (ยกเลิก/เปลี่ยนลิงก์ได้ทุกเมื่อ)",
+    ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา")]},
 ]
 
 
@@ -2128,3 +2141,50 @@ def ar_aging_card(summary: dict[str, Any], invoices: list[dict[str, Any]], web_u
     if footer:
         bubble["footer"] = {"type": "box", "layout": "vertical", "contents": footer}
     return _flex(f"💼 บิลค้างชำระรวม {_ar_money(summary.get('outstanding_total'))} บาท", bubble)
+
+
+# ------------------------------------------------------------------ UO-24: quotation summary card
+def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_url: str | None) -> dict[str, Any]:
+    total = sum(int(v or 0) for v in counts.values())
+    body: list[dict[str, Any]] = [
+        _txt("📄 ใบเสนอราคา", weight="bold", size="lg", color=BRAND),
+        _txt(f"ทั้งหมด {total} ฉบับ", size="sm", color=DARK, margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    labels = [("draft", "ร่าง"), ("sent", "ส่งแล้ว"), ("approved", "อนุมัติ/สั่งซื้อ"),
+              ("rejected", "ไม่อนุมัติ"), ("expired", "หมดอายุ")]
+    body.append({
+        "type": "box", "layout": "horizontal", "margin": "md", "spacing": "xs",
+        "contents": [
+            {"type": "box", "layout": "vertical", "contents": [
+                _txt(str(int(counts.get(k) or 0)), size="md", weight="bold", align="center", color=DARK),
+                _txt(lbl, size="xxs", align="center", color=MUTED)]}
+            for k, lbl in labels
+        ],
+    })
+    if rows:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("ใบเสนอราคาล่าสุด", weight="bold", size="sm", margin="md"))
+        for r in rows[:5]:
+            c = r.get("customer") or {}
+            t = r.get("totals") or {}
+            who = c.get("company_name") or c.get("project_name") or "-"
+            body.append({
+                "type": "box", "layout": "vertical", "margin": "sm", "contents": [
+                    _txt(f"{r.get('quote_no')} · {_short_text(who, 40)}", size="xs", color=DARK, weight="bold"),
+                    _txt(f"ยอดสุทธิ {_fmt_price(t.get('grand_total') or 0)} บาท · {r.get('status_label') or ''}",
+                         size="xxs", color=MUTED),
+                ],
+            })
+    else:
+        body.append(_txt("ยังไม่มีใบเสนอราคา — สร้างฉบับแรกได้ที่หน้าเว็บ", size="xs", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    footer: list[dict[str, Any]] = []
+    if web_url and web_url.startswith("https://"):
+        footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                       "action": {"type": "uri", "label": "📄 เปิดหน้าใบเสนอราคา", "uri": web_url}})
+    footer.append({"type": "button", "style": "secondary", "height": "sm",
+                   "action": {"type": "message", "label": "☰ เมนู", "text": "เมนู"}})
+    bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(f"📄 ใบเสนอราคา {total} ฉบับ", bubble)

@@ -20,7 +20,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, imports, ocr, storage
+from app import db, exports, flex, imports, ocr, quotes, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -2021,6 +2021,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     _register_uo22(app)
     _register_uo23(app)
+    _register_uo24(app)
     return app
 
 
@@ -2934,6 +2935,9 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "ar_aging":
         return await ar_line_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "quote_list":
+        return await quote_line_messages(text, user, line_user_id, s)
+
     if cmd.kind == "po_list":
         return await po_list_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "po_receive":
@@ -3808,6 +3812,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     if role == "admin" or (role == "warehouse" and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
+    if quote_caps(user)["canView"]:
+        buttons.append(("📄 ใบเสนอราคา", "ใบเสนอราคา"))
     buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
     if await db.can_manage_ocr(user):
         buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
@@ -4807,6 +4813,12 @@ AUDIT_ACTION_LABELS = {
     "AR_INVOICE_CANCEL": "❌ ยกเลิกบิลลูกหนี้",
     "BULK_IMPORT": "📥 นำเข้าสินค้า CSV/Excel",
     "BACKUP_EXPORT": "💾 สำรองข้อมูลทั้งหมด",
+    "QUOTE_CREATE": "📄 สร้างใบเสนอราคา",
+    "QUOTE_UPDATE": "📄 แก้ไขใบเสนอราคา",
+    "QUOTE_STATUS": "📄 เปลี่ยนสถานะใบเสนอราคา",
+    "QUOTE_SHARE": "🔗 ลิงก์ลูกค้าใบเสนอราคา",
+    "QUOTE_DELETE": "🗑️ ลบใบเสนอราคา",
+    "QUOTE_PROFILE": "⚙️ ข้อมูลบริษัทบนใบเสนอราคา",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -5243,6 +5255,40 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
             target = "backup"
             sku = None
             details = f"ดาวน์โหลดไฟล์สำรองข้อมูลทั้งหมด (.zip) · {d.get('files', '-')} ไฟล์ · ไม่รวมรหัสผ่าน/โทเคน/คีย์ลับ"
+        elif rt == quotes.QUOTE_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "update"
+            qn = str(d.get("quote_no") or "-")
+            target = qn
+            sku = None
+            t = d.get("totals") or {}
+            cust = (d.get("customer") or {}).get("company_name") or "-"
+            base_q = f"{qn} · ลูกค้า {cust} · ยอดสุทธิ {float(t.get('grand_total') or 0):,.2f} บาท"
+            if ev in ("create", "duplicate"):
+                action = "QUOTE_CREATE"
+                details = ("ทำสำเนาใบเสนอราคา " if ev == "duplicate" else "สร้างใบเสนอราคา ") + base_q
+            elif ev == "status":
+                action = "QUOTE_STATUS"
+                details = (f"เปลี่ยนสถานะใบเสนอราคา {base_q} · "
+                           f"{quotes.QUOTE_STATUS_TH.get(d.get('status_from'), d.get('status_from') or '-')} → "
+                           f"{quotes.QUOTE_STATUS_TH.get(d.get('status'), d.get('status') or '-')}")
+            elif ev == "delete":
+                action = "QUOTE_DELETE"
+                details = f"ลบใบเสนอราคา {base_q}"
+            elif ev.startswith("share_"):
+                action = "QUOTE_SHARE"
+                verb = {"share_create": "สร้างลิงก์ลูกค้า", "share_rotate": "เปลี่ยนลิงก์ลูกค้า",
+                        "share_revoke": "ยกเลิกลิงก์ลูกค้า"}.get(ev, "ลิงก์ลูกค้า")
+                details = f"{verb}ของใบเสนอราคา {base_q}"
+            else:
+                action = "QUOTE_UPDATE"
+                details = f"แก้ไขใบเสนอราคา {base_q}"
+        elif rt == quotes.QUOTE_PROFILE_EVENT:
+            d = data or {}
+            action = "QUOTE_PROFILE"
+            target = "quote_profile"
+            sku = None
+            details = f"บันทึกข้อมูลบริษัทผู้ขายบนใบเสนอราคา · {d.get('company_name') or '(ยังไม่ระบุชื่อ)'}"
         elif rt == db.LOW_STOCK_ALERT_EVENT:
             action = "LOW_STOCK_ALERT"
             d = data or {}
@@ -8271,6 +8317,259 @@ async def ar_line_messages(text: str, user: dict[str, Any], line_user_id: str | 
     await _log(text, user, line_user_id, None, "ar_view")
     return [flex.ar_aging_card(snap["summary"], snap["invoices"], _web_url(s, "/admin/ar"))]
 
+
+# ================================================================== UO-24: quotations (ใบเสนอราคา)
+QUOTE_FORBIDDEN_MSG = "ใบเสนอราคาใช้ได้เฉพาะผู้ดูแลระบบ (admin) และฝ่ายขาย"
+
+
+def quote_caps(user: dict[str, Any] | None) -> dict[str, bool]:
+    role = (user or {}).get("role")
+    active = bool(user) and bool(user.get("is_active", True))
+    ok = active and role in ("admin", "sales")
+    return {"canView": ok, "canManage": ok, "canDelete": ok}
+
+
+async def _quote_user(request: Request) -> dict[str, Any]:
+    user = await _logistics_session_user(request)
+    if not quote_caps(user)["canView"]:
+        raise _admin_error(403, QUOTE_FORBIDDEN_MSG)
+    return user
+
+
+async def _quote_writer(request: Request) -> dict[str, Any]:
+    user = await _quote_user(request)
+    _check_admin_csrf(request)
+    return user
+
+
+def _quote_out(q: dict[str, Any]) -> dict[str, Any]:
+    return quotes.view(q)
+
+
+async def _quote_body(request: Request) -> dict[str, Any]:
+    try:
+        body = await request.json()
+    except Exception:
+        raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง") from None
+    if not isinstance(body, dict):
+        raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+    return body
+
+
+def _register_uo24(app: FastAPI) -> None:
+    page_headers = LOGISTICS_PAGE_HEADERS  # allows https product images
+    public_headers = {**PUBLIC_TRACK_HEADERS, "Cache-Control": "no-store"}
+
+    @app.get("/admin/quote", response_class=HTMLResponse)
+    async def admin_quote_page() -> HTMLResponse:
+        return HTMLResponse((STATIC_DIR / "admin-quote.html").read_text(encoding="utf-8"), headers=page_headers)
+
+    @app.get("/api/admin/quote/me")
+    async def quote_me(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        caps = quote_caps(user)
+        if not caps["canView"]:
+            raise _admin_error(403, QUOTE_FORBIDDEN_MSG)
+        perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        return JSONResponse({
+            "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
+                                 "role": user["role"]},
+            "isAdmin": user["role"] == "admin", "caps": caps,
+            "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
+            "canManageLogistics": await db.can_manage_logistics(user),
+            "canManageOcr": await db.can_manage_ocr(user),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "statuses": quotes.QUOTE_STATUS_TH, "vatModes": quotes.VAT_MODE_TH,
+            "today": quotes.bkk_today().isoformat(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/quote/profile")
+    async def quote_profile_get(request: Request) -> JSONResponse:
+        await _quote_user(request)
+        return JSONResponse({"ok": True, "profile": await quotes.get_profile()}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/quote/profile")
+    async def quote_profile_put(request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        body = await _quote_body(request)
+        try:
+            prof = await quotes.save_profile(body, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "profile": prof}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/quote/catalog")
+    async def quote_catalog(request: Request, search: str | None = None, limit: int = 30) -> JSONResponse:
+        await _quote_user(request)
+        items = await quotes.quote_catalog(search, limit)
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/quote/customers")
+    async def quote_customers(request: Request) -> JSONResponse:
+        await _quote_user(request)
+        snap = await db.ar_snapshot()
+        out = []
+        for c in snap["customers"]:
+            if not c.get("is_active", True):
+                continue
+            out.append({k: c.get(k) for k in ("customer_id", "company_name", "project_name", "contact_name", "phone",
+                                              "email", "tax_id", "address", "payment_terms_days")})
+        return JSONResponse({"ok": True, "items": out}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/quotes")
+    async def quotes_list(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+        await _quote_user(request)
+        rows = await quotes.list_quotes(status, (q or "")[:100])
+        counts: dict[str, int] = {s: 0 for s in quotes.QUOTE_STATUSES}
+        for r in await quotes.list_quotes():
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
+        return JSONResponse({"ok": True, "items": rows, "counts": counts, "total": sum(counts.values())},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/quotes")
+    async def quotes_create(request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        body = await _quote_body(request)
+        try:
+            q = await quotes.create_quote(body, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "quote": _quote_out(q)}, status_code=201, headers={"Cache-Control": "no-store"})
+
+    # export routes before /{quote_id}
+    @app.get("/api/admin/export/quotes")
+    async def quotes_export(request: Request, format: str | None = "csv", status: str | None = None,
+                            q: str | None = None) -> Any:
+        await _quote_user(request)
+        rows = await quotes.list_quotes(status, (q or "")[:100])
+        headers = ["เลขที่ใบเสนอราคา", "วันที่ออก", "ยืนราคาถึง", "บริษัท/ลูกค้า", "โครงการ", "ผู้ติดต่อ", "อ้างอิง",
+                   "จำนวนรายการ", "รวมเป็นเงิน", "ส่วนลดท้ายบิล", "รูปแบบ VAT", "VAT 7%", "ยอดสุทธิ", "สถานะ",
+                   "สร้างโดย", "สร้างเมื่อ (UTC)"]
+        out = []
+        for r in rows:
+            c = r.get("customer") or {}
+            t = r.get("totals") or {}
+            out.append([r.get("quote_no"), r.get("issue_date"), r.get("valid_until"), c.get("company_name") or "",
+                        c.get("project_name") or "", c.get("contact_name") or "", r.get("reference") or "",
+                        len(r.get("items") or []), t.get("subtotal"), t.get("overall_discount_amount"),
+                        r.get("vat_mode_label"), t.get("vat_amount"), t.get("grand_total"), r.get("status_label"),
+                        r.get("created_by") or "", r.get("created_at") or ""])
+        return _export_response(format, "quotations", "ใบเสนอราคา", headers, out)
+
+    @app.get("/api/admin/quotes/{quote_id}/export")
+    async def quote_export_one(quote_id: str, request: Request, format: str | None = "csv") -> Any:
+        await _quote_user(request)
+        try:
+            q = quotes.view(await quotes.get_quote(quote_id))
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        headers = ["ลำดับ", "รหัสสินค้า", "รายการ", "แบรนด์", "รายละเอียด", "จำนวน", "หน่วย", "ราคา/หน่วย",
+                   "ส่วนลด", "รวมเงิน", "ลิงก์รูปสินค้า"]
+        out = []
+        for i, it in enumerate(q.get("items") or [], 1):
+            disc = (f"{it.get('discount_value')}%" if it.get("discount_type") == "percent"
+                    else it.get("discount_amount"))
+            out.append([i, it.get("sku") or "", it.get("name"), it.get("brand") or "", it.get("description") or "",
+                        it.get("qty"), it.get("unit"), it.get("unit_price"), disc, it.get("line_total"),
+                        it.get("image_url") or ""])
+        t = q.get("totals") or {}
+        out.append([])
+        out.append(["", "", "รวมเป็นเงิน", "", "", "", "", "", "", t.get("subtotal"), ""])
+        out.append(["", "", "ส่วนลดท้ายบิล", "", "", "", "", "", "", t.get("overall_discount_amount"), ""])
+        out.append(["", "", "มูลค่าก่อน VAT", "", "", "", "", "", "", t.get("amount_before_vat"), ""])
+        out.append(["", "", "VAT 7%", "", "", "", "", "", "", t.get("vat_amount"), ""])
+        out.append(["", "", "ยอดสุทธิรวมทั้งสิ้น", "", "", "", "", "", "", t.get("grand_total"), t.get("baht_text")])
+        return _export_response(format, f"quotation-{q.get('quote_no')}", "ใบเสนอราคา", headers, out)
+
+    @app.get("/api/admin/quotes/{quote_id}")
+    async def quote_get(quote_id: str, request: Request) -> JSONResponse:
+        await _quote_user(request)
+        try:
+            q = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "quote": _quote_out(q), "profile": await quotes.get_profile()},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/quotes/{quote_id}")
+    async def quote_update(quote_id: str, request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        body = await _quote_body(request)
+        try:
+            q = await quotes.update_quote(quote_id, body, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "quote": _quote_out(q)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/quotes/{quote_id}/status")
+    async def quote_status(quote_id: str, request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        body = await _quote_body(request)
+        try:
+            q = await quotes.set_status(quote_id, str(body.get("status") or ""), user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "quote": _quote_out(q)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/quotes/{quote_id}/duplicate")
+    async def quote_duplicate(quote_id: str, request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        try:
+            q = await quotes.duplicate_quote(quote_id, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "quote": _quote_out(q)}, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/quotes/{quote_id}")
+    async def quote_delete(quote_id: str, request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        try:
+            await quotes.delete_quote(quote_id, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/quotes/{quote_id}/share")
+    async def quote_share(quote_id: str, request: Request) -> JSONResponse:
+        user = await _quote_writer(request)
+        body = await _quote_body(request)
+        try:
+            q = await quotes.share_quote(quote_id, str(body.get("action") or "create"), user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        out = _quote_out(q)
+        s: Settings = request.app.state.settings
+        base = (s.public_base_url or "").rstrip("/") or str(request.base_url).rstrip("/")
+        out["share_url"] = base + out["share_path"] if out.get("share_path") else None
+        return JSONResponse({"ok": True, "quote": out}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/quote/{token}", response_class=HTMLResponse)
+    async def public_quote_page(token: str) -> HTMLResponse:
+        html = (STATIC_DIR / "public-quote.html").read_text(encoding="utf-8")
+        state = await quotes.find_by_token(token)
+        return HTMLResponse(html, status_code=200 if state else 404, headers=public_headers)
+
+    @app.get("/api/public/quote/{token}")
+    async def public_quote_api(token: str) -> JSONResponse:
+        state = await quotes.find_by_token(token)
+        if not state:
+            return JSONResponse({"ok": False, "detail": "ไม่พบใบเสนอราคา หรือลิงก์ถูกยกเลิกแล้ว"}, status_code=404,
+                                headers=public_headers)
+        return JSONResponse({"ok": True, "quote": await quotes.public_view(state)}, headers=public_headers)
+
+
+# ---------------------------- UO-24 LINE
+async def quote_line_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                              s: Settings) -> list[dict[str, Any]]:
+    if not quote_caps(user)["canView"]:
+        await _log(text, user, line_user_id, None, "quote_view_forbidden")
+        return [flex.text_message("⛔ " + QUOTE_FORBIDDEN_MSG)]
+    rows = await quotes.list_quotes()
+    counts: dict[str, int] = {st: 0 for st in quotes.QUOTE_STATUSES}
+    for r in rows:
+        counts[r["status"]] = counts.get(r["status"], 0) + 1
+    await _log(text, user, line_user_id, None, "quote_view")
+    return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"))]
 
 
 app = create_app()

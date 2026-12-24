@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ใบเสนอราคา</title>
+  <style>
+    :root { --navy: #1e3a5f; --gold: #b08d57; --muted: #6b7280; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; background: #e5e9ef; color: #1f2937; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", "Sarabun", sans-serif; font-size: 13.5px; line-height: 1.45; }
+    .bar { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #e5e7eb; padding: 10px 14px; display: flex; gap: 8px; justify-content: center; z-index: 3; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 700; font-size: 14px; background: var(--navy); color: #fff; cursor: pointer; }
+    .paper { background: #fff; max-width: 210mm; margin: 18px auto 30px; padding: 14mm 13mm; box-shadow: 0 10px 30px rgba(17,24,39,.12); }
+    .msg { max-width: 520px; margin: 60px auto; background: #fff; border-radius: 14px; padding: 30px 20px; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .ph { display: flex; justify-content: space-between; gap: 16px; align-items: flex-start; border-bottom: 3px solid var(--navy); padding-bottom: 12px; }
+    .ph-left { display: flex; gap: 14px; align-items: flex-start; flex: 1 1 auto; min-width: 0; }
+    .logo { width: 78px; height: 78px; object-fit: contain; border: 1px solid #e5e7eb; border-radius: 8px; background: #fff; flex: 0 0 auto; }
+    .co-name { font-size: 21px; font-weight: 800; color: var(--navy); line-height: 1.25; }
+    .co-en { font-size: 13px; color: #475569; font-weight: 600; }
+    .co-line { font-size: 12.5px; color: #374151; white-space: pre-line; }
+    .ph-right { text-align: right; flex: 0 0 auto; }
+    .doc-title { font-size: 28px; font-weight: 900; color: var(--navy); letter-spacing: 1px; line-height: 1.1; }
+    .doc-title small { display: block; font-size: 13px; letter-spacing: 3px; color: var(--gold); font-weight: 700; }
+    .doc-meta { margin-top: 8px; border-collapse: collapse; margin-left: auto; font-size: 12.5px; }
+    .doc-meta td { padding: 2px 0 2px 10px; text-align: right; white-space: nowrap; }
+    .doc-meta td.k { color: #6b7280; }
+    .doc-meta td.v { font-weight: 700; }
+    .parties { display: grid; grid-template-columns: 1.25fr 1fr; gap: 12px; margin-top: 14px; }
+    .box { border: 1px solid #d6dde7; border-radius: 8px; overflow: hidden; }
+    .box h3 { margin: 0; background: #eef3f9; color: var(--navy); font-size: 13px; padding: 6px 10px; border-bottom: 1px solid #d6dde7; }
+    .box .in { padding: 8px 10px; }
+    .kv { display: grid; grid-template-columns: 100px 1fr; gap: 3px 8px; font-size: 13px; }
+    .kv .k { color: #6b7280; }
+    .kv .v { font-weight: 600; word-break: break-word; white-space: pre-line; }
+    table.items { width: 100%; border-collapse: collapse; margin-top: 14px; font-size: 12.8px; }
+    table.items th { background: var(--navy); color: #fff; font-weight: 700; padding: 8px 6px; border: 1px solid var(--navy); text-align: center; }
+    table.items td { border: 1px solid #d6dde7; padding: 6px; vertical-align: middle; }
+    table.items tbody tr:nth-child(even) td { background: #f8fafc; }
+    table.items td.c { text-align: center; }
+    table.items td.r { text-align: right; white-space: nowrap; }
+    .thumb { width: 64px; height: 64px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; object-fit: contain; display: block; margin: 0 auto; }
+    .it-name { font-weight: 700; }
+    .it-sku { color: var(--navy); font-weight: 700; font-size: 12px; }
+    .it-sub { color: #6b7280; font-size: 12px; white-space: pre-line; }
+    .bottom { display: grid; grid-template-columns: 1.2fr 1fr; gap: 12px; margin-top: 12px; }
+    .terms { white-space: pre-line; font-size: 12.8px; }
+    table.totals { width: 100%; border-collapse: collapse; font-size: 13px; }
+    table.totals td { padding: 6px 8px; border-bottom: 1px solid #e5e7eb; }
+    table.totals td.r { text-align: right; font-weight: 700; white-space: nowrap; }
+    table.totals tr.grand td { background: var(--navy); color: #fff; font-size: 15px; font-weight: 800; border-bottom: 0; }
+    .baht { margin-top: 8px; background: #eef3f9; border: 1px solid #d6dde7; border-radius: 8px; padding: 8px 10px; text-align: center; font-weight: 800; color: var(--navy); }
+    .signs { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 14px; margin-top: 28px; text-align: center; font-size: 12.8px; }
+    .sign .line { border-bottom: 1px dotted #6b7280; height: 46px; margin: 0 12px 6px; }
+    .sign .nm { font-weight: 700; min-height: 18px; }
+    .sign .role { color: var(--navy); font-weight: 700; }
+    .sign .dt { color: #6b7280; margin-top: 4px; }
+    .foot-note { margin-top: 14px; text-align: center; color: #9ca3af; font-size: 11px; }
+    .stamp { display: inline-block; margin-top: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #ffedd5; color: #9a3412; }
+    @media (max-width: 720px) {
+      .paper { margin: 0; padding: 14px 10px; box-shadow: none; }
+      .ph { flex-direction: column; }
+      .ph-right { text-align: left; }
+      .doc-meta { margin-left: 0; }
+      .doc-meta td { text-align: left; padding-left: 0; padding-right: 10px; }
+      .parties, .bottom { grid-template-columns: 1fr; }
+      .signs { grid-template-columns: 1fr; gap: 18px; }
+      table.items thead { display: none; }
+      table.items, table.items tbody, table.items tr, table.items td { display: block; width: 100%; }
+      table.items tr { border: 1px solid #d6dde7; border-radius: 8px; margin-bottom: 8px; padding: 6px; display: grid; grid-template-columns: 76px 1fr; gap: 4px 8px; }
+      table.items td { border: 0; padding: 2px; background: transparent !important; text-align: left !important; }
+      table.items td.img { grid-row: span 6; }
+      table.items td[data-l]::before { content: attr(data-l) ": "; color: #6b7280; font-size: 11px; font-weight: 600; }
+    }
+    @media print {
+      @page { size: A4 portrait; margin: 12mm; }
+      body { background: #fff; }
+      .bar { display: none !important; }
+      .paper { box-shadow: none; margin: 0; padding: 0; max-width: none; font-size: 11.5px; }
+      .ph { display: flex; flex-direction: row; }
+      .ph-right { text-align: right; }
+      .parties { display: grid; grid-template-columns: 1.25fr 1fr; }
+      .bottom { display: grid; grid-template-columns: 1.2fr 1fr; }
+      .signs { display: grid; grid-template-columns: 1fr 1fr 1fr; }
+      table.items { display: table; width: 100%; }
+      table.items tbody { display: table-row-group; }
+      table.items thead { display: table-header-group; }
+      table.items tr { display: table-row; border: 0; padding: 0; margin: 0; }
+      table.items { width: 100% !important; table-layout: auto; }
+      table.items td, table.items th { display: table-cell; width: auto !important; }
+      table.items td.imgcell, table.items td.img { width: 70px !important; }
+      table.items td[data-l]::before { display: none; }
+      table.items tr, .signs, .bottom, .parties { page-break-inside: avoid; break-inside: avoid; }
+      table.items th, table.totals tr.grand td, .box h3, .baht { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+      .thumb { width: 48px; height: 48px; }
+      table.items td { padding: 4px; }
+      .ph { padding-bottom: 8px; }
+      .logo { width: 64px; height: 64px; }
+      .paper { line-height: 1.35; }
+      table.totals td { padding: 4px 8px; }
+      .signs { margin-top: 6px; }
+      .sign .line { height: 26px; }
+      .bottom { margin-top: 8px; }
+      table.items { margin-top: 8px; }
+      .parties { margin-top: 8px; }
+      .sign .line { height: 34px; }
+    }
+  </style>
+</head>
+<body>
+  <div id="missing" class="msg" hidden>
+    <h1 style="font-size:20px">ไม่พบใบเสนอราคา</h1>
+    <p style="color:#6b7280">ลิงก์นี้อาจไม่ถูกต้อง หรือถูกยกเลิก/เปลี่ยนแล้ว กรุณาติดต่อผู้เสนอราคาเพื่อขอลิงก์ใหม่</p>
+  </div>
+  <div id="doc" hidden>
+    <div class="bar"><button id="printBtn" class="btn" type="button">🖨️ พิมพ์ / บันทึก PDF</button></div>
+    <article class="paper">
+      <div class="ph">
+        <div class="ph-left">
+          <div id="logoWrap"></div>
+          <div style="min-width:0">
+            <div class="co-name" id="coName"></div>
+            <div class="co-en" id="coEn"></div>
+            <div class="co-line" id="coAddr"></div>
+            <div class="co-line" id="coContact"></div>
+          </div>
+        </div>
+        <div class="ph-right">
+          <div class="doc-title">ใบเสนอราคา<small>QUOTATION</small></div>
+          <table class="doc-meta"><tbody id="meta"></tbody></table>
+          <div id="stamp" class="stamp" hidden></div>
+        </div>
+      </div>
+      <div class="parties">
+        <div class="box"><h3>ลูกค้า / CUSTOMER</h3><div class="in"><div class="kv" id="cust"></div></div></div>
+        <div class="box"><h3>รายละเอียด / DETAILS</h3><div class="in"><div class="kv" id="det"></div></div></div>
+      </div>
+      <table class="items">
+        <thead><tr><th style="width:34px">#</th><th style="width:78px">รูปสินค้า</th><th>รหัส / รายการสินค้า</th><th style="width:64px">จำนวน</th><th style="width:60px">หน่วย</th><th style="width:96px">ราคา/หน่วย</th><th style="width:84px">ส่วนลด</th><th style="width:104px">รวมเงิน</th></tr></thead>
+        <tbody id="items"></tbody>
+      </table>
+      <div class="bottom">
+        <div class="box"><h3>หมายเหตุ / เงื่อนไข</h3><div class="in"><div class="terms" id="notes"></div></div></div>
+        <div><table class="totals"><tbody id="totals"></tbody></table><div class="baht" id="baht"></div></div>
+      </div>
+      <div class="signs" id="signs"></div>
+      <div class="foot-note">ขอบคุณที่ให้ความไว้วางใจ</div>
+    </article>
+  </div>
+  <script>
+  (function () {
+    "use strict";
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+    function money(n) { return Number(n || 0).toLocaleString("en-US", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+    function qtyFmt(n) { return Number(n || 0).toLocaleString("en-US", { maximumFractionDigits: 3 }); }
+    function dth(iso) { var t = String(iso || "").slice(0, 10); return t.length === 10 ? t.slice(8, 10) + "/" + t.slice(5, 7) + "/" + t.slice(0, 4) : "-"; }
+    var PLACEHOLDER = "data:image/svg+xml;utf8," + encodeURIComponent('<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64"><rect width="64" height="64" rx="6" fill="#f1f5f9"/><rect x="14" y="18" width="36" height="28" rx="3" fill="none" stroke="#94a3b8" stroke-width="2"/><circle cx="24" cy="27" r="3" fill="#94a3b8"/><path d="M16 43l11-11 8 8 5-5 8 8" fill="none" stroke="#94a3b8" stroke-width="2"/></svg>');
+    function thumb(url) {
+      var img = el("img", "thumb"); img.alt = "รูปสินค้า";
+      img.src = url && /^(https:\/\/|\/)/.test(url) ? url : PLACEHOLDER;
+      img.addEventListener("error", function () { if (img.src !== PLACEHOLDER) img.src = PLACEHOLDER; });
+      return img;
+    }
+    function kv(box, pairs) {
+      pairs.forEach(function (p) { if (!p[1]) return; box.appendChild(el("div", "k", p[0])); box.appendChild(el("div", "v", p[1])); });
+      if (!box.firstChild) { box.appendChild(el("div", "k", "")); box.appendChild(el("div", "v", "-")); }
+    }
+    function render(q) {
+      var p = q.profile || {};
+      $("coName").textContent = p.company_name || "";
+      $("coEn").textContent = p.company_name_en || "";
+      $("coAddr").textContent = p.address || "";
+      var bits = [];
+      if (p.tax_id) bits.push("เลขประจำตัวผู้เสียภาษี " + p.tax_id);
+      if (p.phone) bits.push("โทร. " + p.phone);
+      if (p.email) bits.push("อีเมล " + p.email);
+      if (p.website) bits.push(p.website);
+      $("coContact").textContent = bits.join(" · ");
+      if (p.logo_url && /^https:\/\//.test(p.logo_url)) { var lg = el("img", "logo"); lg.alt = "โลโก้"; lg.src = p.logo_url; lg.addEventListener("error", function () { lg.remove(); }); $("logoWrap").appendChild(lg); }
+      document.title = "ใบเสนอราคา " + (q.quote_no || "");
+      [["เลขที่", q.quote_no], ["วันที่", dth(q.issue_date)], ["ยืนราคาถึง", dth(q.valid_until)], ["อ้างอิง", q.reference || "-"]].forEach(function (m) {
+        var tr = el("tr"); tr.appendChild(el("td", "k", m[0])); tr.appendChild(el("td", "v", m[1])); $("meta").appendChild(tr);
+      });
+      if (q.status === "expired") { $("stamp").hidden = false; $("stamp").textContent = "เลยวันยืนราคาแล้ว"; }
+      var c = q.customer || {};
+      kv($("cust"), [["ลูกค้า", c.company_name], ["โครงการ", c.project_name], ["ผู้ติดต่อ", c.contact_name], ["โทรศัพท์", c.phone], ["อีเมล", c.email], ["เลขผู้เสียภาษี", c.tax_id], ["ที่อยู่", c.address]]);
+      kv($("det"), [["เงื่อนไขชำระเงิน", q.payment_terms || "-"], ["กำหนดส่งมอบ", q.delivery_time || "-"], ["ภาษีมูลค่าเพิ่ม", q.vat_mode_label || "-"]]);
+      (q.items || []).forEach(function (it, i) {
+        var tr = el("tr");
+        tr.appendChild(el("td", "c", i + 1));
+        var ti = el("td", "img"); ti.appendChild(thumb(it.image_url)); tr.appendChild(ti);
+        var td = el("td");
+        if (it.sku) td.appendChild(el("div", "it-sku", it.sku));
+        td.appendChild(el("div", "it-name", it.name || ""));
+        if (it.brand) td.appendChild(el("div", "it-sub", "แบรนด์: " + it.brand));
+        if (it.description) td.appendChild(el("div", "it-sub", it.description));
+        tr.appendChild(td);
+        var a = el("td", "r", qtyFmt(it.qty)); a.setAttribute("data-l", "จำนวน"); tr.appendChild(a);
+        var u = el("td", "c", it.unit || ""); u.setAttribute("data-l", "หน่วย"); tr.appendChild(u);
+        var pr = el("td", "r", money(it.unit_price)); pr.setAttribute("data-l", "ราคา/หน่วย"); tr.appendChild(pr);
+        var dv = Number(it.discount_value || 0);
+        var dd = el("td", "r", dv ? (it.discount_type === "percent" ? qtyFmt(dv) + "%" : money(dv)) : "-"); dd.setAttribute("data-l", "ส่วนลด"); tr.appendChild(dd);
+        var lt = el("td", "r", money(it.line_total)); lt.setAttribute("data-l", "รวมเงิน"); lt.style.fontWeight = "700"; tr.appendChild(lt);
+        $("items").appendChild(tr);
+      });
+      $("notes").textContent = q.notes || "-";
+      var t = q.totals || {};
+      function row(label, val, cls) { var tr = el("tr", cls || ""); tr.appendChild(el("td", "", label)); tr.appendChild(el("td", "r", val)); $("totals").appendChild(tr); }
+      row("รวมเป็นเงิน", money(t.subtotal));
+      if (Number(t.overall_discount_amount)) { row("ส่วนลดท้ายบิล", "-" + money(t.overall_discount_amount)); row("ราคาหลังหักส่วนลด", money(t.after_discount)); }
+      if (t.vat_mode !== "none") {
+        row("มูลค่าก่อน VAT", money(t.amount_before_vat));
+        row(t.vat_mode === "include" ? "ภาษีมูลค่าเพิ่ม 7% (รวมในราคาแล้ว)" : "ภาษีมูลค่าเพิ่ม 7%", money(t.vat_amount));
+      }
+      row("ยอดสุทธิรวมทั้งสิ้น", money(t.grand_total) + " บาท", "grand");
+      $("baht").textContent = t.baht_text || "";
+      [[q.signatory_prepared, "ผู้เสนอราคา"], [q.signatory_approved, "ผู้อนุมัติ"], [q.signatory_customer, "ผู้สั่งซื้อ / ตอบรับใบเสนอราคา"]].forEach(function (s) {
+        var d = el("div", "sign");
+        d.appendChild(el("div", "line"));
+        d.appendChild(el("div", "nm", s[0] ? "( " + s[0] + " )" : "( ............................................ )"));
+        d.appendChild(el("div", "role", s[1]));
+        d.appendChild(el("div", "dt", "วันที่ ......../......../............"));
+        $("signs").appendChild(d);
+      });
+      $("doc").hidden = false;
+    }
+    $("printBtn").addEventListener("click", function () { window.print(); });
+    var token = decodeURIComponent(location.pathname.split("/").pop() || "");
+    fetch("/api/public/quote/" + encodeURIComponent(token), { cache: "no-store", credentials: "omit" })
+      .then(function (r) { if (!r.ok) throw new Error("nf"); return r.json(); })
+      .then(function (d) { render(d.quote); })
+      .catch(function () { $("missing").hidden = false; });
+  })();
+  </script>
+</body>
+</html>

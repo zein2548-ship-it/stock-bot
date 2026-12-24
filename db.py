@@ -2327,6 +2327,7 @@ AUDIT_LOG_TYPES = (
     "rma_event", "stocktake_event",  # UO-21
     "user_perm_cost", "supplier_event", "po_event", "product_cost_event",  # UO-22
     "customer_event", "ar_invoice_event", "ar_payment_event", "bulk_import_event", "backup_export_event",  # UO-23
+    "quote_event", "quote_profile",  # UO-24
 )
 
 
@@ -6170,6 +6171,7 @@ BACKUP_BUSINESS_TYPES = (
     "supplier_event", "po_event", "product_cost_event", "shipment_event", "ocr_scan", "accounting_entry",
     "rma_event", "stocktake_event", "customer_event", "ar_invoice_event", "ar_payment_event",
     "bulk_import_event", "backup_export_event", "rsv_meta",
+    "quote_event", "quote_profile",  # UO-24
     "audit_wh_update", "audit_product_update", "audit_photo_add", "audit_photo_del",
 )
 BACKUP_EXCLUDED_FIELDS = [

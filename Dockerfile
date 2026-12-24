@@ -11,8 +11,8 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 RUN mkdir -p app/static scripts sql && touch scripts/__init__.py
-COPY __init__.py config.py db.py exports.py flex.py line_client.py main.py parser.py security.py storage.py ocr.py imports.py ./app/
-COPY liff-login.html liff-scan.html admin-users.html admin-stock.html admin-products.html admin-audit.html admin-logistics.html public-track.html admin-ocr.html admin-guide.html admin-rma.html admin-stocktake.html admin-po.html admin-ar.html ./app/static/
+COPY __init__.py config.py db.py exports.py flex.py line_client.py main.py parser.py security.py storage.py ocr.py imports.py quotes.py ./app/
+COPY liff-login.html liff-scan.html admin-users.html admin-stock.html admin-products.html admin-audit.html admin-logistics.html public-track.html admin-ocr.html admin-guide.html admin-rma.html admin-stocktake.html admin-po.html admin-ar.html admin-quote.html public-quote.html ./app/static/
 COPY create_user.py ./scripts/
 COPY 001_schema.sql 002_seed_demo.sql ./sql/
 
