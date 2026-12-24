@@ -1576,3 +1576,246 @@ def logistics_photo_added_card(sh: dict[str, Any], kind: str, url: str | None,
     if url and str(url).startswith("https://"):
         bubble["hero"] = {"type": "image", "url": url, "size": "full", "aspectRatio": "4:3", "aspectMode": "cover"}
     return _flex(f"แนบ{label} {sh.get('shipment_id')} แล้ว", bubble)
+
+
+
+# ------------------------------------------------------------------ UO-20: OCR review card, accounting summary, user guide
+OCR_DOC_TYPE_TH = {
+    "receipt": "ใบเสร็จรับเงิน", "bank_slip": "สลิปโอนเงิน", "tax_invoice": "ใบกำกับภาษี",
+    "delivery_note": "ใบส่งของ", "po": "ใบสั่งซื้อ (PO)", "packing_slip": "ใบแพ็กสินค้า", "other": "เอกสารอื่น ๆ",
+}
+OCR_DIRECTION_TH = {"income": "รายรับ", "expense": "รายจ่าย", "unknown": "ยังไม่ระบุ"}
+OCR_STATUS_TH = {
+    "pending_review": "รอตรวจสอบ", "confirmed_accounting": "บันทึกบัญชีแล้ว", "confirmed_stock_in": "รับเข้าสต็อกแล้ว",
+    "confirmed_stock_out": "ตัดสต็อกแล้ว", "confirmed_shipment": "สร้างงานจัดส่งแล้ว", "cancelled": "ยกเลิกแล้ว",
+}
+OCR_CONF_TH = {"high": "สูง", "medium": "ปานกลาง", "low": "ต่ำ"}
+OCR_ACTION_TH = {"accounting": "บันทึกบัญชี", "stock_in": "รับเข้าสต็อก", "stock_out": "ตัดสต็อก", "shipment": "สร้างงานจัดส่ง"}
+
+
+def _money(v: Any) -> str:
+    if v is None or v == "":
+        return "-"
+    try:
+        return f"{float(v):,.2f}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _ocr_btn(label: str, data: str | None = None, text: str | None = None, uri: str | None = None,
+             style: str = "secondary", color: str | None = None) -> dict[str, Any] | None:
+    if data:
+        action: dict[str, Any] = {"type": "postback", "label": label[:20], "data": data, "displayText": label[:20]}
+    elif uri and str(uri).startswith("https://"):
+        action = {"type": "uri", "label": label[:20], "uri": str(uri)}
+    elif text:
+        action = {"type": "message", "label": label[:20], "text": text}
+    else:
+        return None
+    b: dict[str, Any] = {"type": "button", "style": style, "height": "sm", "action": action}
+    if color:
+        b["color"] = color
+    return b
+
+
+def ocr_review_card(scan: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+                    headline: str | None = None) -> dict[str, Any]:
+    ex = scan.get("extracted") or {}
+    status = scan.get("status") or "pending_review"
+    body: list[dict[str, Any]] = [
+        _txt(headline or "🧾 ผลการอ่านเอกสาร (รอตรวจสอบ)", weight="bold", size="md", color=BRAND),
+        _txt(f"รหัสสแกน {scan.get('scan_id')} · สถานะ: {OCR_STATUS_TH.get(status, status)}", size="xs", color=MUTED),
+    ]
+    rows = [
+        ("ประเภท", OCR_DOC_TYPE_TH.get(ex.get("doc_type"), ex.get("doc_type") or "-")),
+        ("เลขที่เอกสาร", ex.get("ref_no") or "-"),
+        ("วันที่", ex.get("doc_date") or "-"),
+        ("คู่ค้า/ผู้โอน", ex.get("party_name") or "-"),
+    ]
+    if ex.get("bank_name") or ex.get("bank_ref"):
+        rows.append(("ธนาคาร", " · ".join(str(x) for x in (ex.get("bank_name"), ex.get("bank_ref")) if x)))
+    rows += [
+        ("รายรับ/รายจ่าย", OCR_DIRECTION_TH.get(ex.get("direction"), "-")),
+        ("ยอดก่อนภาษี", _money(ex.get("subtotal"))),
+        ("VAT", _money(ex.get("vat"))),
+        ("ยอดรวม", _money(ex.get("total")) + " " + str(ex.get("currency") or "THB")),
+    ]
+    if scan.get("warehouse_code"):
+        rows.append(("คลัง", scan.get("warehouse_code")))
+    body.append({"type": "separator", "margin": "md"})
+    for k, v in rows:
+        body.append(_kv_row(k, _short_text(v, 80), bold=(k == "ยอดรวม")))
+    items = [i for i in (ex.get("line_items") or []) if isinstance(i, dict)]
+    if items:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"📦 รายการสินค้า ({len(items)})", weight="bold", size="sm", margin="md"))
+        for i in items[:6]:
+            sku = i.get("matched_sku")
+            mark = f"✅ {sku}" if sku and i.get("match_type") in ("sku", "barcode") else (
+                f"≈ {sku}" if sku else "❓ ไม่พบ SKU")
+            qty = i.get("qty")
+            qty_s = "-" if qty is None else (str(int(qty)) if float(qty).is_integer() else str(qty))
+            body.append(_txt(f"• {_short_text(i.get('description') or i.get('raw_code') or '-', 40)} x{qty_s} "
+                             f"{i.get('unit') or ''} = {_money(i.get('amount'))}  [{mark}]", size="xs", margin="xs"))
+        if len(items) > 6:
+            body.append(_txt(f"… และอีก {len(items) - 6} รายการ (ดูทั้งหมดที่หน้าเว็บ /admin/ocr)", size="xs", color=MUTED))
+    warns = [w for w in (ex.get("warnings") or []) if w]
+    if scan.get("ai_error"):
+        warns = [scan["ai_error"]] + [w for w in warns if w != scan["ai_error"]]
+    if warns:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("⚠️ ข้อควรตรวจสอบ", weight="bold", size="sm", margin="md", color=DANGER))
+        for w in warns[:5]:
+            body.append(_txt("• " + _short_text(w, 160), size="xs", margin="xs", color=DANGER))
+    confs = scan.get("confirmations") or {}
+    if confs:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("บันทึกแล้ว: " + ", ".join(OCR_ACTION_TH.get(k, k) for k in confs), size="xs",
+                         color=BRAND, margin="md", weight="bold"))
+    if status == "pending_review" or (status != "cancelled" and not headline):
+        body.append(_txt("ℹ️ ยังไม่มีการบันทึกบัญชี/สต็อก/จัดส่ง จนกว่าจะกดปุ่มยืนยัน "
+                         f"(ความมั่นใจของ AI: {OCR_CONF_TH.get(ex.get('confidence'), '-')}) · แก้ไขข้อมูลได้ที่ /admin/ocr",
+                         size="xxs", color=MUTED, margin="md"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    url = safe_https(scan.get("image_url"))
+    if url:
+        bubble["hero"] = {"type": "image", "url": url, "size": "full", "aspectRatio": "4:3", "aspectMode": "cover"}
+    btns = [b for b in (buttons or []) if b]
+    if btns:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": btns[:6]}
+    return _flex(f"ผลอ่านเอกสาร {scan.get('scan_id')} ({OCR_STATUS_TH.get(status, status)})", bubble)
+
+
+def ocr_warehouse_picker_card(scan_id: str, action_label: str, buttons: list[dict[str, Any]]) -> dict[str, Any]:
+    body = [_txt(f"🏬 เลือกคลังสำหรับ{action_label}", weight="bold", size="md", color=BRAND),
+            _txt(f"รหัสสแกน {scan_id} · ยังไม่มีการเปลี่ยนแปลงสต็อก", size="xs", color=MUTED)]
+    bubble = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": buttons[:8]}}
+    return _flex(f"เลือกคลังสำหรับ{action_label} {scan_id}", bubble)
+
+
+def accounting_summary_card(today: dict[str, Any], month: dict[str, Any], recent: list[dict[str, Any]],
+                            pending_count: int = 0, focus: str = "today",
+                            web_url: str | None = None) -> dict[str, Any]:
+    def block(title: str, s: dict[str, Any]) -> list[dict[str, Any]]:
+        out = [_txt(title, weight="bold", size="sm", margin="md")]
+        out.append(_kv_row("รายรับ", f"{_money(s.get('income'))} บาท ({s.get('income_count', 0)})", color=BRAND))
+        out.append(_kv_row("รายจ่าย", f"{_money(s.get('expense'))} บาท ({s.get('expense_count', 0)})", color=DANGER))
+        out.append(_kv_row("สุทธิ", f"{_money(s.get('net'))} บาท", bold=True))
+        bt = s.get("by_doc_type") or {}
+        if bt:
+            out.append(_txt("ประเภทเอกสาร: " + ", ".join(f"{OCR_DOC_TYPE_TH.get(k, k)} {v}" for k, v in bt.items()),
+                            size="xxs", color=MUTED, margin="xs"))
+        return out
+
+    body: list[dict[str, Any]] = [_txt("💰 สรุปบัญชี (รายรับ-รายจ่าย)", weight="bold", size="lg", color=BRAND),
+                                  _txt("นับเฉพาะรายการที่กดยืนยันแล้ว · เวลาไทย (UTC+7)", size="xxs", color=MUTED)]
+    blocks = [("📅 วันนี้", today), ("🗓️ เดือนนี้", month)]
+    if focus == "month":
+        blocks.reverse()
+    for t, s in blocks:
+        body.append({"type": "separator", "margin": "md"})
+        body += block(t, s)
+    if pending_count:
+        body.append(_txt(f"🕒 มีเอกสารรอตรวจสอบ {pending_count} รายการ (พิมพ์  รายการสแกน)", size="xs", margin="md"))
+    if recent:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("รายการล่าสุด", weight="bold", size="sm", margin="md"))
+        for e in recent[:5]:
+            sign = "+" if e.get("direction") == "income" else "-"
+            body.append(_txt(f"• {e.get('doc_date') or ''} {OCR_DIRECTION_TH.get(e.get('direction'), '')} "
+                             f"{sign}{_money(e.get('total'))} · {_short_text(e.get('party_name') or '-', 24)} · "
+                             f"{e.get('ref_no') or '-'}", size="xs", margin="xs"))
+    footer = [b for b in [
+        _ocr_btn("🧾 สแกนเอกสาร", text="สแกนเอกสาร", style="primary", color=BRAND),
+        _ocr_btn("📋 รายการสแกน", text="รายการสแกน"),
+        _ocr_btn("🌐 เปิดหน้าเอกสาร/บัญชี", uri=web_url),
+    ] if b]
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body},
+                              "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}}
+    return _flex("สรุปบัญชี รายรับ-รายจ่าย", bubble)
+
+
+def ocr_scan_list_card(scans: list[dict[str, Any]], web_url: str | None = None) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [_txt("🧾 รายการสแกนเอกสารล่าสุด", weight="bold", size="md", color=BRAND)]
+    if not scans:
+        body.append(_txt("ยังไม่มีรายการสแกน พิมพ์  สแกนเอกสาร  เพื่อเริ่ม", size="sm", margin="md"))
+    for s in scans[:8]:
+        ex = s.get("extracted") or {}
+        st = s.get("status") or "pending_review"
+        body.append(_txt(f"• {s.get('scan_id')} · {OCR_DOC_TYPE_TH.get(ex.get('doc_type'), '-')} · "
+                         f"{ex.get('ref_no') or '-'} · {_money(ex.get('total'))} · {OCR_STATUS_TH.get(st, st)}",
+                         size="xs", margin="sm"))
+    footer = [b for b in [_ocr_btn("🧾 สแกนเอกสาร", text="สแกนเอกสาร", style="primary", color=BRAND),
+                          _ocr_btn("💰 สรุปบัญชี", text="สรุปบัญชี"),
+                          _ocr_btn("🌐 เปิดหน้าเอกสาร/บัญชี", uri=web_url)] if b]
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}}
+    return _flex("รายการสแกนเอกสาร", bubble)
+
+
+GUIDE_SECTIONS: list[dict[str, Any]] = [
+    {"title": "1️⃣ เช็กสต็อก / รับเข้า / ตัดออก", "lines": [
+        "🔎 เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า",
+        "📥 รับเข้า: รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>",
+        "✂️ ตัดสต็อก: ตัด <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>",
+        "🔄 โอนคลัง: โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>",
+        "🧮 ปรับยอด (admin): ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>",
+        "⚠️ ของใกล้หมด: พิมพ์  ของใกล้หมด",
+        "📋 รายงาน / สรุปวันนี้: พิมพ์  รายงาน  หรือ  สรุปวันนี้",
+        "💡 ทุกการรับเข้า/ตัด/ปรับยอด จะมีการ์ดให้กดยืนยันก่อนบันทึก",
+    ], "buttons": [("🔎 ตัวอย่างเช็กสต็อก", None), ("⚠️ ของใกล้หมด", "ของใกล้หมด")]},
+    {"title": "2️⃣ สินค้า / รูป / จองโครงการ", "lines": [
+        "🆕 สร้างสินค้า: สร้างสินค้า <SKU> <ชื่อสินค้า>",
+        "✏️ แก้ไขสินค้า: แก้สินค้า <SKU>",
+        "🖼️ เพิ่มรูป: เพิ่มรูป <SKU> แล้วส่งรูปตามมา (พิมพ์  เสร็จ  เมื่อเสร็จ)",
+        "🗑️ ลบรูป: ลบรูป <SKU>  (มีการถามยืนยันก่อนลบ)",
+        "📷 สแกนบาร์โค้ด/QR: เปิดหน้า  /liff/scan  จากเมนู",
+        "📌 จองโครงการ: จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]",
+        "🔓 ปลดจอง: ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT> · ดูรายการ: รายการจอง",
+        "📤 แชร์สเปกให้ลูกค้า: สเปก <SKU>  หรือ  แชร์ <SKU>",
+    ], "buttons": [("📌 รายการจอง", "รายการจอง")]},
+    {"title": "3️⃣ แพ็กและติดตามจัดส่ง", "lines": [
+        "🚚 ดูรายการ: พิมพ์  แพ็ก  หรือ  รายการส่ง",
+        "➕ สร้างงานส่ง: สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]",
+        "📍 ดูสถานะ: สถานะส่ง <เลขเอกสาร หรือ SHP-...>",
+        "📸 แนบรูปแพ็ก: แนบรูปแพ็ก <เลขเอกสาร> แล้วส่งรูป",
+        "📬 แนบรูปส่งของ: แนบรูปส่ง <เลขเอกสาร> แล้วส่งรูป",
+        "🔗 ลูกค้าติดตามพัสดุได้จากลิงก์ /track/... (ไม่เห็นข้อมูลภายใน)",
+        "🌐 หน้าเว็บ: /admin/logistics",
+    ], "buttons": [("🚚 รายการแพ็ก", "แพ็ก")]},
+    {"title": "4️⃣ สแกนใบเสร็จ/สลิป/PO & บัญชี", "lines": [
+        "🧾 เริ่มสแกน: พิมพ์  สแกนเอกสาร  (หรือ สแกนสลิป / สแกนใบเสร็จ / ocr) แล้วส่งรูปเอกสาร",
+        "🔍 ระบบอ่านข้อมูลด้วย AI แล้วส่งการ์ดสรุปให้ตรวจสอบ (ยังไม่บันทึกอะไรทั้งสิ้น)",
+        "✅ ตรวจเลขที่เอกสาร วันที่ ยอดรวม VAT และ SKU ที่จับคู่ ก่อนกดยืนยัน",
+        "💰 บันทึกรายรับ-รายจ่าย · 📥 รับเข้าสต็อก · ✂️ ตัดสต็อก · 🚚 สร้างงานจัดส่ง · ❌ ยกเลิก",
+        "✏️ แก้ไขข้อมูลก่อนยืนยันได้ที่หน้าเว็บ /admin/ocr",
+        "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  หรือ  สรุปบัญชี เดือนนี้ · รายการสแกน",
+        "🔑 ถ้ายังไม่ได้ใส่ GEMINI_API_KEY / OPENAI_API_KEY ให้กรอกเองที่ /admin/ocr",
+    ], "buttons": [("🧾 สแกนเอกสาร", "สแกนเอกสาร"), ("📊 สรุปบัญชี", "สรุปบัญชี")]},
+]
+
+
+def guide_carousel(web_guide_url: str | None = None, role_label: str | None = None) -> dict[str, Any]:
+    bubbles = []
+    for sec in GUIDE_SECTIONS:
+        body = [_txt("📖 คู่มือวิธีใช้", size="xs", color=MUTED),
+                _txt(sec["title"], weight="bold", size="md", color=BRAND, margin="xs"),
+                {"type": "separator", "margin": "md"}]
+        body += [_txt(line, size="xs", margin="sm") for line in sec["lines"]]
+        footer = []
+        for label, text in sec.get("buttons") or []:
+            b = _ocr_btn(label, text=text) if text else None
+            if b:
+                footer.append(b)
+        g = _ocr_btn("📖 คู่มือฉบับเต็มบนเว็บ", uri=web_guide_url, style="primary", color=BRAND)
+        if g:
+            footer.append(g)
+        footer.append(_ocr_btn("☰ เมนูสิทธิ์ของฉัน", text="เมนู"))
+        bubbles.append({"type": "bubble", "size": "kilo",
+                        "body": {"type": "box", "layout": "vertical", "contents": body},
+                        "footer": {"type": "box", "layout": "vertical", "spacing": "sm",
+                                   "contents": [f for f in footer if f]}})
+    return _flex("📖 คู่มือวิธีใช้ระบบสต็อก (เลื่อนดูทีละหัวข้อ)", {"type": "carousel", "contents": bubbles})

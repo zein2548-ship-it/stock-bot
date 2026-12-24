@@ -1,0 +1,577 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>เอกสาร / บัญชี (สแกนใบเสร็จ) | ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); text-decoration: none; display: inline-block; }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    input:focus, select:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .banner.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .banner.ok { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 12px; }
+    .tab { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 9px 14px; font-weight: 700; font-size: 14px; color: var(--muted); }
+    .tab.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .panel h2 { font-size: 16px; margin: 0 0 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .sumcards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+    .sum { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; }
+    .sum .lbl { font-size: 12px; color: var(--muted); font-weight: 700; }
+    .sum .val { font-size: 18px; font-weight: 800; margin-top: 2px; word-break: break-all; }
+    .sum.in .val { color: var(--green-dark); }
+    .sum.out .val { color: var(--danger); }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: flex-end; }
+    .toolbar > div { flex: 1 1 140px; }
+    .toolbar label { margin-top: 0; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: #fff; }
+    th, td { border-bottom: 1px solid var(--border); padding: 7px 6px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; font-size: 12px; white-space: nowrap; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: #fff; }
+    .items input, .items select { padding: 7px 8px; font-size: 14px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .st-pending_review { background: #fef3c7; color: #92400e; }
+    .st-confirmed_accounting, .st-confirmed_stock_in, .st-confirmed_stock_out, .st-confirmed_shipment { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .warn-list { margin: 6px 0 0; padding-left: 18px; color: #92400e; font-size: 13px; }
+    .docimg { max-width: 100%; max-height: 320px; border-radius: 10px; border: 1px solid var(--border); display: block; margin: 6px 0; }
+    .empty { text-align: center; color: var(--muted); padding: 20px 12px; }
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+    @media (max-width: 600px) { .grid2, .grid3 { grid-template-columns: 1fr 1fr; } .topbar h1 { font-size: 16px; flex-basis: 100%; } .sum .val { font-size: 15px; } }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>🧾 เอกสาร / บัญชี</h1>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชีที่มีสิทธิ์จัดการสแกนเอกสาร/บัญชี</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="forbiddenView" class="login-wrap" hidden>
+    <div class="card" style="text-align:center">
+      <h1>⛔ ไม่มีสิทธิ์จัดการสแกนเอกสาร/บัญชี</h1>
+      <p class="sub">บัญชีนี้ยังไม่ได้รับสิทธิ์ "จัดการสแกนเอกสาร/บัญชี" กรุณาติดต่อผู้ดูแลระบบ</p>
+      <a href="/admin/guide" class="btn" style="display:block;text-decoration:none">📖 เปิดคู่มือวิธีใช้</a>
+      <button id="forbiddenLogoutBtn" type="button" class="btn" style="width:100%;margin-top:8px">ออกจากระบบ</button>
+    </div>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🧾 เอกสาร / บัญชี</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" data-nav="products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" data-nav="admin">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" data-nav="admin">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" data-nav="admin">🏬 คลังสินค้า</a>
+        <a href="/admin/audit" data-nav="admin">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics" data-nav="logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr" class="active" aria-current="page">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+        <a href="/liff/scan">📷 สแกน</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="pageError" class="banner" role="alert" hidden></div>
+      <div id="aiNotice" class="banner warn" hidden></div>
+      <div class="tabs" role="tablist">
+        <button type="button" class="tab active" id="tabScan" role="tab">📷 สแกน/อัปโหลดเอกสาร</button>
+        <button type="button" class="tab" id="tabList" role="tab">📋 รายการสแกน &amp; บัญชี</button>
+      </div>
+
+      <!-- ===================== TAB 1 ===================== -->
+      <div id="scanTab">
+        <div class="panel">
+          <h2>📷 สแกนหรืออัปโหลดเอกสาร</h2>
+          <p class="hint">รองรับใบเสร็จ · สลิปโอนเงิน · ใบกำกับภาษี · ใบส่งของ · PO · ใบแพ็กสินค้า — ระบบจะอ่านข้อมูลให้ตรวจสอบก่อนเสมอ และจะ <b>ไม่บันทึกบัญชี/สต็อก/งานจัดส่ง</b> จนกว่าจะกดยืนยัน · สแกนผ่าน LINE: พิมพ์ <b>สแกนเอกสาร</b> แล้วส่งรูป</p>
+          <label for="hintType">ประเภทเอกสาร (ถ้าทราบ)</label>
+          <select id="hintType"><option value="">ให้ AI ระบุเอง</option></select>
+          <div class="actions">
+            <button type="button" class="btn primary" id="cameraBtn">📷 ถ่ายรูปเอกสาร</button>
+            <button type="button" class="btn blue" id="galleryBtn">🖼️ เลือกจากคลังรูป</button>
+            <button type="button" class="btn" id="manualBtn">✍️ กรอกข้อมูลเอง</button>
+          </div>
+          <input id="cameraInput" type="file" accept="image/*" capture="environment" hidden />
+          <input id="galleryInput" type="file" accept="image/*" hidden />
+          <p class="hint" id="uploadStatus"></p>
+        </div>
+        <div id="reviewCard"></div>
+      </div>
+
+      <!-- ===================== TAB 2 ===================== -->
+      <div id="listTab" hidden>
+        <div class="panel">
+          <h2>💰 สรุปรายรับ-รายจ่าย (เวลาไทย UTC+7)</h2>
+          <div class="hint">วันนี้</div>
+          <div class="sumcards" id="sumToday"></div>
+          <div class="hint">เดือนนี้</div>
+          <div class="sumcards" id="sumMonth"></div>
+          <div id="typeCounts" class="hint"></div>
+        </div>
+        <div class="panel">
+          <div class="toolbar">
+            <div><label for="fFrom">ตั้งแต่วันที่</label><input type="date" id="fFrom" /></div>
+            <div><label for="fTo">ถึงวันที่</label><input type="date" id="fTo" /></div>
+            <div><label for="fDir">รายรับ/รายจ่าย</label><select id="fDir"><option value="">ทั้งหมด</option><option value="income">รายรับ</option><option value="expense">รายจ่าย</option><option value="unknown">ยังไม่ระบุ</option></select></div>
+            <div><label for="fDoc">ประเภทเอกสาร</label><select id="fDoc"><option value="">ทุกประเภท</option></select></div>
+            <div><label for="fStatus">สถานะ</label><select id="fStatus"><option value="">ทุกสถานะ</option><option value="pending_review">รอตรวจสอบ</option><option value="confirmed_accounting">บันทึกบัญชีแล้ว</option><option value="confirmed_stock_in">รับเข้าสต็อกแล้ว</option><option value="confirmed_stock_out">ตัดสต็อกแล้ว</option><option value="confirmed_shipment">สร้างงานจัดส่งแล้ว</option><option value="cancelled">ยกเลิกแล้ว</option></select></div>
+            <div style="flex:1 1 180px"><label for="fQ">ค้นหา</label><input type="search" id="fQ" placeholder="รหัสสแกน / เลขเอกสาร / คู่ค้า" /></div>
+          </div>
+          <div class="actions">
+            <button type="button" class="btn small" id="expOcrCsv">⬇️ รายการสแกน CSV</button>
+            <button type="button" class="btn small" id="expOcrXlsx">⬇️ รายการสแกน Excel</button>
+            <button type="button" class="btn small blue" id="expAccCsv">⬇️ บัญชี CSV</button>
+            <button type="button" class="btn small blue" id="expAccXlsx">⬇️ บัญชี Excel</button>
+          </div>
+        </div>
+        <h2 style="font-size:16px">📋 รายการสแกน</h2>
+        <div class="tablewrap"><table id="scanTable"><thead><tr><th>รหัสสแกน</th><th>ประเภท</th><th>เลขเอกสาร</th><th>คู่ค้า</th><th>รับ/จ่าย</th><th class="num">ยอดรวม</th><th>สถานะ</th><th></th></tr></thead><tbody></tbody></table></div>
+        <h2 style="font-size:16px;margin-top:16px">💰 รายการบัญชีที่ยืนยันแล้ว</h2>
+        <div class="tablewrap"><table id="accTable"><thead><tr><th>รหัสบัญชี</th><th>วันที่</th><th>ประเภท</th><th>เลขเอกสาร</th><th>คู่ค้า</th><th>รับ/จ่าย</th><th class="num">ยอดรวม</th><th>ผู้ยืนยัน</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </main>
+  </section>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var DOC_TYPES = [["receipt", "ใบเสร็จรับเงิน"], ["bank_slip", "สลิปโอนเงิน"], ["tax_invoice", "ใบกำกับภาษี"],
+                       ["delivery_note", "ใบส่งของ"], ["po", "ใบสั่งซื้อ (PO)"], ["packing_slip", "ใบแพ็กสินค้า"], ["other", "เอกสารอื่น ๆ"]];
+      var DIRS = [["unknown", "ยังไม่ระบุ"], ["income", "รายรับ"], ["expense", "รายจ่าย"]];
+      var ACT_TH = { accounting: "บันทึกบัญชี", stock_in: "รับเข้าสต็อก", stock_out: "ตัดสต็อก", shipment: "สร้างงานจัดส่ง" };
+      var MAX_SIDE = 1600, JPEG_QUALITY = 0.85;
+      var state = { me: null, isAdmin: false, canLogi: false, canProducts: false, canStock: false, ai: true, current: null, warehouses: [], busy: false };
+
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function showBanner(id, text) { var b = $(id); b.textContent = text || ""; b.hidden = !text; }
+      function toast(text, kind) { var t = el("div", "toast " + (kind || "ok"), text); $("toasts").appendChild(t); setTimeout(function () { t.remove(); }, 4000); }
+      function money(v) { if (v === null || v === undefined || v === "") return "-"; var n = Number(v); return isNaN(n) ? String(v) : n.toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+        var res;
+        try { res = await fetch(path, init); } catch (e) { var ne = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ"); ne.status = 0; throw ne; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(d || (data && data.message) || ("เกิดข้อผิดพลาด (" + res.status + ")")); err.status = res.status; err.data = data; throw err;
+        }
+        return data;
+      }
+      function handleErr(err, bannerId) {
+        if (err.status === 401) { showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"); return; }
+        if (err.status === 403 && !state.current) { showForbidden(); return; }
+        if (bannerId) showBanner(bannerId, err.message); else toast(err.message, "err");
+      }
+      function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("forbiddenView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
+      function showForbidden() { $("loginView").hidden = true; $("dashView").hidden = true; $("forbiddenView").hidden = false; }
+      function showDash() {
+        $("loginView").hidden = true; $("forbiddenView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
+        document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
+        document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });
+      }
+      function fillSelect(sel, pairs, keepFirst) {
+        if (!keepFirst) clear(sel);
+        pairs.forEach(function (p) { var o = el("option", "", p[1]); o.value = p[0]; sel.appendChild(o); });
+      }
+      fillSelect($("hintType"), DOC_TYPES, true);
+      fillSelect($("fDoc"), DOC_TYPES, true);
+
+      // ---------------- image compression (same approach as products / logistics)
+      function loadImageElement(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, url: url }); };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("อ่านไฟล์รูปไม่ได้")); };
+          img.src = url;
+        });
+      }
+      async function compressImage(file) {
+        try {
+          var loaded = await loadImageElement(file);
+          var img = loaded.img;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("no size");
+          var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+          var small = file.size < 400 * 1024 && scale === 1 && /^image\/(jpeg|png|webp)$/.test(file.type);
+          if (small) { URL.revokeObjectURL(loaded.url); return file; }
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement("canvas"); canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext("2d"); if (!ctx) throw new Error("no canvas");
+          ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
+          var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY); });
+          URL.revokeObjectURL(loaded.url);
+          return blob || file;
+        } catch (e) { return file; }
+      }
+      function blobToBase64(blob) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () { var s = String(r.result || ""); var i = s.indexOf(","); resolve(i >= 0 ? s.slice(i + 1) : s); };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่ได้")); };
+          r.readAsDataURL(blob);
+        });
+      }
+      async function uploadFile(file) {
+        if (!file || state.busy) return;
+        state.busy = true;
+        showBanner("pageError", "");
+        $("uploadStatus").textContent = "กำลังเตรียมรูปและอ่านเอกสาร... (อาจใช้เวลาถึง 1 นาที)";
+        try {
+          var blob = await compressImage(file);
+          var b64 = await blobToBase64(blob);
+          var body = { data_base64: b64 };
+          if ($("hintType").value) body.doc_type_hint = $("hintType").value;
+          var d = await api("/api/admin/ocr/scan", { method: "POST", body: body });
+          state.current = d.scan;
+          renderReview();
+          if (d.notice) toast("ยังไม่ได้ตั้งค่า AI — กรุณากรอกข้อมูลเองในการ์ดด้านล่าง", "err");
+          else toast("อ่านเอกสารแล้ว กรุณาตรวจสอบก่อนกดยืนยัน", "ok");
+        } catch (err) { handleErr(err, "pageError"); }
+        $("uploadStatus").textContent = "";
+        state.busy = false;
+      }
+
+      // ---------------- review card
+      function field(parent, labelText, id, value, type, options) {
+        var wrap = el("div");
+        var l = el("label", "", labelText); l.htmlFor = id; wrap.appendChild(l);
+        var inp;
+        if (options) {
+          inp = el("select");
+          options.forEach(function (o) { var op = el("option", "", o[1]); op.value = o[0]; inp.appendChild(op); });
+        } else { inp = el("input"); inp.type = type || "text"; }
+        inp.id = id;
+        inp.value = value === null || value === undefined ? "" : String(value);
+        wrap.appendChild(inp);
+        parent.appendChild(wrap);
+        return inp;
+      }
+      function renderReview() {
+        var box = $("reviewCard"); clear(box);
+        var sc = state.current; if (!sc) return;
+        var ex = sc.extracted || {};
+        var confs = sc.confirmations || {};
+        var locked = sc.status === "cancelled";
+        var p = el("div", "panel"); p.id = "reviewPanel";
+        var head = el("div"); head.style.display = "flex"; head.style.justifyContent = "space-between"; head.style.gap = "8px";
+        head.appendChild(el("h2", "", "🔍 ตรวจสอบเอกสาร " + sc.scan_id));
+        head.appendChild(el("span", "badge st-" + sc.status, sc.status_label));
+        p.appendChild(head);
+        if (sc.image_url && /^https:\/\//.test(sc.image_url)) { var im = el("img", "docimg"); im.src = sc.image_url; im.alt = "รูปเอกสารต้นฉบับ"; p.appendChild(im); }
+        if (sc.ai_error) { var ab = el("div", "banner warn", sc.ai_error); p.appendChild(ab); }
+        var note = el("div", "banner info", Object.keys(confs).length
+          ? "บันทึกแล้ว: " + Object.keys(confs).map(function (k) { return ACT_TH[k] || k; }).join(", ")
+          : "ℹ️ ยังไม่มีการบันทึกบัญชี สต็อก หรืองานจัดส่ง สำหรับเอกสารนี้ — ตรวจสอบ/แก้ไขข้อมูลแล้วกดปุ่มยืนยันด้านล่าง");
+        if (locked) note.textContent = "รายการนี้ถูกยกเลิกแล้ว";
+        p.appendChild(note);
+
+        var g = el("div", "grid2");
+        field(g, "ประเภทเอกสาร", "rDocType", ex.doc_type, null, DOC_TYPES);
+        field(g, "รายรับ / รายจ่าย", "rDir", ex.direction || "unknown", null, DIRS);
+        field(g, "เลขที่เอกสาร", "rRef", ex.ref_no);
+        field(g, "วันที่เอกสาร", "rDate", ex.doc_date, "date");
+        field(g, "คู่ค้า / ผู้โอน / ผู้รับ", "rParty", ex.party_name);
+        var whOpts = [["", "— เลือกคลัง —"]].concat(state.warehouses.map(function (w) { return [w.code, w.name + " (" + w.code + ")"]; }));
+        field(g, "คลัง (สำหรับรับเข้า/ตัดสต็อก)", "rWh", sc.warehouse_code || "", null, whOpts);
+        field(g, "ธนาคาร", "rBank", ex.bank_name);
+        field(g, "เลขอ้างอิงธนาคาร", "rBankRef", ex.bank_ref);
+        p.appendChild(g);
+        var g3 = el("div", "grid3");
+        field(g3, "ยอดก่อนภาษี", "rSub", ex.subtotal, "number");
+        field(g3, "VAT", "rVat", ex.vat, "number");
+        field(g3, "ยอดรวม", "rTotal", ex.total, "number");
+        p.appendChild(g3);
+        field(p, "หมายเหตุ", "rNotes", ex.notes);
+
+        p.appendChild(el("div", "section-title", "📦 รายการสินค้า")).className = "";
+        var tw = el("div", "tablewrap");
+        var t = el("table", "items");
+        t.innerHTML = "<thead><tr><th>รายละเอียด</th><th>รหัสในเอกสาร</th><th>SKU ที่จับคู่</th><th>จำนวน</th><th>หน่วย</th><th>ราคา/หน่วย</th><th>จำนวนเงิน</th><th></th></tr></thead>";
+        var tb = el("tbody"); tb.id = "itemsBody"; t.appendChild(tb); tw.appendChild(t); p.appendChild(tw);
+        (ex.line_items || []).forEach(function (it) { tb.appendChild(itemRow(it)); });
+        var addBtn = el("button", "btn small", "+ เพิ่มรายการ"); addBtn.type = "button"; addBtn.id = "addItemBtn";
+        addBtn.addEventListener("click", function () { tb.appendChild(itemRow({})); });
+        p.appendChild(addBtn);
+
+        var warns = ex.warnings || [];
+        if (warns.length) {
+          p.appendChild(el("div", "section-title", "⚠️ ข้อควรตรวจสอบ"));
+          var ul = el("ul", "warn-list"); warns.forEach(function (w) { ul.appendChild(el("li", "", w)); }); p.appendChild(ul);
+        }
+        p.appendChild(el("p", "hint", "ความมั่นใจของ AI: " + ({ high: "สูง", medium: "ปานกลาง", low: "ต่ำ" }[ex.confidence] || "-") + " · ที่มา: " + (sc.source === "line" ? "LINE" : "เว็บ") + (sc.provider ? " · AI: " + sc.provider : "")));
+
+        var acts = el("div", "actions");
+        function ab(label, cls, fn, id) { var b = el("button", "btn " + cls, label); b.type = "button"; if (id) b.id = id; b.addEventListener("click", fn); acts.appendChild(b); return b; }
+        if (!locked) {
+          ab("💾 บันทึกการแก้ไข", "", function () { saveEdits(); }, "saveEditBtn");
+          if (!confs.accounting) ab("💰 ยืนยันบันทึกรายรับ-รายจ่าย", "primary", function () { confirmAction("accounting"); }, "confirmAccBtn");
+          if (state.canStock && !confs.stock_in && !confs.stock_out) {
+            ab("📥 รับเข้าสต็อก", "blue", function () { confirmAction("stock_in"); }, "confirmInBtn");
+            ab("✂️ ตัดสต็อก", "blue", function () { confirmAction("stock_out"); }, "confirmOutBtn");
+          }
+          if (state.canLogi && !confs.shipment) ab("🚚 สร้างงานจัดส่ง", "blue", function () { confirmAction("shipment"); }, "confirmShipBtn");
+          if (!Object.keys(confs).length) ab("❌ ยกเลิก", "danger", function () { confirmAction("cancel"); }, "cancelScanBtn");
+        }
+        p.appendChild(acts);
+        var res = el("div"); res.id = "reviewResult"; res.style.marginTop = "8px"; p.appendChild(res);
+        box.appendChild(p);
+        p.querySelectorAll("input, select").forEach(function (i) { if (locked) i.disabled = true; });
+        p.scrollIntoView({ behavior: "smooth", block: "start" });
+      }
+      function itemRow(it) {
+        var tr = el("tr");
+        function cell(key, val, type) { var td = el("td"); var i = el("input"); i.type = type || "text"; i.value = val === null || val === undefined ? "" : String(val); i.dataset.k = key; td.appendChild(i); tr.appendChild(td); return i; }
+        cell("description", it.description);
+        cell("raw_code", it.raw_code);
+        var sku = cell("matched_sku", it.matched_sku);
+        sku.placeholder = "ไม่พบ";
+        if (it.matched_sku) sku.title = it.match_type === "manual" ? "จับคู่เอง" : ("จับคู่: " + (it.match_type || ""));
+        cell("qty", it.qty, "number");
+        cell("unit", it.unit);
+        cell("unit_price", it.unit_price, "number");
+        cell("amount", it.amount, "number");
+        var td = el("td"); var del = el("button", "btn small danger", "ลบ"); del.type = "button";
+        del.addEventListener("click", function () { tr.remove(); });
+        td.appendChild(del); tr.appendChild(td);
+        return tr;
+      }
+      function numOrNull(v) { v = String(v || "").trim().replace(/,/g, ""); if (!v) return null; var n = Number(v); return isNaN(n) ? null : n; }
+      function collectEdits() {
+        var items = [];
+        document.querySelectorAll("#itemsBody tr").forEach(function (tr) {
+          var o = {};
+          tr.querySelectorAll("input").forEach(function (i) {
+            var k = i.dataset.k;
+            o[k] = (k === "qty" || k === "unit_price" || k === "amount") ? numOrNull(i.value) : i.value.trim();
+          });
+          o.matched_sku = o.matched_sku || null;
+          if (o.description || o.raw_code || o.matched_sku) items.push(o);
+        });
+        return {
+          doc_type: $("rDocType").value, direction: $("rDir").value, ref_no: $("rRef").value.trim() || null,
+          doc_date: $("rDate").value || null, party_name: $("rParty").value.trim() || null,
+          warehouse_code: $("rWh").value || null, bank_name: $("rBank").value.trim() || null,
+          bank_ref: $("rBankRef").value.trim() || null, subtotal: numOrNull($("rSub").value), vat: numOrNull($("rVat").value),
+          total: numOrNull($("rTotal").value), notes: $("rNotes").value.trim() || null, line_items: items
+        };
+      }
+      function showResult(text, ok) { var r = $("reviewResult"); if (!r) return; clear(r); r.appendChild(el("div", "banner " + (ok ? "ok" : ""), text)); }
+      async function saveEdits() {
+        if (!state.current) return;
+        try {
+          var d = await api("/api/admin/ocr/scans/" + encodeURIComponent(state.current.scan_id), { method: "PATCH", body: collectEdits() });
+          state.current = d.scan; renderReview(); toast("บันทึกการแก้ไขแล้ว (ยังไม่บันทึกบัญชี/สต็อก)", "ok");
+        } catch (err) { handleErr(err); }
+      }
+      async function confirmAction(action) {
+        if (!state.current || state.busy) return;
+        var labels = { accounting: "บันทึกรายรับ-รายจ่าย", stock_in: "รับเข้าสต็อก", stock_out: "ตัดสต็อก", shipment: "สร้างงานจัดส่ง", cancel: "ยกเลิกรายการสแกนนี้" };
+        if (!window.confirm("ยืนยัน" + labels[action] + " ?")) return;
+        state.busy = true;
+        try {
+          var body = action === "cancel" ? { action: action } : Object.assign({ action: action }, collectEdits());
+          var res = await fetch("/api/admin/ocr/scans/" + encodeURIComponent(state.current.scan_id) + "/confirm",
+            { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, CSRF), credentials: "same-origin", body: JSON.stringify(body) });
+          var d = await res.json().catch(function () { return {}; });
+          if (d.scan) state.current = d.scan;
+          var msg = d.message || d.detail || ("เกิดข้อผิดพลาด (" + res.status + ")");
+          if (Array.isArray(msg)) msg = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          renderReview();
+          showResult((res.ok ? (d.already ? "ℹ️ " : "✅ ") : "⚠️ ") + msg, res.ok && !d.already);
+          if (res.status === 401) showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่");
+        } catch (e) { toast("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ", "err"); }
+        state.busy = false;
+      }
+      async function openScan(id) {
+        try { var d = await api("/api/admin/ocr/scans/" + encodeURIComponent(id)); state.current = d.scan; switchTab("scan"); renderReview(); }
+        catch (err) { handleErr(err); }
+      }
+      async function manualEntry() {
+        try {
+          var body = { doc_type: $("hintType").value || "other", direction: "unknown" };
+          var d = await api("/api/admin/ocr/manual", { method: "POST", body: body });
+          state.current = d.scan; renderReview(); toast("สร้างแบบฟอร์มกรอกเองแล้ว กรอกข้อมูลแล้วกดยืนยัน", "ok");
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+
+      // ---------------- list tab
+      function sumCards(id, s) {
+        var box = $(id); clear(box);
+        [["in", "รายรับ", s.income, s.income_count], ["out", "รายจ่าย", s.expense, s.expense_count], ["", "สุทธิ", s.net, s.count]].forEach(function (c) {
+          var d = el("div", "sum " + c[0]); d.appendChild(el("div", "lbl", c[1])); d.appendChild(el("div", "val", money(c[2])));
+          d.appendChild(el("div", "lbl", (c[3] || 0) + " รายการ")); box.appendChild(d);
+        });
+      }
+      function filterParams(includeStatus) {
+        var p = new URLSearchParams();
+        if ($("fFrom").value) p.set("date_from", $("fFrom").value);
+        if ($("fTo").value) p.set("date_to", $("fTo").value);
+        if ($("fDir").value) p.set("direction", $("fDir").value);
+        if ($("fDoc").value) p.set("doc_type", $("fDoc").value);
+        if (includeStatus && $("fStatus").value) p.set("status", $("fStatus").value);
+        return p;
+      }
+      async function loadList() {
+        showBanner("pageError", "");
+        try {
+          var sm = await api("/api/admin/ocr/summary");
+          sumCards("sumToday", sm.today); sumCards("sumMonth", sm.month);
+          var bt = sm.month.by_doc_type || {};
+          $("typeCounts").textContent = "เดือนนี้แยกตามประเภท: " + (Object.keys(bt).length ? Object.keys(bt).map(function (k) {
+            var f = DOC_TYPES.filter(function (x) { return x[0] === k; })[0]; return (f ? f[1] : k) + " " + bt[k]; }).join(" · ") : "-");
+          var p = filterParams(true); if ($("fQ").value.trim()) p.set("q", $("fQ").value.trim());
+          var ls = await api("/api/admin/ocr/scans?" + p.toString());
+          var tb = $("scanTable").querySelector("tbody"); clear(tb);
+          if (!ls.items.length) { var tr0 = el("tr"); var td0 = el("td", "empty", "ไม่พบรายการสแกน"); td0.colSpan = 8; tr0.appendChild(td0); tb.appendChild(tr0); }
+          ls.items.forEach(function (sc) {
+            var ex = sc.extracted || {};
+            var tr = el("tr");
+            [sc.scan_id, sc.doc_type_label, ex.ref_no || "-", ex.party_name || "-", sc.direction_label].forEach(function (v) { tr.appendChild(el("td", "", v)); });
+            tr.appendChild(el("td", "num", money(ex.total)));
+            var td = el("td"); td.appendChild(el("span", "badge st-" + sc.status, sc.status_label)); tr.appendChild(td);
+            var tdb = el("td"); var b = el("button", "btn small", "เปิด"); b.type = "button";
+            b.addEventListener("click", function () { openScan(sc.scan_id); }); tdb.appendChild(b); tr.appendChild(tdb);
+            tb.appendChild(tr);
+          });
+          var pa = filterParams(false);
+          var ac = await api("/api/admin/ocr/accounting?" + pa.toString());
+          var ta = $("accTable").querySelector("tbody"); clear(ta);
+          if (!ac.items.length) { var tr1 = el("tr"); var td1 = el("td", "empty", "ยังไม่มีรายการบัญชีที่ยืนยันแล้ว"); td1.colSpan = 8; tr1.appendChild(td1); ta.appendChild(tr1); }
+          ac.items.forEach(function (e) {
+            var tr = el("tr");
+            [e.entry_id, e.acct_date || "-", e.doc_type_label, e.ref_no || "-", e.party_name || "-", e.direction_label].forEach(function (v) { tr.appendChild(el("td", "", v)); });
+            tr.appendChild(el("td", "num", money(e.total)));
+            tr.appendChild(el("td", "", e.confirmed_by || "-"));
+            ta.appendChild(tr);
+          });
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      function download(kind, fmt) {
+        var p = filterParams(kind === "ocr"); p.set("format", fmt);
+        window.location.href = "/api/admin/export/" + kind + "?" + p.toString();
+      }
+      function switchTab(which) {
+        var scan = which === "scan";
+        $("scanTab").hidden = !scan; $("listTab").hidden = scan;
+        $("tabScan").classList.toggle("active", scan); $("tabList").classList.toggle("active", !scan);
+        if (!scan) loadList();
+      }
+
+      // ---------------- boot
+      async function boot() {
+        try {
+          var me = await api("/api/admin/ocr/me");
+          state.me = me.user; state.isAdmin = !!me.isAdmin; state.canLogi = !!me.canManageLogistics;
+          state.canProducts = !!me.canManageProducts; state.canStock = !!me.canStock; state.ai = !!me.aiConfigured;
+          if (!me.canManageOcr) { showForbidden(); return; }
+          showDash();
+          if (!state.ai) showBanner("aiNotice", me.aiNotice || "ยังไม่ได้ตั้งค่า AI");
+          try { var w = await api("/api/admin/ocr/warehouses"); state.warehouses = w.warehouses || []; } catch (e) { state.warehouses = []; }
+        } catch (err) {
+          if (err.status === 401) showLogin(""); else if (err.status === 403) showForbidden(); else showLogin(err.message);
+        }
+      }
+      $("loginForm").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        try {
+          await api("/api/admin/login", { method: "POST", body: { username: $("loginUsername").value.trim(), password: $("loginPassword").value } });
+          await boot();
+        } catch (err) { showBanner("loginError", err.message); }
+      });
+      document.querySelectorAll("[data-toggle]").forEach(function (b) {
+        b.addEventListener("click", function () { var i = $(b.dataset.toggle); var show = i.type === "password"; i.type = show ? "text" : "password"; b.textContent = show ? "ซ่อน" : "แสดง"; });
+      });
+      async function logout() { try { await api("/api/admin/logout", { method: "POST" }); } catch (e) {} showLogin(""); }
+      $("logoutBtn").addEventListener("click", logout);
+      $("forbiddenLogoutBtn").addEventListener("click", logout);
+      $("refreshBtn").addEventListener("click", function () { if (!$("listTab").hidden) loadList(); else boot(); });
+      $("tabScan").addEventListener("click", function () { switchTab("scan"); });
+      $("tabList").addEventListener("click", function () { switchTab("list"); });
+      $("cameraBtn").addEventListener("click", function () { $("cameraInput").click(); });
+      $("galleryBtn").addEventListener("click", function () { $("galleryInput").click(); });
+      $("manualBtn").addEventListener("click", manualEntry);
+      ["cameraInput", "galleryInput"].forEach(function (id) {
+        $(id).addEventListener("change", function () { var f = this.files && this.files[0]; this.value = ""; if (f) uploadFile(f); });
+      });
+      ["fFrom", "fTo", "fDir", "fDoc", "fStatus"].forEach(function (id) { $(id).addEventListener("change", loadList); });
+      var qt = null;
+      $("fQ").addEventListener("input", function () { clearTimeout(qt); qt = setTimeout(loadList, 350); });
+      $("expOcrCsv").addEventListener("click", function () { download("ocr", "csv"); });
+      $("expOcrXlsx").addEventListener("click", function () { download("ocr", "xlsx"); });
+      $("expAccCsv").addEventListener("click", function () { download("accounting", "csv"); });
+      $("expAccXlsx").addEventListener("click", function () { download("accounting", "xlsx"); });
+      boot();
+    })();
+  </script>
+</body>
+</html>

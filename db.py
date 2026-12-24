@@ -2323,6 +2323,7 @@ AUDIT_LOG_TYPES = (
     AUDIT_WAREHOUSE_EVENT, AUDIT_PRODUCT_EVENT, AUDIT_PHOTO_ADD_EVENT, AUDIT_PHOTO_DEL_EVENT,
     PRODUCT_PERM_EVENT, LOW_STOCK_ALERT_EVENT,
     "user_perm_logistics", "shipment_event",  # UO-19
+    "user_perm_ocr", "ocr_scan", "accounting_entry",  # UO-20
 )
 
 
@@ -3540,4 +3541,472 @@ async def clear_pending_logistics_photo(user_id: int, line_user_id: str) -> None
     await execute(
         "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
         (user_id, line_user_id, "[logistics photo] cleared", LOGI_PHOTO_CLEARED),
+    )
+
+
+# ------------------------------------------------------------------ UO-20: OCR / accounting permission (per user, chatbot_logs, latest row wins)
+OCR_PERM_EVENT = "user_perm_ocr"
+
+
+def default_ocr_permission(role: str | None) -> bool:
+    return role in ("admin", "warehouse", "sales")
+
+
+async def get_ocr_permission(user_id: int, role: str | None) -> dict[str, bool]:
+    """Live effective can_manage_ocr (admin always True)."""
+    import json
+
+    if role == "admin":
+        return {"can_manage_ocr": True, "ocr_overridden": False}
+    try:
+        row = await fetch_one(
+            """
+            SELECT raw_query FROM chatbot_logs
+            WHERE response_type = %s AND raw_query LIKE %s
+              AND (raw_query::jsonb ->> 'target_user_id')::int = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (OCR_PERM_EVENT, "{%", int(user_id)),
+        )
+    except RuntimeError:
+        row = None  # pool not initialised (unit tests with fake DB)
+    if row:
+        try:
+            v = json.loads(row["raw_query"]).get("can_manage_ocr")
+        except Exception:
+            v = None
+        if isinstance(v, bool):
+            return {"can_manage_ocr": v, "ocr_overridden": True}
+    return {"can_manage_ocr": default_ocr_permission(role), "ocr_overridden": False}
+
+
+async def can_manage_ocr(user: dict[str, Any] | None) -> bool:
+    if not user or not user.get("is_active", True):
+        return False
+    return (await get_ocr_permission(int(user["id"]), user.get("role")))["can_manage_ocr"]
+
+
+async def list_ocr_permission_overrides() -> dict[int, bool]:
+    import json
+
+    try:
+        rows = await fetch_all("SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+                               (OCR_PERM_EVENT,))
+    except RuntimeError:
+        rows = []
+    out: dict[int, bool] = {}
+    for r in rows:
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+            if isinstance(d.get("can_manage_ocr"), bool):
+                out[int(d["target_user_id"])] = d["can_manage_ocr"]
+        except Exception:
+            continue
+    return out
+
+
+async def set_ocr_permission(target_user_id: int, actor_user_id: int, value: bool) -> None:
+    import json
+
+    payload = json.dumps({"target_user_id": int(target_user_id), "can_manage_ocr": bool(value),
+                          "by": int(actor_user_id)}, ensure_ascii=False)
+    await execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                  (actor_user_id, payload, OCR_PERM_EVENT))
+
+
+# ------------------------------------------------------------------ UO-20: OCR scans + accounting entries (append-only in chatbot_logs)
+# ocr_scan rows hold the FULL state of one scan; latest row per scan_id = current state.
+# accounting_entry rows are written ONLY after explicit human confirmation.
+OCR_SCAN_EVENT = "ocr_scan"
+ACCOUNTING_EVENT = "accounting_entry"
+OCR_STATUSES = ("pending_review", "confirmed_accounting", "confirmed_stock_in", "confirmed_stock_out",
+                "confirmed_shipment", "cancelled")
+OCR_STATUS_TH = {
+    "pending_review": "รอตรวจสอบ", "confirmed_accounting": "บันทึกบัญชีแล้ว", "confirmed_stock_in": "รับเข้าสต็อกแล้ว",
+    "confirmed_stock_out": "ตัดสต็อกแล้ว", "confirmed_shipment": "สร้างงานจัดส่งแล้ว", "cancelled": "ยกเลิกแล้ว",
+}
+_OCR_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class OcrScanError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _bkk_today():
+    from datetime import datetime, timedelta, timezone
+
+    return datetime.now(timezone(timedelta(hours=7))).date()
+
+
+async def _ocr_lock(conn: Any, key: str) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo20:" + key,))
+
+
+async def _ocr_append(conn: Any, state: dict[str, Any], actor: dict[str, Any] | None,
+                      line_user_id: str | None = None) -> None:
+    import json
+
+    clean = {k: v for k, v in state.items() if not k.startswith("_")}
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        ((actor or {}).get("id"), line_user_id, json.dumps(clean, ensure_ascii=False, default=str), OCR_SCAN_EVENT),
+    )
+
+
+async def _rows_of_type(response_type: str, conn: Any | None = None) -> list[dict[str, Any]]:
+    import json
+
+    sql = "SELECT id, created_at, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC"
+    if conn is None:
+        rows = await fetch_all(sql, (response_type,))
+    else:
+        cur = await conn.execute(sql, (response_type,))
+        rows = await cur.fetchall()
+    out = []
+    for r in rows:
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+        except Exception:
+            continue
+        if isinstance(d, dict):
+            d["_log_id"] = int(r["id"])
+            out.append(d)
+    return out
+
+
+async def _ocr_latest(conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for d in await _rows_of_type(OCR_SCAN_EVENT, conn):
+        sid = str(d.get("scan_id") or "")
+        if sid:
+            latest[sid] = d
+    return latest
+
+
+def new_scan_id() -> str:
+    import secrets
+
+    return "OCR-" + _bkk_today().strftime("%y%m%d") + "-" + "".join(secrets.choice(_OCR_ALPHABET) for _ in range(4))
+
+
+def new_entry_id() -> str:
+    import secrets
+
+    return "ACC-" + _bkk_today().strftime("%y%m%d") + "-" + "".join(secrets.choice(_OCR_ALPHABET) for _ in range(4))
+
+
+async def create_ocr_scan(extracted: dict[str, Any], actor: dict[str, Any], source: str, provider: str | None,
+                          image_url: str | None = None, image_path: str | None = None,
+                          line_user_id: str | None = None, scan_id: str | None = None,
+                          ai_configured: bool = True, ai_error: str | None = None) -> dict[str, Any]:
+    now = _shp_now_iso()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ocr_lock(conn, "scan-create")
+            existing = await _ocr_latest(conn)
+            sid = scan_id or new_scan_id()
+            while sid in existing:
+                sid = new_scan_id()
+            state: dict[str, Any] = {
+                "scan_id": sid, "image_url": image_url, "image_path": image_path, "source": source,
+                "status": "pending_review", "provider": provider, "ai_configured": bool(ai_configured),
+                "ai_error": ai_error, "extracted": extracted, "warehouse_code": None,
+                "created_by": actor.get("username"), "created_by_id": actor.get("id"), "created_at": now,
+                "updated_at": now, "confirmations": {}, "last_event": "scan",
+                "history": [{"at": now, "event": "scan", "by": actor.get("username"), "source": source}],
+            }
+            await _ocr_append(conn, state, actor, line_user_id)
+    return state
+
+
+async def allocate_scan_id() -> str:
+    existing = await _ocr_latest()
+    sid = new_scan_id()
+    while sid in existing:
+        sid = new_scan_id()
+    return sid
+
+
+async def get_ocr_scan(scan_id: str) -> dict[str, Any] | None:
+    return (await _ocr_latest()).get((scan_id or "").strip().upper())
+
+
+async def list_ocr_scans(status: str | None = None, doc_type: str | None = None, direction: str | None = None,
+                         date_from: str | None = None, date_to: str | None = None,
+                         q: str | None = None) -> list[dict[str, Any]]:
+    from datetime import datetime, timedelta, timezone
+
+    bkk = timezone(timedelta(hours=7))
+    rows = list((await _ocr_latest()).values())
+
+    def day(d: dict[str, Any]) -> str:
+        try:
+            return datetime.fromisoformat(str(d.get("created_at"))).astimezone(bkk).date().isoformat()
+        except Exception:
+            return ""
+
+    if status and status != "all":
+        rows = [d for d in rows if d.get("status") == status]
+    if doc_type and doc_type != "all":
+        rows = [d for d in rows if (d.get("extracted") or {}).get("doc_type") == doc_type]
+    if direction and direction != "all":
+        rows = [d for d in rows if (d.get("extracted") or {}).get("direction") == direction]
+    if date_from:
+        rows = [d for d in rows if day(d) >= date_from]
+    if date_to:
+        rows = [d for d in rows if day(d) and day(d) <= date_to]
+    term = (q or "").strip().lower()
+    if term:
+        rows = [d for d in rows if term in " ".join([
+            str(d.get("scan_id") or ""), str((d.get("extracted") or {}).get("ref_no") or ""),
+            str((d.get("extracted") or {}).get("party_name") or ""), str(d.get("created_by") or "")]).lower()]
+    rows.sort(key=lambda d: d.get("_log_id", 0), reverse=True)
+    return rows
+
+
+async def _ocr_mutate_locked(conn: Any, scan_id: str) -> dict[str, Any]:
+    sid = (scan_id or "").strip().upper()
+    await _ocr_lock(conn, "scan:" + sid)
+    cur = (await _ocr_latest(conn)).get(sid)
+    if cur is None:
+        raise OcrScanError("ไม่พบรายการสแกนนี้", 404)
+    return cur
+
+
+async def update_ocr_scan(scan_id: str, changes: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                          line_user_id: str | None = None) -> dict[str, Any]:
+    """Edit extracted fields / warehouse while pending review (append new state)."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _ocr_mutate_locked(conn, scan_id)
+            if cur.get("status") == "cancelled":
+                raise OcrScanError("รายการสแกนนี้ถูกยกเลิกแล้ว แก้ไขไม่ได้", 409)
+            new = dict(cur)
+            ex = dict(cur.get("extracted") or {})
+            ex.update(changes.get("extracted") or {})
+            new["extracted"] = ex
+            if "warehouse_code" in changes:
+                new["warehouse_code"] = changes["warehouse_code"]
+            now = _shp_now_iso()
+            new["updated_at"] = now
+            new["last_event"] = "edit"
+            new["history"] = list(cur.get("history") or []) + [
+                {"at": now, "event": "edit", "by": actor.get("username"), "source": source}]
+            await _ocr_append(conn, new, actor, line_user_id)
+            return new
+
+
+async def cancel_ocr_scan(scan_id: str, actor: dict[str, Any], source: str = "web",
+                          line_user_id: str | None = None) -> tuple[dict[str, Any], bool]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _ocr_mutate_locked(conn, scan_id)
+            if cur.get("status") == "cancelled":
+                return cur, False
+            if cur.get("confirmations"):
+                raise OcrScanError("รายการนี้มีการยืนยันบันทึกไปแล้ว ยกเลิกไม่ได้", 409)
+            new = dict(cur)
+            now = _shp_now_iso()
+            new.update({"status": "cancelled", "updated_at": now, "last_event": "cancel",
+                        "cancelled_by": actor.get("username")})
+            new["history"] = list(cur.get("history") or []) + [
+                {"at": now, "event": "cancel", "by": actor.get("username"), "source": source}]
+            await _ocr_append(conn, new, actor, line_user_id)
+            return new, True
+
+
+async def claim_ocr_action(scan_id: str, action: str) -> dict[str, Any]:
+    """Lock-free pre-check: returns current scan if the action may proceed, else raises (409/404)."""
+    cur = await get_ocr_scan(scan_id)
+    if cur is None:
+        raise OcrScanError("ไม่พบรายการสแกนนี้", 404)
+    if cur.get("status") == "cancelled":
+        raise OcrScanError("รายการสแกนนี้ถูกยกเลิกแล้ว ยืนยันไม่ได้", 409)
+    if action in (cur.get("confirmations") or {}):
+        raise OcrScanError("ALREADY", 409)
+    if action in ("stock_in", "stock_out") and ({"stock_in", "stock_out"} & set(cur.get("confirmations") or {})):
+        raise OcrScanError("ALREADY_STOCK", 409)
+    return cur
+
+
+async def record_ocr_confirmation(scan_id: str, action: str, status: str, detail: dict[str, Any],
+                                  actor: dict[str, Any], source: str = "web",
+                                  line_user_id: str | None = None) -> tuple[dict[str, Any], bool]:
+    """Append confirmation. Returns (state, recorded). recorded=False when already confirmed (dedupe)."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _ocr_mutate_locked(conn, scan_id)
+            if cur.get("status") == "cancelled":
+                raise OcrScanError("รายการสแกนนี้ถูกยกเลิกแล้ว ยืนยันไม่ได้", 409)
+            confs = dict(cur.get("confirmations") or {})
+            if action in confs:
+                return cur, False
+            now = _shp_now_iso()
+            confs[action] = {**detail, "by": actor.get("username"), "at": now, "source": source}
+            new = dict(cur)
+            new.update({"confirmations": confs, "status": status, "updated_at": now, "last_event": "confirm_" + action})
+            new["history"] = list(cur.get("history") or []) + [
+                {"at": now, "event": "confirm_" + action, "by": actor.get("username"), "source": source}]
+            await _ocr_append(conn, new, actor, line_user_id)
+            return new, True
+
+
+async def list_accounting_entries() -> list[dict[str, Any]]:
+    return await _rows_of_type(ACCOUNTING_EVENT)
+
+
+async def create_accounting_entry(scan_id: str, fields: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                                  line_user_id: str | None = None) -> tuple[dict[str, Any], bool]:
+    """Create an accounting entry for a scan exactly once. Returns (entry, created)."""
+    import json
+
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ocr_lock(conn, "acct:" + scan_id)
+            for e in await _rows_of_type(ACCOUNTING_EVENT, conn):
+                if str(e.get("scan_id")) == scan_id:
+                    return e, False
+            existing = {str(e.get("entry_id")) for e in await _rows_of_type(ACCOUNTING_EVENT, conn)}
+            eid = new_entry_id()
+            while eid in existing:
+                eid = new_entry_id()
+            entry = {"entry_id": eid, "scan_id": scan_id, **fields, "confirmed_by": actor.get("username"),
+                     "confirmed_by_id": actor.get("id"), "confirmed_at": _shp_now_iso(), "source": source}
+            await conn.execute(
+                "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+                (actor.get("id"), line_user_id, json.dumps(entry, ensure_ascii=False, default=str), ACCOUNTING_EVENT),
+            )
+            return entry, True
+
+
+def entry_bkk_date(e: dict[str, Any]) -> str:
+    """Accounting date: doc_date if present, else confirmation date in Bangkok."""
+    from datetime import datetime, timedelta, timezone
+
+    if e.get("doc_date"):
+        return str(e["doc_date"])[:10]
+    try:
+        return datetime.fromisoformat(str(e.get("confirmed_at"))).astimezone(timezone(timedelta(hours=7))).date().isoformat()
+    except Exception:
+        return ""
+
+
+def summarize_entries(entries: list[dict[str, Any]]) -> dict[str, Any]:
+    income = expense = 0.0
+    n_in = n_out = 0
+    by_type: dict[str, int] = {}
+    by_ref: dict[str, dict[str, Any]] = {}
+    for e in entries:
+        amt = float(e.get("total") or 0)
+        if e.get("direction") == "income":
+            income += amt
+            n_in += 1
+        else:
+            expense += amt
+            n_out += 1
+        dt = str(e.get("doc_type") or "other")
+        by_type[dt] = by_type.get(dt, 0) + 1
+        ref = str(e.get("ref_no") or "-")
+        g = by_ref.setdefault(ref, {"ref_no": ref, "income": 0.0, "expense": 0.0, "count": 0})
+        g["income" if e.get("direction") == "income" else "expense"] += amt
+        g["count"] += 1
+    return {"income": round(income, 2), "expense": round(expense, 2), "net": round(income - expense, 2),
+            "count": len(entries), "income_count": n_in, "expense_count": n_out, "by_doc_type": by_type,
+            "by_ref": sorted(by_ref.values(), key=lambda g: g["ref_no"])}
+
+
+async def accounting_summary(period: str = "today", day: str | None = None) -> dict[str, Any]:
+    """period: today | month | all | day (with day=YYYY-MM-DD) | month_of (with day=YYYY-MM). Bangkok dates."""
+    from datetime import date
+
+    today = _bkk_today()
+    entries = await list_accounting_entries()
+    if period == "today":
+        start = end = today.isoformat()
+        label = "วันนี้"
+    elif period == "day" and day:
+        start = end = day
+        label = day
+    elif period == "month_of" and day:
+        start, label = day[:7] + "-01", day[:7]
+        y, m = int(day[:4]), int(day[5:7])
+        end = (date(y + (m == 12), m % 12 + 1, 1)).isoformat()
+        entries = [e for e in entries if start <= entry_bkk_date(e) < end]
+        out = summarize_entries(entries)
+        out.update({"period": period, "label": label, "from": start})
+        return out
+    elif period == "month":
+        start = today.replace(day=1).isoformat()
+        end = today.isoformat()
+        label = "เดือนนี้"
+        sel = [e for e in entries if entry_bkk_date(e)[:7] == today.isoformat()[:7]]
+        out = summarize_entries(sel)
+        out.update({"period": period, "label": label, "from": start, "to": end})
+        return out
+    else:
+        out = summarize_entries(entries)
+        out.update({"period": "all", "label": "ทั้งหมด"})
+        return out
+    sel = [e for e in entries if start <= entry_bkk_date(e) <= end]
+    out = summarize_entries(sel)
+    out.update({"period": period, "label": label, "from": start, "to": end})
+    return out
+
+
+async def list_products_for_matching() -> list[dict[str, Any]]:
+    return await fetch_all("SELECT id, sku, barcode, name, unit, is_active FROM products")
+
+
+# ------------------------------------------------------------------ UO-20: pending OCR photo mode on LINE (10 min)
+PENDING_OCR = "ocr_pending"
+OCR_PENDING_CLEARED = "ocr_pending_cleared"
+
+
+async def start_pending_ocr(user_id: int, line_user_id: str, doc_type_hint: str | None = None) -> int:
+    import json
+
+    row = await fetch_one(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s) RETURNING id",
+        (user_id, line_user_id, json.dumps({"doc_type_hint": doc_type_hint}), PENDING_OCR),
+    )
+    return int(row["id"]) if row else 0
+
+
+async def get_pending_ocr(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT id, user_id, raw_query, response_type,
+               created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs
+        WHERE line_user_id = %s AND response_type IN (%s, %s)
+        ORDER BY id DESC LIMIT 1
+        """,
+        (PENDING_PHOTO_TTL_MINUTES, line_user_id, PENDING_OCR, OCR_PENDING_CLEARED),
+    )
+    if not row or row["response_type"] != PENDING_OCR or not row["fresh"] or row["user_id"] != user_id:
+        return None
+    # superseded by a newer photo request of another kind from the same chat?
+    newer = await fetch_one(
+        "SELECT 1 AS x FROM chatbot_logs WHERE line_user_id = %s AND id > %s AND response_type IN "
+        "('pending_photo', %s) LIMIT 1",
+        (line_user_id, int(row["id"]), PENDING_LOGI_PHOTO),
+    )
+    if newer:
+        return None
+    try:
+        d = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        d = {}
+    return {"id": int(row["id"]), "doc_type_hint": d.get("doc_type_hint")}
+
+
+async def clear_pending_ocr(user_id: int, line_user_id: str) -> None:
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, "[ocr] cleared", OCR_PENDING_CLEARED),
     )

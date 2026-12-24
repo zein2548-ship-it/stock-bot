@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>คู่มือวิธีใช้ | ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input { font: inherit; }
+    button { cursor: pointer; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); }
+    .btn.small { padding: 5px 9px; font-size: 12px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1000px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1000px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1000px; margin: 0 auto; padding: 16px; }
+    .search { width: 100%; padding: 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 12px; margin-bottom: 8px; }
+    .hint { color: var(--muted); font-size: 13px; margin: 0 0 12px; }
+    details { background: #fff; border: 1px solid var(--border); border-radius: 14px; margin-bottom: 10px; overflow: hidden; }
+    summary { padding: 14px; font-weight: 800; font-size: 15px; cursor: pointer; list-style: none; display: flex; justify-content: space-between; gap: 8px; }
+    summary::-webkit-details-marker { display: none; }
+    summary::after { content: "▾"; color: var(--muted); }
+    details[open] summary::after { content: "▴"; }
+    .content { padding: 0 14px 14px; font-size: 14px; line-height: 1.6; }
+    .content ol, .content ul { padding-left: 20px; margin: 6px 0; }
+    .cmd { display: flex; align-items: center; gap: 8px; background: #f9fafb; border: 1px solid var(--border); border-radius: 10px; padding: 6px 8px; margin: 6px 0; flex-wrap: wrap; }
+    .cmd code { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 13px; flex: 1 1 auto; word-break: break-word; }
+    .cmd .desc { flex-basis: 100%; color: var(--muted); font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { border: 1px solid var(--border); padding: 6px; text-align: center; }
+    th { background: #f9fafb; }
+    td:first-child, th:first-child { text-align: left; }
+    .tablewrap { overflow-x: auto; }
+    .tip { background: #eff6ff; color: #1e40af; border: 1px solid #bfdbfe; padding: 8px 10px; border-radius: 10px; font-size: 13px; margin: 8px 0; }
+    .warn { background: #fffbeb; color: #92400e; border: 1px solid #fde68a; padding: 8px 10px; border-radius: 10px; font-size: 13px; margin: 8px 0; }
+    .none { text-align: center; color: var(--muted); padding: 20px; }
+    #toast { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; background: var(--green-dark); color: #fff; padding: 10px 14px; border-radius: 10px; font-weight: 600; z-index: 20; }
+    @media (max-width: 600px) { .topbar h1 { font-size: 16px; } }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <h1>📖 คู่มือวิธีใช้ระบบสต็อก</h1>
+      <button id="expandBtn" type="button" class="btn ghost small">เปิดทุกหัวข้อ</button>
+    </div>
+  </header>
+  <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+    <div class="adminnav-inner">
+      <a href="/admin/products">🏷️ สินค้า &amp; รูป</a>
+      <a href="/admin/stock">📦 สต็อก &amp; ประวัติ</a>
+      <a href="/admin/users">👥 ผู้ใช้</a>
+      <a href="/admin/warehouses">🏬 คลังสินค้า</a>
+      <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
+      <a href="/admin/logistics">🚚 จัดส่ง</a>
+      <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
+      <a href="/admin/guide" class="active" aria-current="page">📖 คู่มือ</a>
+      <a href="/liff/scan">📷 สแกน</a>
+    </div>
+  </nav>
+  <main class="page">
+    <input id="guideSearch" class="search" type="search" placeholder="🔎 ค้นหาในคู่มือ เช่น รับเข้า, จอง, สลิป, Render" aria-label="ค้นหาในคู่มือ" />
+    <p class="hint">ใน LINE พิมพ์ <b>คู่มือ</b> หรือ <b>วิธีใช้</b> เพื่อเปิดคู่มือแบบการ์ดเลื่อน · พิมพ์ <b>เมนู</b> เพื่อดูสิทธิ์ของบัญชีคุณ · กดปุ่ม "คัดลอก" แล้วนำไปวางในแชต LINE ได้เลย</p>
+    <div id="sections"></div>
+    <div id="noResult" class="none" hidden>ไม่พบหัวข้อที่ตรงกับคำค้นหา</div>
+  </main>
+  <div id="toast" hidden>คัดลอกแล้ว</div>
+
+  <script>
+    (function () {
+      "use strict";
+      var SECTIONS = [
+        { t: "🚀 เริ่มต้นใช้งาน & เข้าสู่ระบบ", k: "ล็อกอิน login เมนู สิทธิ์ ออกจากระบบ",
+          steps: ["เพิ่มบอทเป็นเพื่อนใน LINE แล้วพิมพ์  ล็อกอิน  เพื่อผูกบัญชี LINE กับบัญชีพนักงาน (ครั้งแรกเท่านั้น)", "พิมพ์  เมนู  เพื่อดูคำสั่งและสิทธิ์ของบัญชีคุณ", "หน้าเว็บแอดมิน: เข้า /admin/products แล้วล็อกอินด้วยชื่อผู้ใช้/รหัสผ่าน"],
+          cmds: [["ล็อกอิน", "ผูกบัญชี LINE"], ["เมนู", "ดูคำสั่งและสิทธิ์ของฉัน"], ["คู่มือ", "เปิดคู่มือนี้ใน LINE"], ["ออกจากระบบ", "ยกเลิกการผูกบัญชี LINE"]] },
+        { t: "🔎 เช็กสต็อก / รายงาน / สรุปประจำวัน", k: "เช็กสต็อก ค้นหา รายงาน สรุปวันนี้ ของใกล้หมด",
+          steps: ["พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า เพื่อดูยอดคงเหลือ/จอง/พร้อมขาย แยกตามคลัง พร้อมรูปสินค้า", "ถ้าพบหลายรายการ ระบบจะแสดงตัวเลือกให้กด"],
+          cmds: [["SKU-001", "เช็กสต็อกด้วยรหัสสินค้า"], ["รายงาน", "รายงานเข้า-ออก (ตามสิทธิ์คลัง)"], ["รายงาน SKU-001", "รายงานเฉพาะสินค้า"], ["สรุปวันนี้", "สรุปสต็อกประจำวัน"], ["ของใกล้หมด", "รายการสินค้าที่ต่ำกว่าจุดแจ้งเตือน"]] },
+        { t: "📥 วิธีรับเข้า / ✂️ ตัดออก / 🧮 ปรับยอด / 🔄 โอนคลัง", k: "รับเข้า ตัดสต็อก ปรับยอด โอนคลัง เลขที่เอกสาร",
+          steps: ["วิธีรับเข้า: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือเช็กสินค้าแล้วกดปุ่ม 📥 รับเข้า ในการ์ดสินค้า", "วิธีตัดออก: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก แล้วพิมพ์จำนวนและเลขที่เอกสารตามที่ระบบถาม", "ตรวจสอบการ์ดยืนยัน แล้วกด ✅ ยืนยัน (ปุ่มมีอายุ 10 นาที)", "โอนคลัง: พิมพ์  โอนย้าย  แล้วทำตามขั้นตอน หรือพิมพ์คำสั่งเต็ม", "ปรับยอดทำได้เฉพาะผู้ดูแลระบบ (admin)"],
+          cmds: [["รับเข้า SKU-001 คลัง1 10 PO-001", "รับเข้า 10 ชิ้น เข้าคลัง 1"], ["ตัด SKU-001 คลัง1 2 DO-001", "ตัดสต็อก 2 ชิ้น"], ["โอน SKU-001 จาก คลัง1 ไป คลัง2 3 TR-001", "โอนระหว่างคลัง"], ["ปรับยอด SKU-001 คลัง1 50 ADJ-001", "ตั้งยอดคงเหลือเป็น 50 (admin)"]],
+          warn: "ระบบจะไม่ยอมให้ตัด/โอนจนติดลบ หรือตัดเกินยอดที่ถูกจองไว้" },
+        { t: "🏷️ จัดการสินค้า / รูปภาพ", k: "สร้างสินค้า แก้สินค้า ลบสินค้า เพิ่มรูป ลบรูป sku",
+          steps: ["สร้างสินค้า: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>  แล้วกดยืนยันในการ์ด", "แก้ไข: พิมพ์  แก้สินค้า <SKU>  หรือกดปุ่ม ✏️ แก้ไข", "เพิ่มรูป: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา (ส่งได้หลายรูป) จากนั้นพิมพ์  เสร็จ", "ลบรูป/ลบสินค้า: มีการถามยืนยันก่อนทุกครั้ง และต้องมีสิทธิ์ที่ผู้ดูแลเปิดให้", "หน้าเว็บ /admin/products อัปโหลดรูปจากมือถือได้ (ต้องตั้งค่า Supabase Storage)"],
+          cmds: [["สร้างสินค้า SKU-100 ก๊อกน้ำรุ่นใหม่", "สร้างสินค้าใหม่"], ["แก้สินค้า SKU-001", "แก้ไขข้อมูลสินค้า"], ["เพิ่มรูป SKU-001", "เริ่มเพิ่มรูป"], ["ลบรูป SKU-001", "ลบรูปสินค้า"], ["ลบสินค้า SKU-001", "ลบ/ปลดรหัสสินค้า"]] },
+        { t: "📷 วิธีสแกนบาร์โค้ด / QR", k: "สแกน บาร์โค้ด qr liff กล้อง",
+          steps: ["เปิดหน้า  /liff/scan  จากเมนูใน LINE หรือแถบเมนูเว็บ", "อนุญาตให้ใช้กล้อง แล้วส่องบาร์โค้ด/QR ของสินค้า", "เมื่อพบสินค้า เลือก รับเข้า / ตัดสต็อก / โอน ตามสิทธิ์ แล้วกรอกจำนวนและเลขที่เอกสาร"] },
+        { t: "📌 วิธีจองโครงการ / ปลดจอง", k: "จอง ปลดจอง โครงการ po qt รายการจอง",
+          steps: ["จอง: พิมพ์  จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]  หรือกดปุ่ม 📌 จองสต็อก ในการ์ดสินค้า", "เลขที่ PO/QT จำเป็นต้องระบุ", "ปลดจองเมื่อยกเลิกหรือส่งของแล้ว: ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT>"],
+          cmds: [["จอง SKU-001 2 คลัง1 PO-001 โครงการบ้านคุณเอ", "จองให้โครงการ"], ["ปลดจอง SKU-001 2 คลัง1 PO-001", "คืนยอดจอง"], ["รายการจอง", "ดูรายการจองที่ยังเปิดอยู่"], ["ดูจอง SKU-001", "ดูการจองของสินค้า"]] },
+        { t: "📤 แชร์สเปก / ใบเสนอราคา", k: "สเปก แชร์ ใบเสนอราคา",
+          steps: ["พิมพ์  สเปก <SKU>  แล้วส่งต่อการ์ดให้ลูกค้าได้ (ไม่แสดงต้นทุน)"],
+          cmds: [["สเปก SKU-001", "การ์ดสเปกสินค้าสำหรับส่งต่อ"], ["แชร์ SKU-001", "เหมือนคำสั่ง สเปก"]] },
+        { t: "🏬 คลังสินค้า / ส่งออก Excel / บันทึกการใช้งาน", k: "คลัง export excel csv audit บันทึก",
+          steps: ["/admin/stock: ดูสต็อก รับเข้า/ปรับยอด/โอน และประวัติ (admin)", "/admin/warehouses: แก้ชื่อคลัง", "/admin/audit: ดูบันทึกการใช้งานทั้งหมด รวมการสแกนเอกสารและเปลี่ยนสิทธิ์", "ปุ่มส่งออก CSV / Excel มีในหน้าสต็อก บันทึกการใช้งาน จัดส่ง และเอกสาร/บัญชี"] },
+        { t: "🚚 วิธีแพ็กและส่งของ", k: "แพ็ก จัดส่ง สร้างส่ง สถานะส่ง แนบรูป pod track",
+          steps: ["สร้างงานส่ง: พิมพ์  สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]  หรือสร้างในหน้า /admin/logistics", "พิมพ์  แพ็ก  เพื่อดูรายการ แล้วกดปุ่มเปลี่ยนสถานะ: เริ่มแพ็ก → แพ็กเสร็จ พร้อมส่ง → เริ่มจัดส่ง → ส่งสำเร็จ", "แนบรูป:  แนบรูปแพ็ก <เลขเอกสาร>  หรือ  แนบรูปส่ง <เลขเอกสาร>  แล้วส่งรูปตามมา", "ส่งลิงก์ติดตาม /track/... ให้ลูกค้า (ลูกค้าไม่เห็นข้อมูลภายใน)", "ต้องมีสิทธิ์ จัดการแพ็ก/จัดส่ง (ค่าเริ่มต้น: admin และพนักงานคลัง)"],
+          cmds: [["แพ็ก", "ดูรายการแพ็ก/จัดส่ง"], ["สร้างส่ง PO-001 โครงการบ้านคุณเอ", "สร้างงานจัดส่ง"], ["สถานะส่ง PO-001", "ดู/อัปเดตสถานะ"], ["แนบรูปแพ็ก PO-001", "แนบรูปแพ็ก"], ["แนบรูปส่ง PO-001", "แนบรูปส่งของ (POD)"]] },
+        { t: "🧾 วิธีสแกนใบเสร็จ / สลิป / PO และสรุปบัญชี", k: "สแกนเอกสาร สลิป ใบเสร็จ บัญชี รายรับ รายจ่าย ocr",
+          steps: ["ใน LINE: พิมพ์  สแกนเอกสาร  (หรือ สแกนสลิป / สแกนใบเสร็จ / ocr) แล้วส่งรูปเอกสารภายใน 10 นาที", "ระบบอ่านข้อมูลด้วย AI แล้วส่ง 'การ์ดตรวจสอบ' กลับมา — ตอนนี้ยังไม่มีการบันทึกใด ๆ", "ตรวจสอบก่อนกดยืนยัน: ประเภทเอกสาร, เลขที่เอกสาร, วันที่ (พ.ศ. ถูกแปลงเป็น ค.ศ. ให้แล้ว), คู่ค้า, รายรับ/รายจ่าย, ยอดก่อนภาษี + VAT = ยอดรวม, SKU ที่จับคู่ (✅ ตรงกัน, ≈ ใกล้เคียง ต้องตรวจ, ❓ ไม่พบ)", "ถ้ามีคำเตือนสีแดง หรือแก้ไขข้อมูล ให้เปิดหน้า /admin/ocr แล้วแก้ก่อนยืนยัน", "กดปุ่ม: 💰 บันทึกรายรับ-รายจ่าย · 📥 รับเข้าสต็อก · ✂️ ตัดสต็อก (เลือกคลัง) · 🚚 สร้างงานจัดส่ง · ❌ ยกเลิก", "กดซ้ำจะไม่บันทึกซ้ำ และรายการที่ยกเลิกแล้วจะยืนยันไม่ได้", "บนเว็บ: /admin/ocr → ถ่ายรูป/เลือกจากคลังรูป หรือกด ✍️ กรอกข้อมูลเอง (ใช้ได้แม้ยังไม่มี AI)"] ,
+          cmds: [["สแกนเอกสาร", "เริ่มโหมดสแกนเอกสาร"], ["สแกนสลิป", "เริ่มสแกน (ระบุว่าเป็นสลิป)"], ["สรุปบัญชี", "สรุปรายรับ-รายจ่ายวันนี้และเดือนนี้"], ["สรุปบัญชี เดือนนี้", "เน้นสรุปเดือนนี้"], ["รายการสแกน", "ดูรายการเอกสารที่สแกนล่าสุด"], ["ยกเลิก", "ออกจากโหมดสแกน"]],
+          warn: "การรับเข้า/ตัดสต็อกจากเอกสาร ต้องมี SKU ที่จับคู่ได้ จำนวนเป็นจำนวนเต็ม เลือกคลัง และมีเลขที่เอกสาร" },
+        { t: "🔑 ตั้งค่า AI (API Key) บน Render", k: "render api key gemini openai environment",
+          steps: ["เปิด Render Dashboard → เลือก service ของบอท → เมนู Environment", "กด Add Environment Variable แล้วใส่  GEMINI_API_KEY  (หรือ  OPENAI_API_KEY ) ด้วยคีย์ของคุณ", "ไม่บังคับ:  OCR_PROVIDER  = auto / gemini / openai ·  GEMINI_MODEL  (ค่าเริ่มต้น gemini-2.5-flash) ·  OPENAI_MODEL  (ค่าเริ่มต้น gpt-4o-mini)", "บันทึกแล้วรอให้ Render deploy ใหม่", "ห้ามส่ง API Key ในแชตหรือใส่ในโค้ด"],
+          tip: "ถ้ายังไม่ได้ใส่คีย์ ระบบจะแจ้งเตือนและยังให้กรอกข้อมูลเอกสารเองที่ /admin/ocr ได้ตามปกติ" },
+        { t: "👥 ผู้ใช้และสิทธิ์ (admin)", k: "ผู้ใช้ สิทธิ์ permission viewer",
+          steps: ["หน้า /admin/users: เพิ่ม/แก้ไข/ปิดใช้งานผู้ใช้ และกดปุ่มสิทธิ์เพื่อเปิด/ปิดได้ทันที", "สิทธิ์ที่มี: แก้สินค้า/รูป · ลบ/ปลดรหัสสินค้า · จัดการแพ็ก/จัดส่ง · จัดการสแกนเอกสาร/บัญชี"] }
+      ];
+      var MATRIX = [
+        ["เช็กสต็อก", "✅", "✅", "✅", "✅"],
+        ["รับเข้า / ตัดสต็อก / โอนคลัง", "✅", "✅ เฉพาะคลังที่ได้รับสิทธิ์", "❌", "❌"],
+        ["ปรับยอด", "✅", "❌", "❌", "❌"],
+        ["แก้สินค้า/รูป", "✅", "✅*", "✅*", "❌*"],
+        ["ลบ/ปลดรหัสสินค้า", "✅", "❌*", "❌*", "❌*"],
+        ["จอง / ปลดจอง", "✅", "✅ คลังที่ได้รับมอบหมาย", "❌", "❌"],
+        ["จัดการแพ็ก/จัดส่ง", "✅", "✅*", "❌*", "❌*"],
+        ["สแกนเอกสาร/บัญชี", "✅", "✅*", "✅*", "❌*"],
+        ["จัดการผู้ใช้ / บันทึกการใช้งาน", "✅", "❌", "❌", "❌"]
+      ];
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined) e.textContent = text; return e; }
+      function copyText(text) {
+        function done() { var t = document.getElementById("toast"); t.hidden = false; setTimeout(function () { t.hidden = true; }, 1500); }
+        if (navigator.clipboard && navigator.clipboard.writeText) { navigator.clipboard.writeText(text).then(done, function () {}); return; }
+        var ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+        try { document.execCommand("copy"); done(); } catch (e) {}
+        ta.remove();
+      }
+      var box = document.getElementById("sections");
+      SECTIONS.forEach(function (s, i) {
+        var d = el("details"); d.dataset.search = (s.t + " " + s.k + " " + (s.steps || []).join(" ") + " " + (s.cmds || []).map(function (c) { return c.join(" "); }).join(" ")).toLowerCase();
+        if (i === 0) d.open = true;
+        d.appendChild(el("summary", "", s.t));
+        var c = el("div", "content");
+        if (s.steps) { var ol = el("ol"); s.steps.forEach(function (x) { ol.appendChild(el("li", "", x)); }); c.appendChild(ol); }
+        (s.cmds || []).forEach(function (cmd) {
+          var row = el("div", "cmd");
+          row.appendChild(el("code", "", cmd[0]));
+          var b = el("button", "btn small", "📋 คัดลอก"); b.type = "button";
+          b.addEventListener("click", function () { copyText(cmd[0]); });
+          row.appendChild(b);
+          row.appendChild(el("span", "desc", cmd[1]));
+          c.appendChild(row);
+        });
+        if (s.tip) c.appendChild(el("div", "tip", "💡 " + s.tip));
+        if (s.warn) c.appendChild(el("div", "warn", "⚠️ " + s.warn));
+        d.appendChild(c); box.appendChild(d);
+      });
+      var dm = el("details"); dm.dataset.search = "ตารางสิทธิ์ ตำแหน่ง admin warehouse sales viewer สิทธิ์";
+      dm.appendChild(el("summary", "", "🔐 ตารางสิทธิ์ตามตำแหน่ง"));
+      var cm = el("div", "content");
+      var wrap = el("div", "tablewrap");
+      var tb = el("table");
+      var hr = el("tr"); ["ความสามารถ", "admin", "พนักงานคลัง", "ฝ่ายขาย", "ผู้ดูข้อมูล"].forEach(function (h) { hr.appendChild(el("th", "", h)); });
+      var th = el("thead"); th.appendChild(hr); tb.appendChild(th);
+      var body = el("tbody");
+      MATRIX.forEach(function (r) { var tr = el("tr"); r.forEach(function (v) { tr.appendChild(el("td", "", v)); }); body.appendChild(tr); });
+      tb.appendChild(body); wrap.appendChild(tb); cm.appendChild(wrap);
+      cm.appendChild(el("p", "hint", "* ผู้ดูแลระบบเปิด/ปิดสิทธิ์รายคนได้ที่หน้า /admin/users"));
+      dm.appendChild(cm); box.appendChild(dm);
+
+      var expanded = false;
+      document.getElementById("expandBtn").addEventListener("click", function () {
+        expanded = !expanded;
+        document.querySelectorAll("#sections details").forEach(function (d) { d.open = expanded; });
+        this.textContent = expanded ? "ปิดทุกหัวข้อ" : "เปิดทุกหัวข้อ";
+      });
+      document.getElementById("guideSearch").addEventListener("input", function () {
+        var q = this.value.trim().toLowerCase(); var shown = 0;
+        document.querySelectorAll("#sections details").forEach(function (d) {
+          var hit = !q || d.dataset.search.indexOf(q) >= 0;
+          d.hidden = !hit; if (hit) shown++;
+          if (q && hit) d.open = true;
+        });
+        document.getElementById("noResult").hidden = shown > 0;
+      });
+    })();
+  </script>
+</body>
+</html>

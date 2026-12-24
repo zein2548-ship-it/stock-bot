@@ -127,3 +127,61 @@ def to_xlsx(sheet_name: str, headers: Sequence[str], rows: Iterable[Sequence[Any
                    "</styleSheet>")
         z.writestr("xl/worksheets/sheet1.xml", sheet)
     return out.getvalue()
+
+
+# ------------------------------------------------------------------ UO-20: OCR scans / accounting entries
+OCR_SCAN_HEADERS = ["รหัสสแกน", "สถานะ", "แหล่งที่มา", "AI", "ประเภทเอกสาร", "เลขที่เอกสาร", "วันที่เอกสาร",
+                    "คู่ค้า/ผู้โอน", "ธนาคาร", "รายรับ/รายจ่าย", "ยอดก่อนภาษี", "VAT", "ยอดรวม", "สกุลเงิน",
+                    "รายการสินค้า", "ความมั่นใจ", "คำเตือน", "การยืนยัน", "ผู้สแกน", "เวลาสแกน (UTC+7)", "ลิงก์รูป"]
+ACCOUNTING_HEADERS = ["รหัสบัญชี", "รหัสสแกน", "ประเภทเอกสาร", "รายรับ/รายจ่าย", "เลขที่เอกสาร", "วันที่เอกสาร",
+                      "คู่ค้า/ผู้โอน", "ธนาคาร", "เลขอ้างอิงธนาคาร", "ยอดก่อนภาษี", "VAT", "ยอดรวม", "สกุลเงิน",
+                      "หมายเหตุ", "ผู้ยืนยัน", "เวลายืนยัน (UTC+7)"]
+
+
+def _bkk_iso_text(v: Any) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    try:
+        dt = datetime.fromisoformat(str(v))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M")
+    except Exception:
+        return "" if v is None else str(v)
+
+
+def export_ocr_scans(scans: Iterable[dict[str, Any]], status_th: dict[str, str], doc_type_th: dict[str, str],
+                     direction_th: dict[str, str]) -> tuple[list[str], list[list[Any]]]:
+    """Rows for CSV / XLSX export of OCR scans (neutralised by to_csv / to_xlsx)."""
+    rows: list[list[Any]] = []
+    for s in scans:
+        ex = s.get("extracted") or {}
+        items = "; ".join(
+            f"{i.get('matched_sku') or i.get('raw_code') or '-'} {i.get('description') or ''} x{i.get('qty') if i.get('qty') is not None else '-'}"
+            for i in (ex.get("line_items") or []) if isinstance(i, dict))
+        confs = ", ".join(sorted((s.get("confirmations") or {}).keys()))
+        rows.append([
+            s.get("scan_id"), status_th.get(s.get("status"), s.get("status")),
+            "LINE" if s.get("source") == "line" else "เว็บ",
+            s.get("provider") or "กรอกเอง/ไม่มี AI",
+            doc_type_th.get(ex.get("doc_type"), ex.get("doc_type")), ex.get("ref_no"), ex.get("doc_date"),
+            ex.get("party_name"), ex.get("bank_name"), direction_th.get(ex.get("direction"), ex.get("direction")),
+            ex.get("subtotal"), ex.get("vat"), ex.get("total"), ex.get("currency"), items,
+            ex.get("confidence"), " | ".join(ex.get("warnings") or []), confs, s.get("created_by"),
+            _bkk_iso_text(s.get("created_at")), s.get("image_url"),
+        ])
+    return list(OCR_SCAN_HEADERS), rows
+
+
+def export_accounting_entries(entries: Iterable[dict[str, Any]], doc_type_th: dict[str, str],
+                             direction_th: dict[str, str]) -> tuple[list[str], list[list[Any]]]:
+    rows: list[list[Any]] = []
+    for e in entries:
+        rows.append([
+            e.get("entry_id"), e.get("scan_id"), doc_type_th.get(e.get("doc_type"), e.get("doc_type")),
+            direction_th.get(e.get("direction"), e.get("direction")), e.get("ref_no"), e.get("doc_date"),
+            e.get("party_name"), e.get("bank_name"), e.get("bank_ref"), e.get("subtotal"), e.get("vat"),
+            e.get("total"), e.get("currency"), e.get("note"), e.get("confirmed_by"),
+            _bkk_iso_text(e.get("confirmed_at")),
+        ])
+    return list(ACCOUNTING_HEADERS), rows

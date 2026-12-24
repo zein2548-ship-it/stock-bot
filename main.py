@@ -20,7 +20,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, storage
+from app import db, exports, flex, ocr, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -261,7 +261,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(403, "บัญชีนี้ถูกปิดใช้งาน")
         _login_perms = await db.get_product_permissions(int(user["id"]), user["role"])
         _login_logi = await db.can_manage_logistics(user)
-        if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi):
+        # UO-20: an explicitly granted OCR permission also allows web login (role defaults alone do not,
+        # so existing login rules for users without product/logistics permission are unchanged).
+        _ocr_perm = await db.get_ocr_permission(int(user["id"]), user["role"])
+        _login_ocr = bool(_ocr_perm["can_manage_ocr"] and _ocr_perm["ocr_overridden"])
+        if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi
+                or _login_ocr):
             if user["role"] == "viewer":
                 raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
@@ -305,7 +310,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if exc.status_code != 403:
                 raise
             user, _adm = await _logistics_me(request)
-            if not user.get("canManageLogistics"):
+            if not user.get("canManageLogistics") and not await db.can_manage_ocr(user):
                 raise
             user = dict(user, **(await db.get_product_permissions(int(user["id"]), user["role"])))
         is_admin = user["role"] == "admin"
@@ -318,6 +323,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "canEditProducts": bool(user.get("can_edit_products")),
              "canDeleteProducts": bool(user.get("can_delete_products")),
              "canManageLogistics": bool(_can_logi),
+             "canManageOcr": bool(await db.can_manage_ocr(user)),
              "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
@@ -338,6 +344,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         rows = await db.list_users_with_warehouses()
         overrides = await db.list_product_permission_overrides()
         logi_overrides = await db.list_logistics_permission_overrides()
+        ocr_overrides = await db.list_ocr_permission_overrides()
         users_out = []
         for r in rows:
             item = _admin_user_summary(r)
@@ -348,6 +355,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["can_manage_logistics"] = True if r["role"] == "admin" else (
                 lov if isinstance(lov, bool) else db.default_logistics_permission(r["role"]))
             item["logisticsPermOverridden"] = isinstance(lov, bool) and r["role"] != "admin"
+            oov = ocr_overrides.get(int(r["id"]))
+            item["can_manage_ocr"] = True if r["role"] == "admin" else (
+                oov if isinstance(oov, bool) else db.default_ocr_permission(r["role"]))
+            item["ocrPermOverridden"] = isinstance(oov, bool) and r["role"] != "admin"
             users_out.append(item)
         return JSONResponse(
             {"ok": True, "me": me["id"], "users": users_out},
@@ -366,17 +377,22 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดสิทธิ์")
         fields_set = payload.model_fields_set
         product_keys = {"can_edit_products", "can_delete_products"} & set(fields_set)
-        if product_keys or "can_manage_logistics" not in fields_set:
+        if product_keys or not ({"can_manage_logistics", "can_manage_ocr"} & set(fields_set)):
             # legacy (UO-15) semantics: an omitted product flag defaults to False
             await db.set_product_permissions(user_id, int(me["id"]), bool(payload.can_edit_products),
                                              bool(payload.can_delete_products))
         if payload.can_manage_logistics is not None:
             await db.set_logistics_permission(user_id, int(me["id"]), bool(payload.can_manage_logistics))
+        if payload.can_manage_ocr is not None:
+            await db.set_ocr_permission(user_id, int(me["id"]), bool(payload.can_manage_ocr))
         perms = await db.get_product_permissions(user_id, target["role"])
         logi = await db.get_logistics_permission(user_id, target["role"])
+        ocrp = await db.get_ocr_permission(user_id, target["role"])
         return JSONResponse({"ok": True, "user": dict(_admin_user_summary(target), **perms, productPermsOverridden=True,
                                                      can_manage_logistics=logi["can_manage_logistics"],
-                                                     logisticsPermOverridden=logi["logistics_overridden"])},
+                                                     logisticsPermOverridden=logi["logistics_overridden"],
+                                                     can_manage_ocr=ocrp["can_manage_ocr"],
+                                                     ocrPermOverridden=ocrp["ocr_overridden"])},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users")
@@ -1458,6 +1474,196 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 headers=PUBLIC_TRACK_HEADERS)
         return JSONResponse({"ok": True, "shipment": _shipment_public_item(state)}, headers=PUBLIC_TRACK_HEADERS)
 
+    # ---------------------------------------------------------- UO-20: OCR / accounting web admin
+    @app.get("/admin/ocr", response_class=HTMLResponse)
+    async def admin_ocr_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-ocr.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=LOGISTICS_PAGE_HEADERS)
+
+    @app.get("/admin/guide", response_class=HTMLResponse)
+    async def admin_guide_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-guide.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/ocr/me")
+    async def admin_ocr_me(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        s: Settings = request.app.state.settings
+        provider = s.effective_ocr_provider
+        return JSONResponse({
+            "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
+                                 "role": user["role"]},
+            "isAdmin": user["role"] == "admin",
+            "canManageOcr": await db.can_manage_ocr(user),
+            "canManageLogistics": await db.can_manage_logistics(user),
+            "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
+            "canStock": user["role"] in ("admin", "warehouse"),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "aiConfigured": bool(provider), "aiProvider": provider or None,
+            "aiNotice": None if provider else ocr.UNCONFIGURED_MSG,
+            "storageUploadEnabled": s.storage_upload_enabled,
+            "docTypes": ocr.DOC_TYPE_TH,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ocr/warehouses")
+    async def ocr_warehouses(request: Request) -> JSONResponse:
+        await require_ocr(request)
+        rows = await db.list_warehouses()
+        return JSONResponse({"ok": True, "warehouses": [{"code": w["code"], "name": w["name"]} for w in rows]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ocr/scan")
+    async def ocr_scan_upload(payload: OcrScanRequest, request: Request) -> JSONResponse:
+        user = await require_ocr(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        hint = (payload.doc_type_hint or "").strip() or None
+        if hint and hint not in ocr.DOC_TYPES:
+            raise _admin_error(400, "ประเภทเอกสารไม่ถูกต้อง")
+        if not payload.data_base64:
+            raise _admin_error(400, "กรุณาเลือกรูปเอกสาร")
+        max_bytes = s.max_upload_bytes
+        if len(payload.data_base64) > (max_bytes * 4) // 3 + 1024:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        data = _decode_base64_image(payload.data_base64)
+        if not data:
+            raise _admin_error(400, "ไม่พบข้อมูลรูป")
+        if len(data) > max_bytes:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        state = await process_ocr_image(s, data, user, "web", hint)
+        return JSONResponse({"ok": True, "scan": _ocr_scan_item(state), "aiConfigured": state.get("ai_configured"),
+                             "notice": state.get("ai_error") if not state.get("ai_configured") else None},
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ocr/manual")
+    async def ocr_manual_entry(payload: OcrManualRequest, request: Request) -> JSONResponse:
+        user = await require_ocr(request)
+        _check_admin_csrf(request)
+        fields = payload.model_dump(exclude_unset=True) if hasattr(payload, "model_dump") else payload.dict(exclude_unset=True)
+        wh = fields.pop("warehouse_code", None)
+        ex = ocr.normalize_extracted({**ocr.empty_extracted(), **fields, "confidence": "high"})
+        ex["warnings"] = [w for w in ex["warnings"] if "ความมั่นใจ" not in w]
+        ex["warnings"] = ["กรอกข้อมูลเอง (ไม่ได้ใช้ AI อ่านเอกสาร)"] + ex["warnings"]
+        await _ocr_match_products(ex)
+        state = await db.create_ocr_scan(ex, user, "web", None, ai_configured=True)
+        if wh:
+            state = await db.update_ocr_scan(state["scan_id"], {"warehouse_code": _ocr_wh(wh)}, user)
+        return JSONResponse({"ok": True, "scan": _ocr_scan_item(state)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ocr/scans")
+    async def ocr_list_scans(request: Request, status: str | None = None, doc_type: str | None = None,
+                             direction: str | None = None, date_from: str | None = None,
+                             date_to: str | None = None, q: str | None = None) -> JSONResponse:
+        await require_ocr(request)
+        if status and status != "all" and status not in db.OCR_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        rows = await db.list_ocr_scans(status, doc_type, direction, _ocr_day(date_from), _ocr_day(date_to),
+                                       (q or "")[:100])
+        counts = {st: 0 for st in db.OCR_STATUSES}
+        for d in await db.list_ocr_scans():
+            if d.get("status") in counts:
+                counts[d["status"]] += 1
+        return JSONResponse({"ok": True, "items": [_ocr_scan_item(d) for d in rows[:500]], "counts": counts},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ocr/scans/{scan_id}")
+    async def ocr_get_scan(scan_id: str, request: Request) -> JSONResponse:
+        await require_ocr(request)
+        state = await db.get_ocr_scan(scan_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบรายการสแกนนี้")
+        return JSONResponse({"ok": True, "scan": _ocr_scan_item(state)}, headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/admin/ocr/scans/{scan_id}")
+    async def ocr_edit_scan(scan_id: str, payload: OcrEditRequest, request: Request) -> JSONResponse:
+        user = await require_ocr(request)
+        _check_admin_csrf(request)
+        state = await db.get_ocr_scan(scan_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบรายการสแกนนี้")
+        fields = payload.model_dump(exclude_unset=True) if hasattr(payload, "model_dump") else payload.dict(exclude_unset=True)
+        changes = await _ocr_edit_changes(state, fields)
+        try:
+            new = await db.update_ocr_scan(state["scan_id"], changes, user, source="web")
+        except db.OcrScanError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "scan": _ocr_scan_item(new)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ocr/scans/{scan_id}/confirm")
+    async def ocr_confirm_scan(scan_id: str, payload: OcrConfirmRequest, request: Request) -> JSONResponse:
+        user = await require_ocr(request)
+        _check_admin_csrf(request)
+        action = (payload.action or "").strip()
+        if action not in ("accounting", "stock_in", "stock_out", "shipment", "cancel"):
+            raise _admin_error(400, "การกระทำไม่ถูกต้อง")
+        state = await db.get_ocr_scan(scan_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบรายการสแกนนี้")
+        fields = payload.model_dump(exclude_unset=True) if hasattr(payload, "model_dump") else payload.dict(exclude_unset=True)
+        fields.pop("action", None)
+        if fields and action != "cancel" and state.get("status") != "cancelled":
+            changes = await _ocr_edit_changes(state, fields)
+            try:
+                state = await db.update_ocr_scan(state["scan_id"], changes, user, source="web")
+            except db.OcrScanError as exc:
+                raise _admin_error(exc.status, exc.message) from exc
+        res = await confirm_ocr_action(state["scan_id"], action, user, "web", None,
+                                       warehouse_code=payload.warehouse_code)
+        code = 200 if res.get("ok") else int(res.get("status") or 400)
+        return JSONResponse({**res, "scan": _ocr_scan_item(res["scan"]) if res.get("scan") else None},
+                            status_code=code, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ocr/summary")
+    async def ocr_summary(request: Request, date: str | None = None, month: str | None = None) -> JSONResponse:
+        await require_ocr(request)
+        today = await db.accounting_summary("today")
+        mon = await db.accounting_summary("month")
+        out: dict[str, Any] = {"ok": True, "today": today, "month": mon, "timezone": "Asia/Bangkok (UTC+7)"}
+        if date:
+            d = _ocr_day(date)
+            if not d:
+                raise _admin_error(400, "รูปแบบวันที่ไม่ถูกต้อง (YYYY-MM-DD)")
+            out["day"] = await db.accounting_summary("day", d)
+        if month:
+            if not re.fullmatch(r"\d{4}-\d{2}", month or ""):
+                raise _admin_error(400, "รูปแบบเดือนไม่ถูกต้อง (YYYY-MM)")
+            out["month_of"] = await db.accounting_summary("month_of", month)
+        entries = await db.list_accounting_entries()
+        entries.sort(key=lambda e: e.get("_log_id", 0), reverse=True)
+        out["recent"] = [_accounting_item(e) for e in entries[:20]]
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ocr/accounting")
+    async def ocr_accounting_list(request: Request, direction: str | None = None, doc_type: str | None = None,
+                                  date_from: str | None = None, date_to: str | None = None) -> JSONResponse:
+        await require_ocr(request)
+        entries = _filter_entries(await db.list_accounting_entries(), direction, doc_type, _ocr_day(date_from),
+                                  _ocr_day(date_to))
+        return JSONResponse({"ok": True, "items": [_accounting_item(e) for e in entries[:1000]],
+                             "summary": db.summarize_entries(entries)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/ocr")
+    async def export_ocr(request: Request, format: str | None = "csv", status: str | None = None,
+                         doc_type: str | None = None, direction: str | None = None,
+                         date_from: str | None = None, date_to: str | None = None) -> Any:
+        await require_ocr(request)
+        rows = await db.list_ocr_scans(status, doc_type, direction, _ocr_day(date_from), _ocr_day(date_to))
+        headers, out = exports.export_ocr_scans(rows, db.OCR_STATUS_TH, ocr.DOC_TYPE_TH, ocr.DIRECTION_TH)
+        return _export_response(format, "ocr-scans", "รายการสแกน", headers, out)
+
+    @app.get("/api/admin/export/accounting")
+    async def export_accounting(request: Request, format: str | None = "csv", direction: str | None = None,
+                                doc_type: str | None = None, date_from: str | None = None,
+                                date_to: str | None = None) -> Any:
+        await require_ocr(request)
+        entries = _filter_entries(await db.list_accounting_entries(), direction, doc_type, _ocr_day(date_from),
+                                  _ocr_day(date_to))
+        headers, out = exports.export_accounting_entries(entries, ocr.DOC_TYPE_TH, ocr.DIRECTION_TH)
+        return _export_response(format, "accounting", "รายรับ-รายจ่าย", headers, out)
+
+
     return app
 
 
@@ -1974,6 +2180,13 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
             logi_pending = None
         if logi_pending:
             return await handle_logistics_image(logi_pending, message, user, line_user_id, s, line)
+        try:
+            ocr_pending = await db.get_pending_ocr(line_user_id, user["id"])
+        except Exception:
+            log.exception("pending ocr lookup failed")
+            ocr_pending = None
+        if ocr_pending:
+            return await handle_ocr_image(ocr_pending, message, user, line_user_id, s, line)
     if not await _can_edit_products(user):
         await _log("[image]", user, line_user_id, None, "photo_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
@@ -2345,6 +2558,15 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "summary":
         return await summary_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "guide":
+        return await guide_messages(text, user, line_user_id, s)
+    if cmd.kind == "ocr_start":
+        return await ocr_start_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "accounting_summary":
+        return await accounting_summary_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "ocr_list":
+        return await ocr_list_messages(text, user, line_user_id, s)
+
     if cmd.kind == "logi_list":
         return await logistics_list_messages(text, user, line_user_id, s)
     if cmd.kind == "logi_create":
@@ -2408,6 +2630,16 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
             await db.clear_pending_logistics_photo(user["id"], line_user_id)
             await _log(text, user, line_user_id, None, "logi_photo_cleared_cmd")
             return [flex.text_message(f"✅ จบการแนบรูปสำหรับ {logi_pending['shipment_id']} แล้วครับ")]
+        ocr_pending = None
+        if line_user_id:
+            try:
+                ocr_pending = await db.get_pending_ocr(line_user_id, user["id"])
+            except Exception:
+                log.exception("pending ocr lookup failed")
+        if ocr_pending:
+            await db.clear_pending_ocr(user["id"], line_user_id)
+            await _log(text, user, line_user_id, None, "ocr_pending_cleared_cmd")
+            return [flex.text_message("✅ ออกจากโหมดสแกนเอกสารแล้วครับ")]
         pending = await db.get_pending_photo(line_user_id, user["id"]) if line_user_id else None
         if pending:
             await db.clear_pending_photo(user["id"], line_user_id)
@@ -2526,6 +2758,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_reserve_postback(pact, params, user, line_user_id, s)
     if pact in LOGI_ACTS:
         return await handle_logistics_postback(pact, params, user, line_user_id, s)
+    if pact in OCR_ACTS:
+        return await handle_ocr_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -2631,6 +2865,7 @@ class AdminProductPermRequest(BaseModel):
     can_edit_products: bool | None = None
     can_delete_products: bool | None = None
     can_manage_logistics: bool | None = None
+    can_manage_ocr: bool | None = None
 
 
 class AdminActiveRequest(BaseModel):
@@ -3156,11 +3391,17 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         cannot.append("จัดการแพ็ก/จัดส่ง (สร้าง/เปลี่ยนสถานะ/แนบรูป) — ผู้ดูแลระบบต้องเปิดสิทธิ์ให้")
 
+    if await db.can_manage_ocr(user):
+        can.append("สแกนใบเสร็จ/สลิป/PO: พิมพ์  สแกนเอกสาร  แล้วส่งรูป · สรุปบัญชี: พิมพ์  สรุปบัญชี  · หน้าเว็บ /admin/ocr")
+    can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
     if role == "admin" or (role == "warehouse" and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
+    buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
+    if await db.can_manage_ocr(user):
+        buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
     can.append("สแกนบาร์โค้ด/QR ด้วยกล้องมือถือ: กดปุ่ม  📷 สแกนบาร์โค้ด/QR  ด้านล่าง")
     scan_url = _scan_page_url()
     uri_buttons = [("📷 สแกนบาร์โค้ด/QR", scan_url)] if scan_url else []
@@ -4131,6 +4372,12 @@ AUDIT_ACTION_LABELS = {
     "SHIPMENT_CREATE": "🚚 สร้างรายการจัดส่ง",
     "SHIPMENT_STATUS": "🚚 อัปเดตสถานะจัดส่ง",
     "SHIPMENT_PHOTO": "📸 รูปแพ็ก/ส่งของ",
+    "OCR_SCAN": "🧾 สแกน/กรอกเอกสาร",
+    "OCR_EDIT": "✏️ แก้ไขข้อมูลเอกสารสแกน",
+    "OCR_CONFIRM_ACCOUNTING": "💰 ยืนยันบันทึกรายรับ-รายจ่าย",
+    "OCR_CONFIRM_STOCK": "📦 ยืนยันรับเข้า/ตัดสต็อกจากเอกสาร",
+    "OCR_CONFIRM_SHIPMENT": "🚚 สร้างงานจัดส่งจากเอกสาร",
+    "OCR_CANCEL": "❌ ยกเลิกรายการสแกน",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -4330,6 +4577,52 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
             details = "จัดการแพ็ก/จัดส่ง: " + ("ได้" if d.get("can_manage_logistics") else "ไม่ได้")
             if tgt:
                 details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.OCR_PERM_EVENT:
+            action = "PERMISSION_CHANGE"
+            d = data or {}
+            tgt = users.get(int(d.get("target_user_id") or 0)) if str(d.get("target_user_id") or "").isdigit() else None
+            target = (tgt["username"] if tgt else f"user#{d.get('target_user_id')}")
+            sku = None
+            details = "จัดการสแกนเอกสาร/บัญชี: " + ("ได้" if d.get("can_manage_ocr") else "ไม่ได้")
+            if tgt:
+                details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.OCR_SCAN_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "scan"
+            sid = str(d.get("scan_id") or "-")
+            ex = d.get("extracted") or {}
+            target = sid
+            sku = None
+            ref_txt = f" · เอกสาร {ex.get('ref_no')}" if ex.get("ref_no") else ""
+            via = " · ผ่าน LINE" if d.get("source") == "line" else ""
+            if ev == "scan":
+                action = "OCR_SCAN"
+                details = (f"สแกนเอกสาร {sid} · {ocr.DOC_TYPE_TH.get(ex.get('doc_type'), ex.get('doc_type'))}{ref_txt}"
+                           f" · รอตรวจสอบ" + via + ("" if d.get("provider") else " · ไม่ได้ใช้ AI"))
+            elif ev == "edit":
+                action = "OCR_EDIT"
+                details = f"แก้ไขข้อมูลเอกสาร {sid}{ref_txt}"
+            elif ev == "cancel":
+                action = "OCR_CANCEL"
+                details = f"ยกเลิกรายการสแกน {sid}{ref_txt}"
+            elif ev == "confirm_accounting":
+                action = "OCR_CONFIRM_ACCOUNTING"
+                c = (d.get("confirmations") or {}).get("accounting") or {}
+                details = (f"ยืนยันบันทึก{ocr.DIRECTION_TH.get(ex.get('direction'), '')} {c.get('entry_id') or ''} "
+                           f"จาก {sid}{ref_txt} · ยอด {ex.get('total')}")
+            elif ev in ("confirm_stock_in", "confirm_stock_out"):
+                action = "OCR_CONFIRM_STOCK"
+                c = (d.get("confirmations") or {}).get(ev.replace("confirm_", "")) or {}
+                items = ", ".join(f"{i.get('sku')} x{i.get('qty')}" for i in (c.get("items") or []))
+                details = (f"ยืนยัน{'รับเข้า' if ev.endswith('in') else 'ตัด'}สต็อกจาก {sid}{ref_txt} · คลัง "
+                           f"{c.get('warehouse_code') or '-'} · {items}")
+            elif ev == "confirm_shipment":
+                action = "OCR_CONFIRM_SHIPMENT"
+                c = (d.get("confirmations") or {}).get("shipment") or {}
+                details = f"สร้างงานจัดส่ง {c.get('shipment_id') or ''} จาก {sid}{ref_txt}"
+            else:
+                action = "OCR_SCAN"
+                details = f"เอกสาร {sid}"
         elif rt == db.SHIPMENT_EVENT:
             d = data or {}
             ev = d.get("last_event") or "update"
@@ -5328,6 +5621,519 @@ async def require_logistics(request: Request) -> dict[str, Any]:
         raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
     return user
 
+
+
+# ------------------------------------------------------------------ UO-20: OCR / accounting / guide helpers
+OCR_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์จัดการสแกนเอกสาร/บัญชี (ติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์)"
+OCR_TTL_SECONDS = 600
+OCR_ACTS = ("oca", "oci", "oco", "ocs", "ocx", "ocw")
+OCR_ACT_ACTION = {"oca": "accounting", "oci": "stock_in", "oco": "stock_out", "ocs": "shipment", "ocx": "cancel"}
+OCR_ACTION_STATUS = {"accounting": "confirmed_accounting", "stock_in": "confirmed_stock_in",
+                     "stock_out": "confirmed_stock_out", "shipment": "confirmed_shipment"}
+OCR_ACTION_TH = {"accounting": "บันทึกรายรับ-รายจ่าย", "stock_in": "รับเข้าสต็อก", "stock_out": "ตัดสต็อก",
+                 "shipment": "สร้างงานจัดส่ง", "cancel": "ยกเลิก"}
+_OCR_EDIT_KEYS = ("doc_type", "ref_no", "doc_date", "party_name", "bank_name", "bank_ref", "direction", "line_items",
+                  "subtotal", "vat", "total", "currency", "notes")
+
+
+class OcrScanRequest(BaseModel):
+    data_base64: str | None = None
+    doc_type_hint: str | None = Field(default=None, max_length=30)
+
+
+class OcrManualRequest(BaseModel):
+    doc_type: str | None = Field(default=None, max_length=30)
+    ref_no: str | None = Field(default=None, max_length=100)
+    doc_date: str | None = Field(default=None, max_length=40)
+    party_name: str | None = Field(default=None, max_length=300)
+    bank_name: str | None = Field(default=None, max_length=150)
+    bank_ref: str | None = Field(default=None, max_length=150)
+    direction: str | None = Field(default=None, max_length=20)
+    line_items: list[dict[str, Any]] | None = Field(default=None, max_length=50)
+    subtotal: Any = None
+    vat: Any = None
+    total: Any = None
+    currency: str | None = Field(default=None, max_length=10)
+    notes: str | None = Field(default=None, max_length=1000)
+    warehouse_code: str | None = Field(default=None, max_length=32)
+
+
+class OcrEditRequest(OcrManualRequest):
+    pass
+
+
+class OcrConfirmRequest(OcrManualRequest):
+    action: str | None = Field(default=None, max_length=20)
+
+
+async def require_ocr(request: Request) -> dict[str, Any]:
+    user = await _logistics_session_user(request)
+    if not await db.can_manage_ocr(user):
+        raise _admin_error(403, OCR_FORBIDDEN_MSG)
+    return user
+
+
+def _ocr_day(v: str | None) -> str | None:
+    s = (v or "").strip()
+    if not s:
+        return None
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise _admin_error(400, "รูปแบบวันที่ไม่ถูกต้อง (YYYY-MM-DD)")
+    return s
+
+
+def _ocr_wh(v: Any) -> str | None:
+    s = str(v or "").strip()
+    if not s:
+        return None
+    from app.parser import normalize_warehouse
+
+    return (normalize_warehouse(s) or s.upper())[:32]
+
+
+def _ocr_scan_item(d: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in d.items() if not k.startswith("_") and k != "image_path"}
+    st = d.get("status") or "pending_review"
+    out["status_label"] = db.OCR_STATUS_TH.get(st, st)
+    ex = d.get("extracted") or {}
+    out["doc_type_label"] = ocr.DOC_TYPE_TH.get(ex.get("doc_type"), ex.get("doc_type"))
+    out["direction_label"] = ocr.DIRECTION_TH.get(ex.get("direction"), ex.get("direction"))
+    out["history"] = list(d.get("history") or [])[-20:]
+    return out
+
+
+def _accounting_item(e: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v for k, v in e.items() if not k.startswith("_")}
+    out["acct_date"] = db.entry_bkk_date(e)
+    out["doc_type_label"] = ocr.DOC_TYPE_TH.get(e.get("doc_type"), e.get("doc_type"))
+    out["direction_label"] = ocr.DIRECTION_TH.get(e.get("direction"), e.get("direction"))
+    return out
+
+
+def _filter_entries(entries: list[dict[str, Any]], direction: str | None, doc_type: str | None,
+                    date_from: str | None, date_to: str | None) -> list[dict[str, Any]]:
+    rows = list(entries)
+    if direction and direction != "all":
+        rows = [e for e in rows if e.get("direction") == direction]
+    if doc_type and doc_type != "all":
+        rows = [e for e in rows if e.get("doc_type") == doc_type]
+    if date_from:
+        rows = [e for e in rows if db.entry_bkk_date(e) >= date_from]
+    if date_to:
+        rows = [e for e in rows if db.entry_bkk_date(e) and db.entry_bkk_date(e) <= date_to]
+    rows.sort(key=lambda e: (db.entry_bkk_date(e), e.get("_log_id", 0)), reverse=True)
+    return rows
+
+
+async def _ocr_match_products(ex: dict[str, Any]) -> None:
+    try:
+        products = await db.list_products_for_matching()
+    except Exception:
+        log.exception("ocr product matching failed")
+        return
+    warns = ocr.match_line_items(ex.get("line_items") or [], products)
+    ex["warnings"] = list(ex.get("warnings") or []) + warns
+
+
+async def _ocr_edit_changes(state: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
+    """Validate manual edits and return db.update_ocr_scan changes. Keeps SKU matches consistent."""
+    cur = dict(state.get("extracted") or {})
+    merged = dict(cur)
+    manual_match: dict[int, str | None] = {}
+    for k in _OCR_EDIT_KEYS:
+        if k in fields:
+            merged[k] = fields[k]
+    if "doc_type" in fields and fields["doc_type"] and fields["doc_type"] not in ocr.DOC_TYPES:
+        raise _admin_error(400, "ประเภทเอกสารไม่ถูกต้อง")
+    if "direction" in fields and fields["direction"] and fields["direction"] not in ocr.DIRECTIONS:
+        raise _admin_error(400, "ประเภทรายรับ/รายจ่ายไม่ถูกต้อง")
+    if "doc_date" in fields and fields["doc_date"]:
+        if not ocr.normalize_date(fields["doc_date"]):
+            raise _admin_error(400, "รูปแบบวันที่เอกสารไม่ถูกต้อง")
+    if isinstance(fields.get("line_items"), list):
+        for idx, it in enumerate(fields["line_items"]):
+            if isinstance(it, dict) and "matched_sku" in it:
+                manual_match[idx] = (str(it.get("matched_sku") or "").strip() or None)
+    new_ex = ocr.normalize_extracted(merged)
+    # keep AI-origin warnings unrelated to consistency (e.g. manual note) minimal: recompute matches
+    products = await db.list_products_for_matching()
+    by_sku = {str(p["sku"]).upper(): p for p in products if p.get("is_active", True)}
+    items = new_ex.get("line_items") or []
+    ocr.match_line_items(items, products)
+    for idx, sku in manual_match.items():
+        if idx >= len(items):
+            continue
+        if sku is None:
+            items[idx]["matched_sku"], items[idx]["matched_product_id"], items[idx]["match_type"] = None, None, None
+        else:
+            p = by_sku.get(sku.upper())
+            if not p:
+                raise _admin_error(400, f"ไม่พบรหัสสินค้า {sku} ในระบบ")
+            items[idx]["matched_sku"], items[idx]["matched_product_id"], items[idx]["match_type"] = p["sku"], int(p["id"]), "manual"
+    if isinstance(cur.get("warnings"), list) and any("กรอกข้อมูลเอง" in str(w) for w in cur["warnings"]):
+        new_ex["warnings"] = ["กรอกข้อมูลเอง (ไม่ได้ใช้ AI อ่านเอกสาร)"] + new_ex["warnings"]
+    new_ex["warnings"] = list(new_ex["warnings"]) + [
+        f"รายการ '{i.get('description')}': จับคู่กับ {i['matched_sku']} ด้วยตนเอง" if i.get("match_type") == "manual" else ""
+        for i in items if i.get("match_type") == "manual"]
+    new_ex["warnings"] = [w for w in new_ex["warnings"] if w]
+    # unmatched warnings for items that remain unmatched
+    for i in items:
+        if not i.get("matched_sku"):
+            new_ex["warnings"].append(f"ไม่พบสินค้าในระบบที่ตรงกับ '{i.get('raw_code') or i.get('description')}' (ยังไม่จับคู่ SKU)")
+    changes: dict[str, Any] = {"extracted": new_ex}
+    if "warehouse_code" in fields:
+        changes["warehouse_code"] = _ocr_wh(fields.get("warehouse_code"))
+    return changes
+
+
+async def process_ocr_image(s: Settings, data: bytes, user: dict[str, Any], source: str,
+                            doc_type_hint: str | None = None, line_user_id: str | None = None) -> dict[str, Any]:
+    """Upload (if storage configured), run AI OCR, store pending_review scan. Never posts anything."""
+    scan_id = await db.allocate_scan_id()
+    image_url = image_path = None
+    upload_note = None
+    if s.storage_upload_enabled:
+        try:
+            image_url, image_path = await storage.upload_ocr_image(s, scan_id, data)
+        except storage.StorageError as exc:
+            upload_note = exc.message
+    else:
+        upload_note = "ไม่ได้เก็บรูปต้นฉบับ (ยังไม่ได้ตั้งค่า Supabase Storage)"
+    res = await ocr.analyze_image(s, data, doc_type_hint=doc_type_hint)
+    ex = res["extracted"]
+    await _ocr_match_products(ex)
+    if upload_note and not image_url:
+        ex["warnings"] = list(ex.get("warnings") or []) + [upload_note]
+    return await db.create_ocr_scan(ex, user, source, res.get("provider"), image_url, image_path, line_user_id,
+                                    scan_id=scan_id, ai_configured=bool(res.get("configured")),
+                                    ai_error=res.get("error"))
+
+
+def _ocr_int_qty(v: Any) -> int | None:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f <= 0 or not float(f).is_integer() or f > 1_000_000:
+        return None
+    return int(f)
+
+
+async def confirm_ocr_action(scan_id: str, action: str, user: dict[str, Any], source: str,
+                             line_user_id: str | None = None, warehouse_code: str | None = None) -> dict[str, Any]:
+    """Human-confirmed posting. Returns {ok, message, status?, scan, already?, ...}."""
+    sid = (scan_id or "").strip().upper()
+    if not await db.can_manage_ocr(user):
+        return {"ok": False, "status": 403, "message": OCR_FORBIDDEN_MSG, "scan": await db.get_ocr_scan(sid)}
+    state = await db.get_ocr_scan(sid)
+    if state is None:
+        return {"ok": False, "status": 404, "message": "ไม่พบรายการสแกนนี้", "scan": None}
+
+    if action == "cancel":
+        try:
+            new, changed = await db.cancel_ocr_scan(sid, user, source, line_user_id)
+        except db.OcrScanError as exc:
+            return {"ok": False, "status": exc.status, "message": exc.message, "scan": await db.get_ocr_scan(sid)}
+        return {"ok": True, "already": not changed, "scan": new,
+                "message": f"ยกเลิกรายการสแกน {sid} แล้ว ไม่มีการบันทึกใด ๆ" if changed
+                else f"รายการสแกน {sid} ถูกยกเลิกไปแล้ว"}
+
+    try:
+        state = await db.claim_ocr_action(sid, action)
+    except db.OcrScanError as exc:
+        cur = await db.get_ocr_scan(sid)
+        if exc.message == "ALREADY":
+            prev = ((cur or {}).get("confirmations") or {}).get(action) or {}
+            ref = prev.get("entry_id") or prev.get("shipment_id") or ""
+            return {"ok": True, "already": True, "scan": cur,
+                    "message": f"รายการสแกน {sid} ถูกยืนยัน '{OCR_ACTION_TH.get(action, action)}' ไปแล้ว"
+                               + (f" ({ref})" if ref else "") + " จึงไม่บันทึกซ้ำ"}
+        if exc.message == "ALREADY_STOCK":
+            return {"ok": False, "status": 409, "already": True, "scan": cur,
+                    "message": f"รายการสแกน {sid} ถูกยืนยันรับเข้า/ตัดสต็อกไปแล้ว จึงไม่บันทึกซ้ำ"}
+        return {"ok": False, "status": exc.status, "message": exc.message, "scan": cur}
+
+    ex = state.get("extracted") or {}
+    if action == "accounting":
+        direction = ex.get("direction")
+        if direction not in ("income", "expense"):
+            return {"ok": False, "status": 400, "scan": state,
+                    "message": "กรุณาเลือกประเภท รายรับ หรือ รายจ่าย ก่อนบันทึกบัญชี (แก้ไขได้ที่หน้าเว็บ /admin/ocr)"}
+        total = ex.get("total")
+        if total is None:
+            total = ex.get("subtotal")
+        if total is None or float(total) < 0:
+            return {"ok": False, "status": 400, "scan": state,
+                    "message": "ไม่พบยอดรวมของเอกสาร กรุณากรอกยอดรวมก่อนบันทึกบัญชี (แก้ไขได้ที่หน้าเว็บ /admin/ocr)"}
+        fields = {k: ex.get(k) for k in ("doc_type", "ref_no", "doc_date", "party_name", "bank_name", "bank_ref",
+                                         "subtotal", "vat", "currency")}
+        fields.update({"direction": direction, "total": float(total), "note": ex.get("notes"),
+                       "currency": ex.get("currency") or "THB"})
+        entry, created = await db.create_accounting_entry(sid, fields, user, source, line_user_id)
+        new, _rec = await db.record_ocr_confirmation(sid, "accounting", "confirmed_accounting",
+                                                     {"entry_id": entry["entry_id"]}, user, source, line_user_id)
+        label = ocr.DIRECTION_TH.get(direction, direction)
+        return {"ok": True, "already": not created, "entry": _accounting_item(entry), "scan": new,
+                "message": (f"บันทึก{label} {entry['entry_id']} จำนวน {float(total):,.2f} {fields['currency']} แล้ว"
+                            if created else f"รายการสแกน {sid} ถูกบันทึกบัญชีไปแล้ว ({entry['entry_id']}) จึงไม่บันทึกซ้ำ")}
+
+    if action in ("stock_in", "stock_out"):
+        if user.get("role") not in ("admin", "warehouse"):
+            return {"ok": False, "status": 403, "scan": state,
+                    "message": "การรับเข้า/ตัดสต็อกทำได้เฉพาะผู้ดูแลระบบและพนักงานคลัง"}
+        wh = _ocr_wh(warehouse_code) or state.get("warehouse_code")
+        if not wh:
+            return {"ok": False, "status": 400, "need_warehouse": True, "scan": state,
+                    "message": "กรุณาเลือกคลังก่อนยืนยันรับเข้า/ตัดสต็อก"}
+        ref = (ex.get("ref_no") or "").strip()
+        ref_ok, ref_err = validate_ref_no(ref) if ref else (None, "กรุณาระบุเลขที่เอกสาร")
+        if not ref_ok:
+            return {"ok": False, "status": 400, "scan": state,
+                    "message": "ต้องมีเลขที่เอกสารที่ถูกต้องก่อนรับเข้า/ตัดสต็อก: " + (ref_err or "")
+                               + " (แก้ไขได้ที่หน้าเว็บ /admin/ocr)"}
+        merged: dict[str, int] = {}
+        skipped: list[str] = []
+        for it in ex.get("line_items") or []:
+            sku = it.get("matched_sku")
+            qty = _ocr_int_qty(it.get("qty"))
+            if sku and qty:
+                merged[sku] = merged.get(sku, 0) + qty  # same SKU on several lines -> one movement
+            else:
+                skipped.append(str(it.get("description") or it.get("raw_code") or "-"))
+        lines: list[tuple[str, int]] = list(merged.items())
+        if not lines:
+            return {"ok": False, "status": 400, "scan": state,
+                    "message": "ไม่มีรายการสินค้าที่จับคู่ SKU และมีจำนวนเป็นจำนวนเต็มมากกว่า 0 "
+                               "กรุณาจับคู่ SKU/แก้จำนวนที่หน้าเว็บ /admin/ocr"}
+        done, failed = [], []
+        for sku, qty in lines:
+            key = f"ocr-{sid}-{action}-{sku}-{wh}"[:128]
+            note = f"จากเอกสารสแกน {sid}"
+            if action == "stock_in":
+                r = await db.receive_stock(int(user["id"]), sku, wh, qty, ref_ok, note, key)
+            else:
+                r = await db.deduct_stock(int(user["id"]), sku, wh, qty, ref_ok, note, key)
+            if r.get("success"):
+                done.append({"sku": sku, "qty": qty, "on_hand_after": r.get("on_hand_after"),
+                             "available_after": r.get("available_after")})
+            else:
+                failed.append({"sku": sku, "qty": qty, "message": r.get("message")})
+        verb = "รับเข้า" if action == "stock_in" else "ตัด"
+        if not done:
+            return {"ok": False, "status": 400, "scan": state, "failed": failed,
+                    "message": f"{verb}สต็อกไม่สำเร็จ: " + "; ".join(f"{f['sku']}: {f['message']}" for f in failed)}
+        new, _rec = await db.record_ocr_confirmation(
+            sid, action, OCR_ACTION_STATUS[action],
+            {"warehouse_code": wh, "ref_no": ref_ok, "items": done, "failed": failed}, user, source, line_user_id)
+        msg = f"{verb}สต็อกจาก {sid} ที่คลัง {wh} (เอกสาร {ref_ok}) แล้ว: " + ", ".join(
+            f"{d['sku']} x{d['qty']}" for d in done)
+        if failed:
+            msg += " · ไม่สำเร็จ: " + "; ".join(f"{f['sku']}: {f['message']}" for f in failed)
+        if skipped:
+            msg += f" · ข้าม {len(skipped)} รายการที่ยังไม่จับคู่ SKU/จำนวนไม่ถูกต้อง"
+        return {"ok": True, "scan": new, "done": done, "failed": failed, "message": msg}
+
+    if action == "shipment":
+        if not await db.can_manage_logistics(user):
+            return {"ok": False, "status": 403, "scan": state,
+                    "message": "บัญชีของคุณไม่มีสิทธิ์จัดการแพ็ก/จัดส่ง จึงสร้างงานจัดส่งไม่ได้"}
+        ref = (ex.get("ref_no") or "").strip() or sid
+        items = "; ".join(f"{i.get('matched_sku') or i.get('description') or '-'} x"
+                          f"{'' if i.get('qty') is None else i.get('qty')}" for i in (ex.get("line_items") or []))[:1000]
+        sh, created = await db.create_shipment(
+            {"ref_no": ref[:64], "customer_name": ex.get("party_name"), "items_summary": items or None,
+             "note": f"สร้างจากเอกสารสแกน {sid}"}, user, source=source, line_user_id=line_user_id, dedupe_ref=True)
+        new, _rec = await db.record_ocr_confirmation(sid, "shipment", "confirmed_shipment",
+                                                     {"shipment_id": sh["shipment_id"]}, user, source, line_user_id)
+        return {"ok": True, "already": not created, "shipment_id": sh["shipment_id"], "scan": new,
+                "message": (f"สร้างงานจัดส่ง {sh['shipment_id']} (เอกสาร {ref}) แล้ว"
+                            if created else f"มีงานจัดส่ง {sh['shipment_id']} ของเอกสาร {ref} อยู่แล้ว จึงใช้รายการเดิม")}
+
+    return {"ok": False, "status": 400, "message": "การกระทำไม่ถูกต้อง", "scan": state}
+
+
+# ---------------------------- UO-20 LINE
+def _ocr_sig(secret: str, *parts: Any) -> str:
+    msg = "uo20-ocr:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def ocr_postback(secret: str, act: str, user_id: int, scan_id: str, wh: str = "", now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + OCR_TTL_SECONDS
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp, "i": scan_id}
+    if wh:
+        fields["w"] = wh
+    fields["s"] = _ocr_sig(secret, act, int(user_id), exp, scan_id, wh)
+    return urlencode(fields)
+
+
+def _web_url(s: Settings, path: str) -> str | None:
+    base = (s.public_base_url or "").rstrip("/")
+    return base + path if base.startswith("https://") else None
+
+
+async def ocr_review_messages(scan: dict[str, Any], user: dict[str, Any], s: Settings,
+                              headline: str | None = None) -> list[dict[str, Any]]:
+    sid = scan["scan_id"]
+    secret = s.action_signing_secret
+    buttons: list[dict[str, Any] | None] = []
+    status = scan.get("status")
+    confs = scan.get("confirmations") or {}
+    if status != "cancelled" and await db.can_manage_ocr(user):
+        if "accounting" not in confs:
+            buttons.append(flex._ocr_btn("💰 บันทึกรายรับ-รายจ่าย", data=ocr_postback(secret, "oca", user["id"], sid),
+                                         style="primary", color=BRAND_GREEN))
+        if user.get("role") in ("admin", "warehouse") and not ({"stock_in", "stock_out"} & set(confs)):
+            buttons.append(flex._ocr_btn("📥 รับเข้าสต็อก", data=ocr_postback(secret, "oci", user["id"], sid)))
+            buttons.append(flex._ocr_btn("✂️ ตัดสต็อก", data=ocr_postback(secret, "oco", user["id"], sid)))
+        if "shipment" not in confs and await db.can_manage_logistics(user):
+            buttons.append(flex._ocr_btn("🚚 สร้างงานจัดส่ง", data=ocr_postback(secret, "ocs", user["id"], sid)))
+        if not confs:
+            buttons.append(flex._ocr_btn("❌ ยกเลิก", data=ocr_postback(secret, "ocx", user["id"], sid)))
+    buttons.append(flex._ocr_btn("✏️ แก้ไขบนเว็บ", uri=_web_url(s, "/admin/ocr")))
+    return [flex.ocr_review_card(scan, [b for b in buttons if b], headline)]
+
+
+BRAND_GREEN = "#06C755"
+
+
+async def ocr_start_messages(cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None,
+                             s: Settings) -> list[dict[str, Any]]:
+    if not await db.can_manage_ocr(user):
+        await _log(text, user, line_user_id, None, "ocr_forbidden")
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    if not line_user_id:
+        return [flex.text_message("กรุณาใช้คำสั่งนี้ในแชตส่วนตัวกับบอท")]
+    await db.start_pending_ocr(int(user["id"]), line_user_id, cmd.query or None)
+    try:
+        # a newer OCR request supersedes an older logistics photo request (otherwise its image would be attached there)
+        if await db.get_pending_logistics_photo(line_user_id, user["id"]):
+            await db.clear_pending_logistics_photo(int(user["id"]), line_user_id)
+    except Exception:
+        log.exception("clearing logistics photo pending before ocr failed")
+    await _log(text, user, line_user_id, None, "ocr_pending_started")
+    msg = ("🧾 พร้อมสแกนเอกสารแล้วครับ\nกรุณาส่งรูป ใบเสร็จ / สลิปโอนเงิน / ใบกำกับภาษี / ใบส่งของ / PO "
+           "(JPEG, PNG หรือ WebP) ภายใน 10 นาที\nระบบจะอ่านข้อมูลแล้วส่งการ์ดสรุปให้ตรวจสอบก่อน "
+           "โดยจะยังไม่บันทึกบัญชี สต็อก หรืองานจัดส่ง จนกว่าคุณจะกดยืนยัน\nพิมพ์  ยกเลิก  หรือ  เสร็จ  เพื่อออกจากโหมดนี้")
+    if not s.effective_ocr_provider:
+        msg += "\n\n" + ocr.UNCONFIGURED_MSG
+    return [flex.text_message(msg)]
+
+
+async def handle_ocr_image(pending: dict[str, Any], message: dict[str, Any], user: dict[str, Any],
+                           line_user_id: str | None, s: Settings, line: Any) -> list[dict[str, Any]]:
+    if not await db.can_manage_ocr(user):
+        await db.clear_pending_ocr(int(user["id"]), line_user_id or "")
+        await _log("[image]", user, line_user_id, None, "ocr_forbidden")
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    if line is None:
+        return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+    try:
+        data, _ctype = await line.get_message_content(str(message.get("id") or ""), max_bytes=s.max_upload_bytes)
+    except LineContentTooLarge:
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {s.max_upload_mb} MB กรุณาส่งรูปที่เล็กลง (ระบบยังรอรูปเอกสารอยู่)")]
+    except LineApiError:
+        return [flex.text_message("⚠️ ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ กรุณาส่งรูปใหม่อีกครั้ง")]
+    if storage.detect_image_type(data) is None:
+        await _log("[image]", user, line_user_id, None, "ocr_bad_format")
+        return [flex.text_message("⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP กรุณาส่งรูปเอกสารใหม่ (ระบบยังรอรูปเอกสารอยู่)")]
+    try:
+        scan = await process_ocr_image(s, data, user, "line", pending.get("doc_type_hint"), line_user_id)
+    except ocr.OcrError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await db.clear_pending_ocr(int(user["id"]), line_user_id or "")
+    await _log("[image] ocr " + scan["scan_id"], user, line_user_id, None, "ocr_scanned")
+    return await ocr_review_messages(scan, user, s)
+
+
+async def accounting_summary_messages(cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None,
+                                      s: Settings) -> list[dict[str, Any]]:
+    if not await db.can_manage_ocr(user):
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    today = await db.accounting_summary("today")
+    month = await db.accounting_summary("month")
+    entries = await db.list_accounting_entries()
+    entries.sort(key=lambda e: e.get("_log_id", 0), reverse=True)
+    pending = len(await db.list_ocr_scans(status="pending_review"))
+    await _log(text, user, line_user_id, None, "accounting_summary_view")
+    return [flex.accounting_summary_card(today, month, entries, pending, cmd.query or "today",
+                                         _web_url(s, "/admin/ocr"))]
+
+
+async def ocr_list_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                            s: Settings) -> list[dict[str, Any]]:
+    if not await db.can_manage_ocr(user):
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    scans = await db.list_ocr_scans()
+    await _log(text, user, line_user_id, None, "ocr_list_view")
+    return [flex.ocr_scan_list_card(scans, _web_url(s, "/admin/ocr"))]
+
+
+async def guide_messages(text: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    await _log(text, user, line_user_id, None, "guide_view")
+    return [flex.guide_carousel(_web_url(s, "/admin/guide"), flex.ROLE_LABELS.get(user.get("role")))]
+
+
+async def _ocr_warehouse_choices(user: dict[str, Any], action: str) -> list[dict[str, Any]]:
+    rows = await db.list_warehouses()
+    if user.get("role") == "admin":
+        return rows
+    flags = await db.scan_user_warehouse_flags(int(user["id"]))
+    key = "can_receive" if action == "stock_in" else "can_deduct"
+    return [w for w in rows if (flags.get(w["code"]) or {}).get(key)]
+
+
+async def handle_ocr_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                              line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "ปุ่มนี้ไม่ถูกต้อง กรุณาสแกนเอกสารใหม่ หรือเปิดหน้าเว็บ /admin/ocr"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sid = (params.get("i") or [""])[0]
+    wh = (params.get("w") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not sid or not re.fullmatch(r"OCR-\d{6}-[A-Z2-9]{4}", sid):
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _ocr_sig(s.action_signing_secret, act, uid, exp, sid, wh)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเปิดรายการที่หน้าเว็บ /admin/ocr "
+                                  "หรือพิมพ์  รายการสแกน")]
+    if not await db.can_manage_ocr(user):
+        await _log("[postback] ocr denied", user, line_user_id, None, "ocr_forbidden")
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    scan = await db.get_ocr_scan(sid)
+    if scan is None:
+        return [flex.text_message("ไม่พบรายการสแกนนี้")]
+
+    if act in ("oci", "oco") and not wh and scan.get("status") != "cancelled":
+        action = OCR_ACT_ACTION[act]
+        if user.get("role") not in ("admin", "warehouse"):
+            return [flex.text_message("⛔ การรับเข้า/ตัดสต็อกทำได้เฉพาะผู้ดูแลระบบและพนักงานคลัง")]
+        if not scan.get("warehouse_code"):
+            choices = await _ocr_warehouse_choices(user, action)
+            if not choices:
+                return [flex.text_message("⛔ คุณยังไม่ได้รับสิทธิ์" + ("รับเข้า" if action == "stock_in" else "ตัดสต็อก")
+                                          + "ในคลังใด")]
+            btns = [flex._ocr_btn(f"🏬 {w.get('name') or w['code']}"[:20],
+                                  data=ocr_postback(s.action_signing_secret, act, user["id"], sid, w["code"]))
+                    for w in choices[:8]]
+            btns.append(flex._ocr_btn("↩️ กลับ", text="รายการสแกน"))
+            return [flex.ocr_warehouse_picker_card(sid, OCR_ACTION_TH[action], [b for b in btns if b])]
+
+    action = OCR_ACT_ACTION.get(act)
+    if not action:
+        return [flex.text_message(invalid)]
+    res = await confirm_ocr_action(sid, action, user, "line", line_user_id, warehouse_code=wh or None)
+    await _log(f"[postback] ocr {sid} {action} {'ok' if res.get('ok') else 'fail'}", user, line_user_id, None,
+               "ocr_confirm_" + action if res.get("ok") else "ocr_confirm_failed")
+    icon = "✅ " if res.get("ok") and not res.get("already") else ("ℹ️ " if res.get("ok") else "⚠️ ")
+    msgs: list[dict[str, Any]] = [flex.text_message(icon + str(res.get("message") or ""))]
+    if res.get("scan"):
+        msgs += await ocr_review_messages(res["scan"], user, s)
+    return msgs[:5]
 
 # UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined
 app = create_app()

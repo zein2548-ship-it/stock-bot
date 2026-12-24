@@ -168,6 +168,8 @@
         <a href="/admin/warehouses">🏬 คลังสินค้า</a>
         <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
         <a href="/admin/logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
     </nav>
@@ -431,7 +433,7 @@
           box.appendChild(el("span", "perm-full", "สิทธิ์เต็ม (แอดมิน)"));
           return box;
         }
-        [["can_edit_products", "แก้สินค้า/รูป"], ["can_delete_products", "ลบ/ปลดรหัสสินค้า"], ["can_manage_logistics", "จัดการแพ็ก/จัดส่ง"]].forEach(function (pair) {
+        [["can_edit_products", "แก้สินค้า/รูป"], ["can_delete_products", "ลบ/ปลดรหัสสินค้า"], ["can_manage_logistics", "จัดการแพ็ก/จัดส่ง"], ["can_manage_ocr", "จัดการสแกนเอกสาร/บัญชี"]].forEach(function (pair) {
           var key = pair[0];
           var on = u[key] === true;
           var b = el("button", "perm-toggle " + (on ? "on" : "off"), pair[1] + ": " + (on ? "ได้ ✓" : "ไม่ได้ ✕"));
@@ -441,13 +443,13 @@
           b.addEventListener("click", function () { togglePerm(u, key, b); });
           box.appendChild(b);
         });
-        box.appendChild(el("span", "perm-note", (u.productPermsOverridden || u.logisticsPermOverridden) ? "กำหนดเองโดยผู้ดูแล" : "ค่าเริ่มต้นตามตำแหน่ง"));
+        box.appendChild(el("span", "perm-note", (u.productPermsOverridden || u.logisticsPermOverridden || u.ocrPermOverridden) ? "กำหนดเองโดยผู้ดูแล" : "ค่าเริ่มต้นตามตำแหน่ง"));
         return box;
       }
 
       async function togglePerm(u, key, btn) {
         var body = { can_edit_products: u.can_edit_products === true, can_delete_products: u.can_delete_products === true,
-                     can_manage_logistics: u.can_manage_logistics === true };
+                     can_manage_logistics: u.can_manage_logistics === true, can_manage_ocr: u.can_manage_ocr === true };
         body[key] = !body[key];
         btn.disabled = true;
         try {
@@ -457,7 +459,8 @@
           u.can_delete_products = upd.can_delete_products === true;
           u.productPermsOverridden = true;
           u.can_manage_logistics = upd.can_manage_logistics === true;
-          var label = key === "can_edit_products" ? "แก้สินค้า/รูป" : (key === "can_delete_products" ? "ลบ/ปลดรหัสสินค้า" : "จัดการแพ็ก/จัดส่ง");
+          u.can_manage_ocr = upd.can_manage_ocr === true;
+          var label = key === "can_edit_products" ? "แก้สินค้า/รูป" : (key === "can_delete_products" ? "ลบ/ปลดรหัสสินค้า" : (key === "can_manage_logistics" ? "จัดการแพ็ก/จัดส่ง" : "จัดการสแกนเอกสาร/บัญชี"));
           toast(u.username + ": " + label + " = " + (u[key] ? "ได้" : "ไม่ได้"), "ok");
           render();
         } catch (err) {

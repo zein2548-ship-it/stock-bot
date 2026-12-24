@@ -180,3 +180,38 @@ async def delete_logistics_image(settings: Any, path: str | None) -> None:
             await client.delete(url, headers=_auth_headers(settings))
     except Exception:
         log.info("supabase storage logistics delete skipped (best effort)")
+
+
+# ------------------------------------------------------------------ UO-20: OCR source document images
+def ocr_storage_path(scan_id: str, ext: str) -> str:
+    """Object path inside the bucket: ocr/<scan_id>/<name>.<ext>"""
+    ext = ext.lower().lstrip(".")
+    if ext not in ("jpg", "png", "webp"):
+        raise ValueError("unsupported extension")
+    sid = _UNSAFE_RE.sub("-", (scan_id or "").strip()).strip("-._")[:40] or "scan"
+    return f"ocr/{sid}/doc-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
+
+
+async def upload_ocr_image(settings: Any, scan_id: str, data: bytes) -> tuple[str, str]:
+    """Upload a scanned source document. Returns (public_url, object_path)."""
+    detected = detect_image_type(data)
+    if not detected:
+        raise StorageError("ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+    mime, ext = detected
+    path = ocr_storage_path(scan_id, ext)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดรูปไปยัง Supabase Storage ไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage ocr upload failed: status=%s", resp.status_code)
+        raise StorageError(f"อัปโหลดรูปเอกสารไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path, path

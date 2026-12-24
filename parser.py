@@ -124,6 +124,11 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-20: OCR / accounting / guide commands (checked before search).
+    _oc = _parse_ocr(cleaned, low)
+    if _oc is not None:
+        return _oc
+
     # UO-19: logistics commands (checked before search).
     _lg = _parse_logistics(cleaned, low)
     if _lg is not None:
@@ -602,4 +607,30 @@ def _parse_logistics(cleaned: str, low: str) -> Command | None:
                 return Command("logi_photo", error=f"กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: {verb} PO-001",
                                query=kind)
             return Command("logi_photo", query=kind, ref_no=toks[0])
+    return None
+
+
+# ------------------------------------------------------------------ UO-20: OCR scan / accounting summary / user guide
+GUIDE_WORDS = {"คู่มือ", "วิธีใช้", "คู่มือวิธีใช้", "วิธีสแกน", "คู่มือการใช้งาน", "สอนใช้งาน", "guide", "วิธีใช้งาน"}
+OCR_START_WORDS = {"สแกนเอกสาร", "สแกนสลิป", "สแกนใบเสร็จ", "ocr", "สแกนใบกำกับภาษี", "สแกน po", "สแกนpo",
+                   "อ่านเอกสาร", "สแกนใบส่งของ"}
+OCR_LIST_WORDS = {"รายการสแกน", "รายการเอกสาร", "เอกสารที่สแกน"}
+ACCOUNTING_SUMMARY_WORDS = {"สรุปบัญชี", "สรุปบัญชีวันนี้", "สรุปบัญชีเดือนนี้", "สรุปรายรับรายจ่าย", "บัญชี"}
+
+
+def _parse_ocr(cleaned: str, low: str) -> Command | None:
+    if low in GUIDE_WORDS:
+        return Command("guide")
+    if low in OCR_START_WORDS:
+        hint = {"สแกนสลิป": "bank_slip", "สแกนใบเสร็จ": "receipt", "สแกนใบกำกับภาษี": "tax_invoice",
+                "สแกน po": "po", "สแกนpo": "po", "สแกนใบส่งของ": "delivery_note"}.get(low)
+        return Command("ocr_start", query=hint or "")
+    if low in OCR_LIST_WORDS:
+        return Command("ocr_list")
+    if low in ACCOUNTING_SUMMARY_WORDS or low.startswith("สรุปบัญชี "):
+        rest = low[len("สรุปบัญชี"):].strip() if low.startswith("สรุปบัญชี") else ""
+        period = "month" if ("เดือน" in rest) else "today"
+        if rest in ("ทั้งหมด", "all"):
+            period = "all"
+        return Command("accounting_summary", query=period)
     return None

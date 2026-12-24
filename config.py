@@ -48,6 +48,13 @@ class Settings(BaseSettings):
     # Optional: token for GET /api/admin/reports/summary via X-Report-Token (disabled when unset).
     report_api_token: str = Field(default="", alias="REPORT_API_TOKEN")
 
+    # Optional (UO-20): AI Vision / OCR for receipt & document scanning. App starts fine if unset.
+    gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
+    gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
+    openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
+    openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
+    ocr_provider: str = Field(default="auto", alias="OCR_PROVIDER")
+
     @field_validator("public_base_url")
     @classmethod
     def _strip_slash(cls, v: str) -> str:
@@ -80,6 +87,11 @@ class Settings(BaseSettings):
     def _strip_supabase_slash(cls, v: str) -> str:
         return _clean_env_value(v).rstrip("/")
 
+    @field_validator("gemini_api_key", "openai_api_key", "gemini_model", "openai_model", "ocr_provider")
+    @classmethod
+    def _strip_ocr_quotes(cls, v: str) -> str:
+        return _clean_env_value(v)
+
     @field_validator("supabase_service_role_key", "supabase_storage_bucket")
     @classmethod
     def _strip_supabase_quotes(cls, v: str) -> str:
@@ -105,6 +117,22 @@ class Settings(BaseSettings):
             and self.supabase_service_role_key.strip()
             and (self.supabase_storage_bucket or "").strip()
         )
+
+    @property
+    def effective_ocr_provider(self) -> str:
+        """'gemini' | 'openai' | '' (no AI key configured / selected provider key missing)."""
+        g = bool((self.gemini_api_key or "").strip())
+        o = bool((self.openai_api_key or "").strip())
+        p = (self.ocr_provider or "auto").strip().lower()
+        if p == "gemini":
+            return "gemini" if g else ""
+        if p == "openai":
+            return "openai" if o else ""
+        if g:
+            return "gemini"
+        if o:
+            return "openai"
+        return ""
 
     @property
     def max_upload_bytes(self) -> int:
