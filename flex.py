@@ -1829,7 +1829,8 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
     ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ")]},
     {"title": "7️⃣ ใบเสนอราคา (มีรูปสินค้า)", "lines": [
         "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  หรือ  เสนอราคา  หรือ  quote  (admin และฝ่ายขาย)",
-        "สร้าง/แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
+        "➕ สร้างในแชต LINE: พิมพ์  สร้างใบเสนอราคา  (หรือ  ออกใบเสนอราคา / new quote) แล้วทำตามขั้นตอน: ลูกค้า → เพิ่มสินค้า → ออกใบเสนอราคา",
+        "แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
         "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
         "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
         "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... ทาง LINE (ยกเลิก/เปลี่ยนลิงก์ได้ทุกเมื่อ)",
@@ -2182,12 +2183,15 @@ def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_u
                 ],
             })
     else:
-        body.append(_txt("ยังไม่มีใบเสนอราคา — สร้างฉบับแรกได้ที่หน้าเว็บ", size="xs", color=MUTED, margin="md"))
+        body.append(_txt("ยังไม่มีใบเสนอราคา — กด ➕ สร้างใบเสนอราคา ด้านล่างเพื่อสร้างฉบับแรกได้เลย", size="xs", color=MUTED, margin="md"))
     bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
                               "body": {"type": "box", "layout": "vertical", "contents": body}}
-    footer: list[dict[str, Any]] = []
+    footer: list[dict[str, Any]] = [
+        {"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+         "action": {"type": "message", "label": "➕ สร้างใบเสนอราคา", "text": "สร้างใบเสนอราคา"}},
+    ]
     if web_url and web_url.startswith("https://"):
-        footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+        footer.append({"type": "button", "style": "secondary", "height": "sm",
                        "action": {"type": "uri", "label": "📄 เปิดหน้าใบเสนอราคา", "uri": web_url}})
     footer.append({"type": "button", "style": "secondary", "height": "sm",
                    "action": {"type": "message", "label": "☰ เมนู", "text": "เมนู"}})
@@ -2605,3 +2609,219 @@ def expense_admin_summary_card(
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
     }
     return _flex(f"👥 สรุปเบิกรายคน ({period_label}): {_money(summary.get('total_active'))} บาท", bubble)
+
+
+# ------------------------------------------------------------------ UO-27: create quotation in LINE chat
+def _qw_btn(label: str, *, data: str | None = None, text: str | None = None, uri: str | None = None,
+            style: str = "secondary") -> dict[str, Any] | None:
+    if data:
+        action: dict[str, Any] = {"type": "postback", "label": label[:40], "data": data, "displayText": label[:40]}
+    elif uri and str(uri).startswith("https://"):
+        action = {"type": "uri", "label": label[:40], "uri": str(uri)}
+    elif text:
+        action = {"type": "message", "label": label[:40], "text": text}
+    else:
+        return None
+    b: dict[str, Any] = {"type": "button", "style": style, "height": "sm", "action": action}
+    if style == "primary":
+        b["color"] = BRAND
+    return b
+
+
+def _qw_footer(buttons: list[dict[str, Any] | None]) -> dict[str, Any]:
+    return {"type": "box", "layout": "vertical", "spacing": "sm", "contents": [b for b in buttons if b]}
+
+
+def quote_customer_prompt_card(customers: list[dict[str, Any]], pick_data: list[str]) -> dict[str, Any]:
+    body = [
+        _txt("📝 สร้างใบเสนอราคา · ขั้นที่ 1/3", weight="bold", size="lg", color=BRAND),
+        _txt("👤 ลูกค้าคือใครครับ?", weight="bold", size="sm", margin="md"),
+        _txt("พิมพ์ชื่อลูกค้า/บริษัทได้เลย เช่น  บริษัท เอบีซี จำกัด", size="xs", color=DARK, margin="xs"),
+    ]
+    if customers:
+        body.append(_txt("หรือกดเลือกลูกค้าโครงการที่มีอยู่:", size="xs", color=MUTED, margin="md"))
+    footer: list[dict[str, Any] | None] = []
+    for c, d in zip(customers, pick_data):
+        name = c.get("company_name") or c.get("project_name") or c.get("contact_name") or "-"
+        proj = c.get("project_name") if c.get("company_name") else None
+        label = _short_text(name, 24) + (f" ({_short_text(proj, 10)})" if proj and proj != name else "")
+        footer.append(_qw_btn("🏢 " + label[:36], data=d))
+    footer.append(_qw_btn("❌ ยกเลิก", text="ยกเลิก"))
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": _qw_footer(footer)}
+    return _flex("📝 สร้างใบเสนอราคา: เลือกลูกค้า", bubble)
+
+
+def _quote_customer_name(q: dict[str, Any]) -> str:
+    c = q.get("customer") or {}
+    return c.get("company_name") or c.get("project_name") or c.get("contact_name") or "-"
+
+
+def _quote_item_line(idx: int, it: dict[str, Any]) -> dict[str, Any]:
+    try:
+        qty_s = f"{float(it.get('qty') or 0):g}"
+    except (TypeError, ValueError):
+        qty_s = str(it.get("qty"))
+    info = [
+        _txt(f"{idx}. {_short_text(it.get('name'), 60)}", size="xs", weight="bold", color=DARK),
+        _txt(((str(it.get("sku")) + " · ") if it.get("sku") else "") +
+             f"{qty_s} {it.get('unit') or 'ชิ้น'} × {_money(it.get('unit_price'))} = {_money(it.get('line_total'))} บาท",
+             size="xxs", color=MUTED),
+    ]
+    if it.get("description"):
+        info.append(_txt("📝 " + _short_text(it.get("description"), 60), size="xxs", color=MUTED))
+    img = safe_https(it.get("image_url"))
+    left: dict[str, Any] = ({"type": "image", "url": img, "size": "xxs", "aspectRatio": "1:1", "aspectMode": "cover",
+                             "flex": 0} if img else
+                            {"type": "box", "layout": "vertical", "flex": 0, "width": "40px", "height": "40px",
+                             "backgroundColor": LIGHT, "cornerRadius": "4px",
+                             "contents": [_txt("📦", size="sm", align="center")]})
+    return {"type": "box", "layout": "horizontal", "spacing": "sm", "margin": "sm",
+            "contents": [left, {"type": "box", "layout": "vertical", "contents": info, "flex": 1}]}
+
+
+def _quote_totals_rows(t: dict[str, Any]) -> list[dict[str, Any]]:
+    rows = [_kv_row("รวมเป็นเงิน", _money(t.get("subtotal")) + " บาท")]
+    if float(t.get("overall_discount_amount") or 0) > 0:
+        dv = t.get("overall_discount_value")
+        lbl = "ส่วนลด" + (f" {float(dv):g}%" if t.get("overall_discount_type") == "percent" else "")
+        rows.append(_kv_row(lbl, "-" + _money(t.get("overall_discount_amount")) + " บาท"))
+    mode = t.get("vat_mode")
+    if mode != "none":
+        rows.append(_kv_row("มูลค่าก่อน VAT", _money(t.get("amount_before_vat")) + " บาท"))
+        rows.append(_kv_row("VAT 7%" + (" (รวมในยอด)" if mode == "include" else ""),
+                            _money(t.get("vat_amount")) + " บาท"))
+    rows.append({"type": "separator", "margin": "sm"})
+    rows.append(_kv_row("ยอดสุทธิ", _money(t.get("grand_total")) + " บาท", bold=True, color=BRAND))
+    return rows
+
+
+QUOTE_VAT_SHORT = {"exclude": "แยก VAT 7%", "include": "รวม VAT 7% แล้ว", "none": "ไม่มี VAT"}
+
+
+def quote_draft_card(draft: dict[str, Any], totals: dict[str, Any], buttons: dict[str, str], *,
+                     title: str = "🧾 ร่างใบเสนอราคา", hint: str | None = None,
+                     max_items: int = 8) -> dict[str, Any]:
+    items = draft.get("items") or []
+    pics = sum(1 for i in items if safe_https(i.get("image_url")))
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="lg", color=BRAND),
+        _txt("👤 ลูกค้า: " + _short_text(_quote_customer_name(draft), 60), size="sm", color=DARK, margin="xs"),
+        _txt(f"📦 {len(items)} รายการ · 🖼️ มีรูป {pics} รายการ · {QUOTE_VAT_SHORT.get(totals.get('vat_mode'), '')}",
+             size="xxs", color=MUTED),
+    ]
+    if hint:
+        body.append(_txt(hint, size="xs", color=DARK, margin="sm"))
+    if items:
+        body.append({"type": "separator", "margin": "md"})
+        for idx, it in enumerate(items[:max_items], 1):
+            body.append(_quote_item_line(idx, it))
+        if len(items) > max_items:
+            body.append(_txt(f"… และอีก {len(items) - max_items} รายการ", size="xxs", color=MUTED, margin="sm"))
+        body.append({"type": "separator", "margin": "md"})
+        body.extend(_quote_totals_rows(totals))
+    else:
+        body.append(_txt("ยังไม่มีรายการสินค้า — พิมพ์ SKU หรือชื่อสินค้าเพื่อเพิ่มได้เลย", size="xs", color=MUTED,
+                         margin="md"))
+    footer = [
+        _qw_btn("➕ เพิ่มสินค้าอีก", text="เพิ่มสินค้าอีก") if items else None,
+        _qw_btn("✍️ เพิ่มรายการเอง", text="รายการเอง"),
+        _qw_btn("⚙️ ตั้งค่าส่วนลด/VAT", data=buttons.get("settings")) if items else None,
+        _qw_btn("✅ ออกใบเสนอราคา", data=buttons.get("create"), style="primary") if items else None,
+        _qw_btn("🗑️ ลบรายการล่าสุด", data=buttons.get("remove")) if items else None,
+        _qw_btn("❌ ยกเลิก", data=buttons.get("cancel")),
+    ]
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "spacing": "xs",
+                                                         "contents": body},
+              "footer": _qw_footer(footer)}
+    return _flex(title, bubble)
+
+
+def quote_product_pick_carousel(query: str, products: list[dict[str, Any]], pick_data: list[str],
+                                custom_data: str | None) -> dict[str, Any]:
+    bubbles = []
+    for p, d in zip(products, pick_data):
+        img = safe_https(p.get("image_url"))
+        body = [
+            _txt(_short_text(p.get("name"), 60), weight="bold", size="sm", color=DARK),
+            _txt(f"รหัส {p.get('sku')}" + (f" · {p.get('brand')}" if p.get("brand") else ""), size="xxs", color=MUTED),
+            _txt(f"ราคาขาย {_money(p.get('sale_price'))} บาท/{p.get('unit') or 'ชิ้น'}", size="sm", color=BRAND,
+                 weight="bold", margin="sm"),
+            _txt(f"คงเหลือขายได้ {int(p.get('available_qty') or 0):,} {p.get('unit') or 'ชิ้น'}", size="xxs",
+                 color=MUTED),
+        ]
+        b: dict[str, Any] = {"type": "bubble", "size": "micro",
+                             "body": {"type": "box", "layout": "vertical", "contents": body},
+                             "footer": _qw_footer([_qw_btn("✅ เลือกสินค้านี้", data=d, style="primary")])}
+        if img:
+            b["hero"] = {"type": "image", "url": img, "size": "full", "aspectRatio": "1:1", "aspectMode": "cover"}
+        bubbles.append(b)
+    tail_body = [_txt("ไม่เจอสินค้าที่ต้องการ?", weight="bold", size="sm", color=DARK),
+                 _txt("เพิ่มเป็นรายการพิมพ์เองได้ เช่น ค่าขนส่ง ค่าติดตั้ง", size="xxs", color=MUTED, margin="sm"),
+                 _txt("หรือพิมพ์ SKU/ชื่อใหม่เพื่อค้นหาอีกครั้ง", size="xxs", color=MUTED)]
+    bubbles.append({"type": "bubble", "size": "micro",
+                    "body": {"type": "box", "layout": "vertical", "contents": tail_body},
+                    "footer": _qw_footer([_qw_btn("✍️ เพิ่มรายการเอง", data=custom_data),
+                                          _qw_btn("❌ ยกเลิก", text="ยกเลิก")])})
+    return _flex(f"🔎 ผลการค้นหา '{_short_text(query, 40)}'", {"type": "carousel", "contents": bubbles})
+
+
+def quote_settings_card(draft: dict[str, Any], totals: dict[str, Any], validity_days: int,
+                        buttons: dict[str, str]) -> dict[str, Any]:
+    dv = totals.get("overall_discount_value") or 0
+    disc = (f"{float(dv):g}%" if totals.get("overall_discount_type") == "percent" else f"{_money(dv)} บาท")
+    body = [
+        _txt("⚙️ ตั้งค่าใบเสนอราคา", weight="bold", size="lg", color=BRAND),
+        _kv_row("ส่วนลดท้ายบิล", disc),
+        _kv_row("VAT", QUOTE_VAT_SHORT.get(totals.get("vat_mode"), "-")),
+        _kv_row("ยืนราคา", f"{validity_days} วัน"),
+        _kv_row("หมายเหตุ", _short_text(draft.get("notes") or "-", 60)),
+        {"type": "separator", "margin": "md"},
+        _txt("ส่วนลด: พิมพ์  ส่วนลด 500  หรือ  ส่วนลด 5%", size="xs", color=DARK, margin="md"),
+        _txt("ยืนราคา: พิมพ์  ยืนราคา 15  (จำนวนวัน)", size="xs", color=DARK),
+        _txt("หมายเหตุ: พิมพ์  หมายเหตุ ตามด้วยข้อความ", size="xs", color=DARK),
+    ]
+    cur = totals.get("vat_mode")
+    vat_btns = [_qw_btn(lbl, data=buttons.get("vat_" + m), style="primary" if cur == m else "secondary")
+                for m, lbl in (("exclude", "VAT 7% แยกนอก"), ("include", "VAT 7% รวมในยอด"), ("none", "ไม่มี VAT"))]
+    footer = vat_btns + [_qw_btn("↩️ กลับไปร่างใบเสนอราคา", text="กลับ", style="primary"),
+                         _qw_btn("❌ ยกเลิก", data=buttons.get("cancel"))]
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "spacing": "xs",
+                                                         "contents": body},
+              "footer": _qw_footer(footer)}
+    return _flex("⚙️ ตั้งค่าใบเสนอราคา", bubble)
+
+
+def quote_created_card(q: dict[str, Any], buttons: dict[str, str], web_url: str | None) -> dict[str, Any]:
+    t = q.get("totals") or {}
+    items = q.get("items") or []
+    body: list[dict[str, Any]] = [
+        _txt("✅ ออกใบเสนอราคาแล้ว", weight="bold", size="lg", color=BRAND),
+        _txt(f"{q.get('quote_no')} · สถานะ: {q.get('status_label') or 'ร่าง'}", size="sm", weight="bold", color=DARK,
+             margin="xs"),
+        _txt("👤 ลูกค้า: " + _short_text(_quote_customer_name(q), 60), size="sm", color=DARK),
+        _txt(f"📅 วันที่ {q.get('issue_date') or '-'} · ยืนราคาถึง {q.get('valid_until') or '-'}", size="xxs",
+             color=MUTED),
+        {"type": "separator", "margin": "md"},
+    ]
+    for idx, it in enumerate(items[:8], 1):
+        body.append(_quote_item_line(idx, it))
+    if len(items) > 8:
+        body.append(_txt(f"… และอีก {len(items) - 8} รายการ (ดูครบในหน้าเว็บ/PDF)", size="xxs", color=MUTED,
+                         margin="sm"))
+    body.append({"type": "separator", "margin": "md"})
+    body.extend(_quote_totals_rows(t))
+    if q.get("notes"):
+        body.append(_txt("📝 " + _short_text(q.get("notes"), 120), size="xxs", color=MUTED, margin="sm"))
+    footer = [
+        _qw_btn("🔗 สร้างลิงก์ส่งลูกค้า", data=buttons.get("share"), style="primary"),
+        _qw_btn("📄 เปิดดู/พิมพ์ PDF", uri=web_url) if web_url else None,
+        (_qw_btn("📨 ทำเครื่องหมายส่งแล้ว", data=buttons.get("sent"))
+         if q.get("status") == "draft" and buttons.get("sent") else None),
+        _qw_btn("📑 รายการใบเสนอราคา", text="ใบเสนอราคา"),
+        _qw_btn("➕ สร้างใบเสนอราคาใหม่", text="สร้างใบเสนอราคา"),
+    ]
+    bubble = {"type": "bubble", "size": "mega", "body": {"type": "box", "layout": "vertical", "spacing": "xs",
+                                                         "contents": body},
+              "footer": _qw_footer(footer)}
+    return _flex(f"✅ ใบเสนอราคา {q.get('quote_no')}", bubble)

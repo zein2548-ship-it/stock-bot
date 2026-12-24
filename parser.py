@@ -128,6 +128,11 @@ def parse_message(text: str | None) -> Command:
     if low in AR_WORDS:
         return Command("ar_aging")
 
+    # UO-27: create quotation in LINE chat (checked before the plain ใบเสนอราคา summary).
+    _u27 = _parse_quote_create(cleaned, low)
+    if _u27 is not None:
+        return _u27
+
     # UO-24: quotations
     if low in QUOTE_WORDS:
         return Command("quote_list")
@@ -759,6 +764,26 @@ def _parse_uo22(cleaned: str, low: str) -> Command | None:
 
 # ------------------------------------------------------------------ UO-23: AR aging
 QUOTE_WORDS = {"ใบเสนอราคา", "เสนอราคา", "quote", "quotes", "quotation", "ใบเสนอราคาล่าสุด"}
+
+# ------------------------------------------------------------------ UO-27: create quotation in LINE chat
+QUOTE_CREATE_PREFIXES = ("สร้างใบเสนอราคา", "ออกใบเสนอราคา", "ทำใบเสนอราคา",
+                         "new quote", "create quote", "new quotation", "create quotation")
+
+
+def _parse_quote_create(cleaned: str, low: str) -> Command | None:
+    for p in sorted(QUOTE_CREATE_PREFIXES, key=len, reverse=True):
+        if low == p:
+            return Command("quote_create")
+        if low.startswith(p + " "):
+            rest = cleaned[len(p):].strip()
+        elif low.startswith(p) and not p[0].isascii():
+            rest = cleaned[len(p):].strip()
+        else:
+            continue
+        if rest.startswith("ให้"):
+            rest = rest[len("ให้"):].strip()
+        return Command("quote_create", query=rest[:200])
+    return None
 AR_WORDS = {"บิลค้างชำระ", "ลูกหนี้", "ar", "บิลเกินกำหนด", "อายุหนี้", "บิลค้าง", "ar aging"}
 
 

@@ -7,7 +7,9 @@ import hmac
 import binascii
 import json
 import logging
+import os
 import re
+import secrets
 import time
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
@@ -2900,6 +2902,11 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     cmd = parse_message(text)
     user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
 
+    if (user is not None and line_user_id and cmd.kind not in ("search", "empty", "photo_done", "quote_create", "login")
+            and await _qw_load(user["id"], line_user_id)):
+        # Any other recognised command ends an open quotation draft and runs normally.
+        await _qw_clear(user["id"], line_user_id)
+
     if cmd.kind == "login":
         if user:
             await _log(text, user, line_user_id, None, "login_already")
@@ -2921,6 +2928,8 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
             log.exception("pending transfer lookup failed")
 
     if cmd.kind == "help":
+        if line_user_id and await _qw_load(user["id"], line_user_id):
+            await _qw_clear(user["id"], line_user_id)
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
         if xfer_pending:
@@ -2981,6 +2990,15 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "ar_aging":
         return await ar_line_messages(text, user, line_user_id, s)
+
+    if cmd.kind == "quote_create":
+        return await quote_wizard_start(cmd.query, text, user, line_user_id, s)
+
+    qw_state = await _qw_load(user["id"], line_user_id)
+    if qw_state is not None:
+        qw_reply = await quote_wizard_text(text, qw_state, user, line_user_id, s)
+        if qw_reply is not None:
+            return qw_reply
 
     if cmd.kind == "quote_list":
         return await quote_line_messages(text, user, line_user_id, s)
@@ -3208,6 +3226,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_logistics_postback(pact, params, user, line_user_id, s)
     if pact in EXPENSE_ACTS:
         return await handle_expense_postback(pact, params, user, line_user_id, s)
+    if pact in QW_ACTS:
+        return await handle_quote_wiz_postback(pact, params, user, line_user_id, s)
     if pact in OCR_ACTS:
         return await handle_ocr_postback(pact, params, user, line_user_id, s)
     if pact in RMA_ACTS:
@@ -6692,9 +6712,22 @@ def ocr_postback(secret: str, act: str, user_id: int, scan_id: str, wh: str = ""
     return urlencode(fields)
 
 
-def _web_url(s: Settings, path: str) -> str | None:
+def _web_base(s: Settings) -> str | None:
+    """Public https base URL: PUBLIC_BASE_URL, or Render's automatic RENDER_EXTERNAL_URL when PUBLIC_BASE_URL is
+    unset/left at the localhost default."""
     base = (s.public_base_url or "").rstrip("/")
-    return base + path if base.startswith("https://") else None
+    if base.startswith("https://"):
+        return base
+    if not base or base.startswith("http://localhost") or base.startswith("http://127.0.0.1"):
+        render = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+        if render.startswith("https://"):
+            return render
+    return None
+
+
+def _web_url(s: Settings, path: str) -> str | None:
+    base = _web_base(s)
+    return (base + path) if base else None
 
 
 async def ocr_review_messages(scan: dict[str, Any], user: dict[str, Any], s: Settings,
@@ -9348,6 +9381,628 @@ def _register_uo26(app: FastAPI) -> None:
         return Response(content=content, media_type="text/csv; charset=utf-8",
                         headers={"Content-Disposition": f'attachment; filename="my-expenses-{stamp}.csv"',
                                  "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+# ================================================================== UO-27: create quotation in LINE chat (สร้างใบเสนอราคา)
+QW_STATE_TYPE = "quote_wiz_state"
+QW_CLEAR_TYPE = "quote_wiz_cleared"
+QW_TTL_MINUTES = 60
+QW_ACTS = ("qwcu", "qwpk", "qwx", "qwrm", "qwst", "qwve", "qwvi", "qwvn", "qwok", "qwsh", "qwsn")
+QW_CANCEL_WORDS = {"ยกเลิก", "cancel", "ยกเลิกใบเสนอราคา", "หยุด"}
+QW_BACK_WORDS = {"กลับ", "ย้อนกลับ", "back", "ดูร่าง", "ร่าง"}
+QW_ADD_WORDS = {"เพิ่มสินค้าอีก", "เพิ่มสินค้า", "เพิ่มรายการ", "เพิ่มอีก"}
+QW_CUSTOM_WORDS = {"รายการเอง", "เพิ่มรายการเอง", "สินค้าเอง", "รายการพิเศษ"}
+QW_SKIP_WORDS = {"ข้าม", "skip", "-", "ไม่ใส่", "ใช้ราคาเดิม", "ราคาเดิม"}
+QW_MAX_ITEMS = 50
+QW_ITEM_HINT = ("📦 เพิ่มสินค้า: พิมพ์ SKU หรือชื่อสินค้า เช่น  SKU-101  หรือ  กาแฟ\n"
+                "พิมพ์พร้อมจำนวน/ราคาได้ เช่น  SKU-101 10  หรือ  SKU-101 10 6.5\n"
+                "รายการที่ไม่มีในสต็อก: พิมพ์  รายการเอง | ชื่อรายการ | จำนวน | ราคา\n"
+                "พิมพ์  ยกเลิก  เพื่อออกจากการสร้างใบเสนอราคา")
+
+
+async def _qw_save(user_id: int, line_user_id: str, state: dict[str, Any]) -> None:
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, json.dumps(state, ensure_ascii=False), QW_STATE_TYPE),
+    )
+
+
+async def _qw_clear(user_id: int, line_user_id: str | None) -> None:
+    if not line_user_id:
+        return
+    try:
+        await db.execute(
+            "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+            (user_id, line_user_id, "[quote wizard] cleared", QW_CLEAR_TYPE),
+        )
+    except Exception:
+        log.exception("quote wizard clear failed")
+
+
+async def _qw_load(user_id: int, line_user_id: str | None) -> dict[str, Any] | None:
+    if not line_user_id:
+        return None
+    try:
+        row = await db.fetch_one(
+        """
+        SELECT raw_query, response_type, user_id,
+               created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs
+        WHERE line_user_id = %s AND response_type IN (%s, %s)
+        ORDER BY id DESC LIMIT 1
+        """,
+            (QW_TTL_MINUTES, line_user_id, QW_STATE_TYPE, QW_CLEAR_TYPE),
+        )
+    except Exception:
+        return None
+    if not row or row["response_type"] != QW_STATE_TYPE or not row["fresh"] or row["user_id"] != user_id:
+        return None
+    try:
+        st = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        return None
+    return st if isinstance(st, dict) and st.get("step") else None
+
+
+def _qw_sig(secret: str, *parts: Any) -> str:
+    msg = "uo27-quote:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def quote_wiz_postback(secret: str, act: str, user_id: int, wid: str, extra: str = "",
+                       now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + QW_TTL_MINUTES * 60
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp, "i": wid}
+    if extra:
+        fields["c"] = extra
+    fields["s"] = _qw_sig(secret, act, int(user_id), exp, wid, extra)
+    return urlencode(fields)
+
+
+def _qw_verify(secret: str, act: str, params: dict[str, list[str]], user: dict[str, Any]) -> tuple[str | None, str, str | None]:
+    uid = (params.get("u") or [""])[0]
+    exp_s = (params.get("e") or [""])[0]
+    wid = (params.get("i") or [""])[0]
+    extra = (params.get("c") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if not uid.isdigit() or not exp_s.isdigit() or not wid or not sig:
+        return None, "", "ปุ่มไม่ถูกต้อง"
+    if int(uid) != int(user["id"]):
+        return None, "", "ปุ่มนี้ไม่ใช่ของบัญชีคุณ"
+    if not hmac.compare_digest(sig, _qw_sig(secret, act, int(uid), int(exp_s), wid, extra)):
+        return None, "", "ลายเซ็นปุ่มไม่ถูกต้อง"
+    if int(exp_s) < int(time.time()):
+        return None, "", "⌛ ปุ่มนี้หมดอายุแล้ว กรุณาพิมพ์  สร้างใบเสนอราคา  ใหม่"
+    return wid, extra, None
+
+
+def _qw_num(tok: str) -> float | None:
+    t = tok.replace(",", "").replace("บาท", "").strip()
+    try:
+        v = float(t)
+    except ValueError:
+        return None
+    return v if v == v and v not in (float("inf"), float("-inf")) else None
+
+
+def _qw_split_qty_price(text: str) -> tuple[str, float | None, float | None]:
+    """'SKU-101 10 6.5' -> ('SKU-101', 10, 6.5); 'กาแฟ 3' -> ('กาแฟ', 3, None)."""
+    toks = text.split()
+    nums: list[float] = []
+    while len(toks) > 1 and len(nums) < 2:
+        v = _qw_num(toks[-1])
+        if v is None:
+            break
+        nums.insert(0, v)
+        toks.pop()
+    head = " ".join(toks).strip()
+    if len(nums) == 2:
+        return head, nums[0], nums[1]
+    if len(nums) == 1:
+        return head, nums[0], None
+    return head, None, None
+
+
+async def _qw_totals(st: dict[str, Any]) -> dict[str, Any]:
+    items = quotes.clean_items(st.get("items") or []) if st.get("items") else []
+    vat = st.get("vat_mode") or (await quotes.get_profile()).get("default_vat_mode") or "exclude"
+    return quotes.compute_totals(items, st.get("discount_type") or "amount", st.get("discount_value") or 0, vat)
+
+
+def _qw_draft_buttons(s: Settings, user: dict[str, Any], st: dict[str, Any]) -> dict[str, str]:
+    sec, uid, wid = s.action_signing_secret, int(user["id"]), st["wid"]
+    return {"settings": quote_wiz_postback(sec, "qwst", uid, wid),
+            "create": quote_wiz_postback(sec, "qwok", uid, wid),
+            "remove": quote_wiz_postback(sec, "qwrm", uid, wid),
+            "cancel": quote_wiz_postback(sec, "qwx", uid, wid)}
+
+
+async def _qw_draft_card(s: Settings, user: dict[str, Any], st: dict[str, Any], hint: str | None = None,
+                         title: str = "🧾 ร่างใบเสนอราคา") -> dict[str, Any]:
+    return flex.quote_draft_card(st, await _qw_totals(st), _qw_draft_buttons(s, user, st), title=title, hint=hint)
+
+
+async def _qw_customers() -> list[dict[str, Any]]:
+    try:
+        snap = await db.ar_snapshot()
+    except Exception:
+        log.exception("quote wizard customer lookup failed")
+        return []
+    out = []
+    for c in snap.get("customers") or []:
+        if c.get("is_active", True):
+            out.append({k: c.get(k) for k in ("customer_id", "company_name", "project_name", "contact_name", "phone",
+                                              "email", "tax_id", "address")})
+    return out
+
+
+def _qw_customer_from_ar(c: dict[str, Any]) -> dict[str, Any]:
+    return {k: c.get(k) for k in ("company_name", "project_name", "contact_name", "phone", "email", "tax_id",
+                                  "address")}
+
+
+async def _qw_customer_prompt(s: Settings, user: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    custs = (await _qw_customers())[:6]
+    st["cust_choices"] = [c.get("customer_id") for c in custs]
+    data = [quote_wiz_postback(s.action_signing_secret, "qwcu", int(user["id"]), st["wid"], str(i))
+            for i in range(len(custs))]
+    return flex.quote_customer_prompt_card(custs, data)
+
+
+async def quote_wizard_start(customer: str, text: str, user: dict[str, Any], line_user_id: str | None,
+                             s: Settings) -> list[dict[str, Any]]:
+    if not quote_caps(user)["canManage"]:
+        await _log(text, user, line_user_id, None, "quote_create_forbidden")
+        return [flex.text_message("⛔ " + QUOTE_FORBIDDEN_MSG)]
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาสร้างใบเสนอราคาในแชตส่วนตัวกับบอทครับ")]
+    st: dict[str, Any] = {"wid": secrets.token_hex(4), "step": "customer", "customer": {}, "customer_id": None,
+                          "items": []}
+    msgs: list[dict[str, Any]] = []
+    customer = (customer or "").strip()
+    if customer:
+        st["customer"] = {"company_name": customer[:200]}
+        st["step"] = "cust_extra"
+        await _qw_save(user["id"], line_user_id, st)
+        await _log(text, user, line_user_id, None, "quote_create_start")
+        return [flex.text_message(_qw_extra_prompt(customer))]
+    card = await _qw_customer_prompt(s, user, st)
+    await _qw_save(user["id"], line_user_id, st)
+    await _log(text, user, line_user_id, None, "quote_create_start")
+    msgs.append(card)
+    return msgs
+
+
+def _qw_extra_prompt(name: str) -> str:
+    return (f"👤 ลูกค้า: {name}\n\n"
+            "ถ้าต้องการใส่เบอร์โทร/เลขผู้เสียภาษี พิมพ์ได้เลย เช่น  โทร 081-234-5678 เลขผู้เสียภาษี 0123456789012\n"
+            "ถ้าไม่ต้องใส่ พิมพ์  ข้าม  เพื่อไปเพิ่มสินค้าต่อครับ")
+
+
+async def _qw_catalog(query: str, user: dict[str, Any], limit: int = 8) -> list[dict[str, Any]]:
+    wh_ids, _ = await _sales_warehouse_scope(user)
+    return await quotes.quote_catalog(query, limit, warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
+
+
+def _qw_item_from_product(p: dict[str, Any], qty: float | None, price: float | None) -> dict[str, Any]:
+    return {"product_id": p.get("id"), "sku": p.get("sku"), "name": p.get("name"), "brand": p.get("brand"),
+            "description": "", "unit": p.get("unit") or "ชิ้น", "qty": qty if qty is not None else 1,
+            "unit_price": price if price is not None else float(p.get("sale_price") or 0),
+            "discount_type": "amount", "discount_value": 0, "image_url": p.get("image_url") or ""}
+
+
+def _qw_safe_image(url: Any) -> str:
+    u = str(url or "").strip()
+    return u if u.lower().startswith("https://") else ""
+
+
+async def _qw_add_item(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any],
+                       item: dict[str, Any]) -> list[dict[str, Any]]:
+    if len(st.get("items") or []) >= QW_MAX_ITEMS:
+        return [flex.text_message(f"⚠️ เพิ่มได้สูงสุด {QW_MAX_ITEMS} รายการต่อใบในแชตครับ กด  ✅ ออกใบเสนอราคา  ได้เลย")]
+    item["image_url"] = _qw_safe_image(item.get("image_url"))
+    try:
+        cleaned = quotes.clean_items((st.get("items") or []) + [item])
+    except quotes.QuoteError as exc:
+        return [flex.text_message("⚠️ " + exc.message + "\nกรุณาพิมพ์ใหม่ หรือพิมพ์  ยกเลิก")]
+    st["items"] = cleaned
+    st["step"] = "items"
+    st.pop("pending", None)
+    st.pop("pick", None)
+    await _qw_save(user["id"], line_user_id, st)
+    return [await _qw_draft_card(s, user, st, hint="✅ เพิ่มรายการแล้ว · พิมพ์ SKU/ชื่อสินค้าเพื่อเพิ่มต่อ หรือกดปุ่มด้านล่าง")]
+
+
+async def _qw_ask_qty(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any],
+                      item: dict[str, Any], qty: float | None, price: float | None) -> list[dict[str, Any]]:
+    if qty is not None and price is not None:
+        item["qty"], item["unit_price"] = qty, price
+        return await _qw_add_item(s, user, line_user_id, st, item)
+    st["pending"] = item
+    if qty is None:
+        st["step"] = "qty"
+        await _qw_save(user["id"], line_user_id, st)
+        return [flex.text_message(f"📦 {item.get('name')}\nจำนวนเท่าไหร่ครับ? พิมพ์ตัวเลข เช่น  10\n"
+                                  "ใส่ราคาพิเศษต่อท้ายได้ เช่น  10 6.5   (พิมพ์  ยกเลิก  เพื่อออก)")]
+    item["qty"] = qty
+    st["step"] = "price"
+    await _qw_save(user["id"], line_user_id, st)
+    return [flex.text_message(f"📦 {item.get('name')} × {qty:g} {item.get('unit') or 'ชิ้น'}\n"
+                              f"ราคา/หน่วย: ใช้ราคาขาย {_qw_money(item.get('unit_price'))} บาท — พิมพ์  ข้าม\n"
+                              "หรือพิมพ์ราคาพิเศษ เช่น  6.5")]
+
+
+def _qw_money(v: Any) -> str:
+    try:
+        return f"{float(v or 0):,.2f}"
+    except (TypeError, ValueError):
+        return str(v)
+
+
+async def _qw_search_item(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any],
+                          text: str) -> list[dict[str, Any]]:
+    head, qty, price = _qw_split_qty_price(text)
+    if not head:
+        return [flex.text_message("⚠️ " + QW_ITEM_HINT)]
+    found = await _qw_catalog(head, user)
+    exact = [p for p in found if str(p.get("sku") or "").lower() == head.lower()]
+    if len(exact) == 1:
+        found = exact
+    if not found:
+        st["step"] = "items"
+        st["custom_name"] = head[:500]
+        await _qw_save(user["id"], line_user_id, st)
+        msg = flex.text_message(f"🔎 ไม่พบสินค้า '{head}' ในระบบ\n"
+                                "ถ้าต้องการเพิ่มเป็นรายการพิมพ์เอง ให้พิมพ์:\n"
+                                f"รายการเอง | {head} | จำนวน | ราคา\n"
+                                "หรือพิมพ์ SKU/ชื่ออื่นเพื่อค้นหาใหม่")
+        return [msg]
+    if len(found) == 1:
+        return await _qw_ask_qty(s, user, line_user_id, st, _qw_item_from_product(found[0], None, None), qty, price)
+    st["step"] = "pick"
+    st["pick"] = [{"p": p, "qty": qty, "price": price} for p in found]
+    st["pick"] = [{"p": {k: p.get(k) for k in ("id", "sku", "name", "brand", "unit", "sale_price", "image_url",
+                                                "available_qty")}, "qty": qty, "price": price} for p in found]
+    await _qw_save(user["id"], line_user_id, st)
+    data = [quote_wiz_postback(s.action_signing_secret, "qwpk", int(user["id"]), st["wid"], str(i))
+            for i in range(len(found))]
+    custom = quote_wiz_postback(s.action_signing_secret, "qwpk", int(user["id"]), st["wid"], "c")
+    return [flex.quote_product_pick_carousel(head, found, data, custom),
+            flex.text_message("👆 เลื่อนดูแล้วกด  ✅ เลือกสินค้านี้  หรือพิมพ์ SKU/ชื่อใหม่เพื่อค้นหาอีกครั้ง")]
+
+
+async def _qw_custom_item(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any],
+                          text: str) -> list[dict[str, Any]]:
+    parts = [p.strip() for p in text.split("|")]
+    if parts and parts[0].lower() in QW_CUSTOM_WORDS:
+        parts = parts[1:]
+    elif len(parts) == 3 and st.get("step") == "custom":
+        pass
+    if len(parts) < 3 or not parts[0]:
+        st["step"] = "custom"
+        await _qw_save(user["id"], line_user_id, st)
+        return [flex.text_message("✍️ เพิ่มรายการเอง: พิมพ์รูปแบบ\nรายการเอง | ชื่อรายการ | จำนวน | ราคา\n"
+                                  "เช่น  รายการเอง | ค่าขนส่ง | 1 | 500\n(พิมพ์  กลับ  เพื่อกลับไปร่าง)")]
+    qty = _qw_num(parts[1])
+    price = _qw_num(parts[2])
+    if qty is None or qty <= 0 or price is None or price < 0:
+        return [flex.text_message("⚠️ จำนวนและราคาต้องเป็นตัวเลข เช่น  รายการเอง | ค่าขนส่ง | 1 | 500")]
+    item = {"product_id": None, "sku": "", "name": parts[0][:500], "brand": "", "unit": "งาน",
+            "description": parts[3][:1000] if len(parts) > 3 else "", "qty": qty, "unit_price": price,
+            "discount_type": "amount", "discount_value": 0, "image_url": ""}
+    return await _qw_add_item(s, user, line_user_id, st, item)
+
+
+async def _qw_settings_card(s: Settings, user: dict[str, Any], st: dict[str, Any]) -> dict[str, Any]:
+    prof = await quotes.get_profile()
+    totals = await _qw_totals(st)
+    vd = st.get("validity_days")
+    if vd is None:
+        vd = int(prof.get("default_validity_days") or 30)
+    sec, uid, wid = s.action_signing_secret, int(user["id"]), st["wid"]
+    btns = {"vat_exclude": quote_wiz_postback(sec, "qwve", uid, wid),
+            "vat_include": quote_wiz_postback(sec, "qwvi", uid, wid),
+            "vat_none": quote_wiz_postback(sec, "qwvn", uid, wid),
+            "cancel": quote_wiz_postback(sec, "qwx", uid, wid)}
+    d = dict(st)
+    if st.get("notes") is None and prof.get("default_terms"):
+        d["notes"] = prof.get("default_terms")
+    return flex.quote_settings_card(d, totals, int(vd), btns)
+
+
+def _qw_fields(st: dict[str, Any]) -> dict[str, Any]:
+    f: dict[str, Any] = {"customer": st.get("customer") or {}, "items": st.get("items") or [],
+                         "overall_discount_type": st.get("discount_type") or "amount",
+                         "overall_discount_value": st.get("discount_value") or 0}
+    if st.get("customer_id"):
+        f["customer_id"] = st["customer_id"]
+    if st.get("vat_mode"):
+        f["vat_mode"] = st["vat_mode"]
+    if st.get("validity_days") is not None:
+        f["validity_days"] = st["validity_days"]
+    if st.get("notes") is not None:
+        f["notes"] = st["notes"]
+    return f
+
+
+async def _qw_created_messages(s: Settings, user: dict[str, Any], q: dict[str, Any]) -> list[dict[str, Any]]:
+    v = quotes.view(q)
+    sec, uid, qid = s.action_signing_secret, int(user["id"]), str(q["quote_id"])
+    btns = {"share": quote_wiz_postback(sec, "qwsh", uid, qid), "sent": quote_wiz_postback(sec, "qwsn", uid, qid)}
+    return [flex.quote_created_card(v, btns, _web_url(s, "/admin/quote"))]
+
+
+async def _qw_create(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any]) -> list[dict[str, Any]]:
+    if not st.get("items"):
+        return [flex.text_message("⚠️ ยังไม่มีรายการสินค้า กรุณาเพิ่มสินค้าอย่างน้อย 1 รายการก่อนครับ")]
+    if st.get("created_id"):
+        try:
+            q = await quotes.get_quote(st["created_id"])
+            return await _qw_created_messages(s, user, q)
+        except quotes.QuoteError:
+            pass
+    try:
+        q = await quotes.create_quote(_qw_fields(st), user)
+    except quotes.QuoteError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _qw_clear(user["id"], line_user_id)
+    await _log(f"[quote wizard] created {q['quote_no']}", user, line_user_id, None, "quote_created_line")
+    return await _qw_created_messages(s, user, q)
+
+
+async def quote_wizard_text(text: str, st: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                            s: Settings) -> list[dict[str, Any]] | None:
+    """Handle text while the quotation wizard is open. Returns None to let the text run as a normal command."""
+    raw = " ".join(text.translate(THAI_DIGITS).split())
+    low = raw.lower()
+    if low in QW_CANCEL_WORDS:
+        await _qw_clear(user["id"], line_user_id)
+        await _log(text, user, line_user_id, None, "quote_create_cancelled")
+        return [flex.text_message("❌ ยกเลิกการสร้างใบเสนอราคาแล้ว (ยังไม่มีการบันทึก)")]
+    cmd = parse_message(text)
+    if cmd.kind == "quote_create":
+        return await quote_wizard_start(cmd.query, text, user, line_user_id, s)
+    if cmd.kind not in ("search", "photo_done", "empty"):
+        # Another recognised command ends the draft and runs normally.
+        await _qw_clear(user["id"], line_user_id)
+        return None
+    step = st.get("step")
+
+    if step == "customer":
+        if low in QW_SKIP_WORDS or low in QW_BACK_WORDS:
+            return [flex.text_message("👤 กรุณาพิมพ์ชื่อลูกค้า หรือกดเลือกลูกค้าจากการ์ดด้านบนครับ")]
+        match = next((c for c in await _qw_customers()
+                      if raw.lower() in {str(c.get(k) or "").strip().lower() for k in ("company_name", "project_name")}
+                      - {""}), None)
+        if match:
+            st["customer"] = _qw_customer_from_ar(match)
+            st["customer_id"] = match.get("customer_id")
+            st["step"] = "items"
+            await _qw_save(user["id"], line_user_id, st)
+            return [await _qw_draft_card(s, user, st, title="🧾 ร่างใบเสนอราคา · ขั้นที่ 2/3"),
+                    flex.text_message(QW_ITEM_HINT)]
+        st["customer"] = {"company_name": raw[:200]}
+        st["customer_id"] = None
+        st["step"] = "cust_extra"
+        await _qw_save(user["id"], line_user_id, st)
+        return [flex.text_message(_qw_extra_prompt(raw[:200]))]
+
+    if step == "cust_extra":
+        if low not in QW_SKIP_WORDS and low not in QW_BACK_WORDS:
+            cust = dict(st.get("customer") or {})
+            m = re.search(r"(?:โทร|เบอร์|tel\.?)\s*[:.]?\s*([0-9+\-() ]{6,30})", raw, re.I)
+            if m:
+                cust["phone"] = m.group(1).strip()
+            m = re.search(r"(?:เลขผู้เสียภาษี|เลขประจำตัวผู้เสียภาษี|tax(?:\s*id)?)\s*[:.]?\s*([0-9\- ]{10,20})", raw, re.I)
+            if m:
+                cust["tax_id"] = re.sub(r"\D", "", m.group(1))[:30]
+            if not m and not cust.get("phone") and re.fullmatch(r"[0-9+\-() ]{8,20}", raw):
+                cust["phone"] = raw
+            if not cust.get("phone") and not cust.get("tax_id"):
+                cust["contact_name"] = raw[:200]
+            st["customer"] = cust
+        st["step"] = "items"
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_draft_card(s, user, st, title="🧾 ร่างใบเสนอราคา · ขั้นที่ 2/3"),
+                flex.text_message(QW_ITEM_HINT)]
+
+    if low in QW_BACK_WORDS:
+        st["step"] = "items"
+        st.pop("pending", None)
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_draft_card(s, user, st)]
+
+    if step == "qty":
+        item = dict(st.get("pending") or {})
+        if low in QW_SKIP_WORDS:
+            qty, price = 1.0, None
+        else:
+            toks = raw.replace("x", " ").replace("×", " ").split()
+            nums = [_qw_num(t) for t in toks]
+            if not toks or any(n is None for n in nums) or len(nums) > 2:
+                return [flex.text_message("⚠️ กรุณาพิมพ์จำนวนเป็นตัวเลข เช่น  10  หรือ  10 6.5 (จำนวน + ราคาพิเศษ)")]
+            qty, price = nums[0], (nums[1] if len(nums) == 2 else None)
+        if qty is None or qty <= 0:
+            return [flex.text_message("⚠️ จำนวนต้องมากกว่า 0")]
+        return await _qw_ask_qty_done(s, user, line_user_id, st, item, qty, price)
+
+    if step == "price":
+        item = dict(st.get("pending") or {})
+        if low not in QW_SKIP_WORDS:
+            v = _qw_num(raw)
+            if v is None or v < 0:
+                return [flex.text_message("⚠️ กรุณาพิมพ์ราคาเป็นตัวเลข เช่น  6.5  หรือพิมพ์  ข้าม  เพื่อใช้ราคาขาย")]
+            item["unit_price"] = v
+        return await _qw_add_item(s, user, line_user_id, st, item)
+
+    if step == "custom" or raw.split("|")[0].strip().lower() in QW_CUSTOM_WORDS:
+        if step == "custom" and "|" not in raw and low not in QW_CUSTOM_WORDS:
+            return [flex.text_message("✍️ กรุณาพิมพ์รูปแบบ  ชื่อรายการ | จำนวน | ราคา  เช่น  ค่าขนส่ง | 1 | 500\n"
+                                      "(หรือพิมพ์  กลับ  เพื่อกลับไปร่าง)")]
+        return await _qw_custom_item(s, user, line_user_id, st, raw)
+
+    if step == "settings":
+        m = re.fullmatch(r"(?:ส่วนลด|ลด)\s*([0-9.,]+)\s*(%|เปอร์เซ็นต์|บาท)?", raw)
+        if m:
+            v = _qw_num(m.group(1))
+            pct = m.group(2) in ("%", "เปอร์เซ็นต์")
+            if v is None or v < 0 or (pct and v > 100):
+                return [flex.text_message("⚠️ ส่วนลดไม่ถูกต้อง")]
+            trial = dict(st, discount_type="percent" if pct else "amount", discount_value=v)
+            try:
+                await _qw_totals(trial)
+            except quotes.QuoteError as exc:
+                return [flex.text_message("⚠️ " + exc.message)]
+            st.update(discount_type=trial["discount_type"], discount_value=v)
+            await _qw_save(user["id"], line_user_id, st)
+            return [await _qw_settings_card(s, user, st)]
+        m = re.fullmatch(r"(?:ยืนราคา|อายุใบเสนอราคา)\s*([0-9]+)\s*(?:วัน)?", raw)
+        if m:
+            n = int(m.group(1))
+            if n > 3650:
+                return [flex.text_message("⚠️ จำนวนวันที่ยืนราคาต้องอยู่ระหว่าง 0–3650")]
+            st["validity_days"] = n
+            await _qw_save(user["id"], line_user_id, st)
+            return [await _qw_settings_card(s, user, st)]
+        if raw.startswith("vat") or raw.startswith("แวต") or raw.startswith("ภาษี"):
+            mode = ("none" if ("ไม่" in raw or "none" in low) else
+                    "include" if ("รวม" in raw or "include" in low) else
+                    "exclude" if ("แยก" in raw or "exclude" in low) else None)
+            if mode:
+                st["vat_mode"] = mode
+                await _qw_save(user["id"], line_user_id, st)
+                return [await _qw_settings_card(s, user, st)]
+        m = re.match(r"^(?:หมายเหตุ|note)\s*[:.]?\s*(.*)$", raw, re.I)
+        if m:
+            st["notes"] = m.group(1).strip()[:3000]
+            await _qw_save(user["id"], line_user_id, st)
+            return [await _qw_settings_card(s, user, st)]
+        return [flex.text_message("⚙️ ตั้งค่า: พิมพ์  ส่วนลด 500 / ส่วนลด 5% / ยืนราคา 15 / หมายเหตุ ...\n"
+                                  "หรือกดปุ่ม VAT แล้วพิมพ์  กลับ  เพื่อกลับไปร่าง")]
+
+    if low in QW_ADD_WORDS:
+        st["step"] = "items"
+        await _qw_save(user["id"], line_user_id, st)
+        return [flex.text_message(QW_ITEM_HINT)]
+
+    if low in ("ออกใบเสนอราคาเลย", "ยืนยันออกใบเสนอราคา"):
+        return await _qw_create(s, user, line_user_id, st)
+
+    # items / pick: treat text as product search
+    return await _qw_search_item(s, user, line_user_id, st, raw)
+
+
+async def _qw_ask_qty_done(s: Settings, user: dict[str, Any], line_user_id: str, st: dict[str, Any],
+                           item: dict[str, Any], qty: float, price: float | None) -> list[dict[str, Any]]:
+    item["qty"] = qty
+    if price is not None:
+        item["unit_price"] = price
+        return await _qw_add_item(s, user, line_user_id, st, item)
+    st["pending"] = item
+    st["step"] = "price"
+    await _qw_save(user["id"], line_user_id, st)
+    return [flex.text_message(f"📦 {item.get('name')} × {qty:g} {item.get('unit') or 'ชิ้น'}\n"
+                              f"ราคา/หน่วย: ใช้ราคาขาย {_qw_money(item.get('unit_price'))} บาท — พิมพ์  ข้าม\n"
+                              "หรือพิมพ์ราคาพิเศษ เช่น  6.5")]
+
+
+async def handle_quote_wiz_postback(pact: str, params: dict[str, list[str]], user: dict[str, Any],
+                                    line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not quote_caps(user)["canManage"]:
+        return [flex.text_message("⛔ " + QUOTE_FORBIDDEN_MSG)]
+    wid, extra, err = _qw_verify(s.action_signing_secret, pact, params, user)
+    if err or not wid:
+        return [flex.text_message("⚠️ " + (err or "ปุ่มไม่ถูกต้อง"))]
+
+    if pact in ("qwsh", "qwsn"):
+        try:
+            if pact == "qwsh":
+                q = await quotes.share_quote(wid, "create", user)
+            else:
+                cur = await quotes.get_quote(wid)
+                q = cur if cur.get("status") == "sent" else await quotes.set_status(wid, "sent", user)
+        except quotes.QuoteError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        v = quotes.view(q)
+        if pact == "qwsn":
+            await _log(f"[postback] quote sent {v['quote_no']}", user, line_user_id, None, "quote_marked_sent")
+            return [flex.text_message(f"📨 เปลี่ยนสถานะ {v['quote_no']} เป็น \"ส่งแล้ว\" เรียบร้อยครับ")]
+        await _log(f"[postback] quote share {v['quote_no']}", user, line_user_id, None, "quote_share_line")
+        base = _web_url(s, "")
+        if not v.get("share_path"):
+            return [flex.text_message("⚠️ สร้างลิงก์ไม่สำเร็จ กรุณาลองที่หน้าเว็บ /admin/quote")]
+        if not base:
+            return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่าลิงก์เว็บหลัก (PUBLIC_BASE_URL) จึงยังสร้างลิงก์เต็มให้ลูกค้าไม่ได้\n"
+                                      "สร้างลิงก์ได้ที่หน้าเว็บ /admin/quote ครับ")]
+        url = base + v["share_path"]
+        cust = flex._quote_customer_name(v)
+        t = v.get("totals") or {}
+        share = (f"เรียน {cust}\nบริษัทขอส่งใบเสนอราคาเลขที่ {v['quote_no']} "
+                 f"ยอดสุทธิ {_qw_money(t.get('grand_total'))} บาท (ยืนราคาถึง {v.get('valid_until') or '-'})\n"
+                 f"ดูใบเสนอราคาได้ที่: {url}\nขอบคุณครับ")
+        return [flex.text_message(f"🔗 ลิงก์ใบเสนอราคา {v['quote_no']} สำหรับลูกค้า:\n{url}"),
+                flex.text_message(share)]
+
+    if not line_user_id:
+        return []
+    st = await _qw_load(user["id"], line_user_id)
+    if not st or st.get("wid") != wid:
+        return [flex.text_message("⌛ ร่างใบเสนอราคานี้หมดอายุหรือถูกยกเลิกแล้ว กรุณาพิมพ์  สร้างใบเสนอราคา  เพื่อเริ่มใหม่ครับ")]
+
+    if pact == "qwx":
+        await _qw_clear(user["id"], line_user_id)
+        await _log("[postback] quote wizard cancel", user, line_user_id, None, "quote_create_cancelled")
+        return [flex.text_message("❌ ยกเลิกการสร้างใบเสนอราคาแล้ว (ยังไม่มีการบันทึก)")]
+
+    if pact == "qwcu":
+        choices = st.get("cust_choices") or []
+        if not extra.isdigit() or int(extra) >= len(choices):
+            return [flex.text_message("⚠️ ไม่พบลูกค้าที่เลือก กรุณาพิมพ์ชื่อลูกค้าแทน")]
+        cid = choices[int(extra)]
+        cust = next((c for c in await _qw_customers() if c.get("customer_id") == cid), None)
+        if not cust:
+            return [flex.text_message("⚠️ ไม่พบลูกค้าที่เลือก กรุณาพิมพ์ชื่อลูกค้าแทน")]
+        st["customer"] = _qw_customer_from_ar(cust)
+        st["customer_id"] = cid
+        st["step"] = "items"
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_draft_card(s, user, st, title="🧾 ร่างใบเสนอราคา · ขั้นที่ 2/3"),
+                flex.text_message(QW_ITEM_HINT)]
+
+    if pact == "qwpk":
+        if extra == "c":
+            return await _qw_custom_item(s, user, line_user_id, st, "รายการเอง")
+        picks = st.get("pick") or []
+        if not extra.isdigit() or int(extra) >= len(picks):
+            return [flex.text_message("⚠️ ตัวเลือกนี้หมดอายุแล้ว กรุณาค้นหาสินค้าใหม่")]
+        pk = picks[int(extra)]
+        return await _qw_ask_qty(s, user, line_user_id, st, _qw_item_from_product(pk["p"], None, None),
+                                 pk.get("qty"), pk.get("price"))
+
+    if pact == "qwrm":
+        if st.get("items"):
+            st["items"] = st["items"][:-1]
+        st["step"] = "items"
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_draft_card(s, user, st, hint="🗑️ ลบรายการล่าสุดแล้ว")]
+
+    if pact == "qwst":
+        if not st.get("items"):
+            return [flex.text_message("⚠️ เพิ่มสินค้าอย่างน้อย 1 รายการก่อนตั้งค่าครับ")]
+        st["step"] = "settings"
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_settings_card(s, user, st)]
+
+    if pact in ("qwve", "qwvi", "qwvn"):
+        st["vat_mode"] = {"qwve": "exclude", "qwvi": "include", "qwvn": "none"}[pact]
+        st["step"] = "settings"
+        await _qw_save(user["id"], line_user_id, st)
+        return [await _qw_settings_card(s, user, st)]
+
+    if pact == "qwok":
+        return await _qw_create(s, user, line_user_id, st)
+    return []
 
 
 app = create_app()
