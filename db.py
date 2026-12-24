@@ -2324,6 +2324,7 @@ AUDIT_LOG_TYPES = (
     PRODUCT_PERM_EVENT, LOW_STOCK_ALERT_EVENT,
     "user_perm_logistics", "shipment_event",  # UO-19
     "user_perm_ocr", "ocr_scan", "accounting_entry",  # UO-20
+    "rma_event", "stocktake_event",  # UO-21
 )
 
 
@@ -4009,4 +4010,748 @@ async def clear_pending_ocr(user_id: int, line_user_id: str) -> None:
     await execute(
         "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
         (user_id, line_user_id, "[ocr] cleared", OCR_PENDING_CLEARED),
+    )
+
+
+# ------------------------------------------------------------------ UO-21: RMA / damaged returns + stock take (append-only JSON events in chatbot_logs)
+RMA_EVENT = "rma_event"
+STOCKTAKE_EVENT = "stocktake_event"
+RMA_STATUSES = ("open", "inspecting", "resolved", "cancelled")
+RMA_STATUS_TH = {"open": "รอตรวจสอบ", "inspecting": "กำลังตรวจ", "resolved": "ปิดเคส", "cancelled": "ยกเลิก"}
+RMA_RESOLUTIONS = ("restock", "damaged_claim", "supplier_return", "scrap")
+RMA_RESOLUTION_TH = {"restock": "คืนเข้าสต็อกขายได้", "damaged_claim": "พักรอเคลม",
+                     "supplier_return": "ส่งคืนซัพพลายเออร์", "scrap": "ตัดชำรุด/จำหน่ายออก"}
+RMA_REASONS = ("damaged_transit", "defective", "wrong_size", "wrong_item", "project_surplus", "other")
+RMA_REASON_TH = {"damaged_transit": "เสียหายระหว่างขนส่ง", "defective": "สินค้าชำรุด/บกพร่อง",
+                 "wrong_size": "ผิดขนาด", "wrong_item": "ผิดรุ่น/ผิดรายการ", "project_surplus": "เหลือจากโครงการ",
+                 "other": "อื่น ๆ"}
+RMA_REASON_WORDS = {
+    "เสียหาย": "damaged_transit", "ขนส่ง": "damaged_transit", "แตก": "damaged_transit", "ร้าว": "damaged_transit",
+    "ชำรุด": "defective", "เสีย": "defective", "บกพร่อง": "defective", "รั่ว": "defective",
+    "ผิดขนาด": "wrong_size", "ขนาด": "wrong_size", "ผิดรุ่น": "wrong_item", "ผิดรายการ": "wrong_item",
+    "ผิดสินค้า": "wrong_item", "เหลือ": "project_surplus", "เหลือจากโครงการ": "project_surplus", "อื่น": "other",
+    "อื่นๆ": "other", "อื่น ๆ": "other",
+}
+STOCKTAKE_STATUSES = ("draft", "submitted", "approved", "cancelled")
+STOCKTAKE_STATUS_TH = {"draft": "กำลังนับ", "submitted": "รออนุมัติ", "approved": "อนุมัติและปรับยอดแล้ว",
+                       "cancelled": "ยกเลิก"}
+_UO21_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class RmaError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+class StockTakeError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def normalize_rma_reason(value: Any) -> str:
+    v = str(value or "").strip()
+    if not v:
+        return "other"
+    low = v.lower()
+    if low in RMA_REASONS:
+        return low
+    if v in RMA_REASON_WORDS:
+        return RMA_REASON_WORDS[v]
+    for th, key in RMA_REASON_TH.items():
+        if v == key:
+            return th
+    for word, key in RMA_REASON_WORDS.items():
+        if word in v:
+            return key
+    return "other"
+
+
+def _uo21_now() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _uo21_actor(actor: dict[str, Any] | None) -> dict[str, Any]:
+    actor = actor or {}
+    return {"by_id": actor.get("id"), "by": actor.get("username"), "by_name": actor.get("full_name")}
+
+
+async def _uo21_lock(conn: Any, key: str) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo21:" + key,))
+
+
+async def _uo21_append(conn: Any, event: str, state: dict[str, Any], actor: dict[str, Any] | None,
+                       line_user_id: str | None = None) -> None:
+    import json
+
+    clean = {k: v for k, v in state.items() if not k.startswith("_")}
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        ((actor or {}).get("id"), line_user_id, json.dumps(clean, ensure_ascii=False, default=str), event),
+    )
+
+
+async def _uo21_latest(event: str, id_key: str, conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    try:
+        rows = await _rows_of_type(event, conn)
+    except RuntimeError:
+        return {}  # pool not initialised (unit tests with fake DB)
+    except Exception:
+        log.exception("uo21 event read failed")
+        return {}
+    latest: dict[str, dict[str, Any]] = {}
+    for d in rows:
+        k = str(d.get(id_key) or "")
+        if k:
+            latest[k] = d
+    return latest
+
+
+def _uo21_hist(state: dict[str, Any], entry: dict[str, Any]) -> None:
+    hist = list(state.get("history") or [])
+    hist.append(entry)
+    state["history"] = hist[-200:]
+
+
+def _uo21_new_id(prefix: str, used: set[str]) -> str:
+    import secrets
+
+    day = _bkk_today().strftime("%y%m%d")
+    for _ in range(80):
+        rid = f"{prefix}-{day}-" + "".join(secrets.choice(_UO21_ALPHABET) for _ in range(4))
+        if rid not in used:
+            return rid
+    raise RmaError("สร้างรหัสไม่สำเร็จ กรุณาลองใหม่", 500)
+
+
+# ---------------------------------------------------------------- stock posting on a caller-owned connection
+async def _uo21_post_in(conn: Any, product_id: int, warehouse_id: int, qty: int, ref_no: str, note: str,
+                        user_id: int, idem_key: str) -> dict[str, Any]:
+    """Add qty to on_hand and log an IN movement, inside the caller's transaction (same rules as receive_stock:
+    row lock, idempotency key, upper bound). Permission is checked by the RMA layer before calling."""
+    cur = await conn.execute("SELECT id FROM stock_movements WHERE idempotency_key = %s", (idem_key,))
+    if await cur.fetchone():
+        return {"posted": False, "already": True}
+    before, reserved = await _lock_inventory(conn, product_id, warehouse_id)
+    cur = await conn.execute("SELECT id FROM stock_movements WHERE idempotency_key = %s", (idem_key,))
+    if await cur.fetchone():
+        return {"posted": False, "already": True}
+    after = before + qty
+    if after > MAX_STOCK_QTY * 10:
+        raise RmaError("ยอดคงเหลือหลังคืนเข้าสต็อกสูงเกินกว่าที่ระบบรองรับ", 400)
+    await conn.execute("UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() "
+                       "WHERE product_id = %s AND warehouse_id = %s", (after, product_id, warehouse_id))
+    cur = await conn.execute(
+        """
+        INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                     created_by, idempotency_key)
+        VALUES (%s, %s, 'IN', %s, %s, %s, %s, %s) RETURNING id
+        """,
+        (product_id, warehouse_id, qty, ref_no, note[:500], user_id, idem_key),
+    )
+    mv = await cur.fetchone()
+    return {"posted": True, "movement_id": int(mv["id"]), "on_hand_before": before, "on_hand_after": after,
+            "available_after": after - reserved}
+
+
+async def _uo21_post_adjust(conn: Any, product_id: int, warehouse_id: int, new_on_hand: int, ref_no: str,
+                            note: str, user_id: int, idem_key: str) -> dict[str, Any]:
+    """Set on_hand to the counted value and log an ADJUST movement inside the caller's transaction (same rules as
+    adjust_stock: row lock, never below reserved_qty, never negative). Inventory row must already be locked."""
+    if new_on_hand < 0:
+        raise StockTakeError("ยอดนับต้องไม่ติดลบ", 400)
+    cur = await conn.execute(
+        "SELECT on_hand_qty, reserved_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s",
+        (product_id, warehouse_id))
+    row = await cur.fetchone()
+    before = int(row["on_hand_qty"]) if row else 0
+    reserved = int(row["reserved_qty"]) if row else 0
+    if new_on_hand < reserved:
+        raise StockTakeError(f"ยอดนับ {new_on_hand} น้อยกว่ายอดที่ถูกจองไว้ {reserved}", 409)
+    change = new_on_hand - before
+    if change == 0:
+        return {"posted": False, "on_hand_before": before, "on_hand_after": before, "reserved": reserved,
+                "qty_change": 0}
+    await conn.execute("UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() "
+                       "WHERE product_id = %s AND warehouse_id = %s", (new_on_hand, product_id, warehouse_id))
+    cur = await conn.execute(
+        """
+        INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                     created_by, idempotency_key)
+        VALUES (%s, %s, 'ADJUST', %s, %s, %s, %s, %s) RETURNING id
+        """,
+        (product_id, warehouse_id, change, ref_no, note[:500], user_id, idem_key),
+    )
+    mv = await cur.fetchone()
+    return {"posted": True, "movement_id": int(mv["id"]), "on_hand_before": before, "on_hand_after": new_on_hand,
+            "reserved": reserved, "qty_change": change}
+
+
+# ---------------------------------------------------------------- RMA
+async def _uo21_product(conn: Any, sku: str) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        "SELECT id, sku, name, unit FROM products WHERE upper(sku) = upper(%s) AND is_active = TRUE",
+        ((sku or "").strip(),))
+    return await cur.fetchone()
+
+
+async def _uo21_warehouse(conn: Any, code: str) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        "SELECT id, code, name FROM warehouses WHERE upper(code) = upper(%s) AND is_active = TRUE",
+        ((code or "").strip(),))
+    return await cur.fetchone()
+
+
+async def create_rma(fields: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                     line_user_id: str | None = None) -> dict[str, Any]:
+    ref = str(fields.get("ref_no") or "").strip()
+    if not ref:
+        raise RmaError("กรุณาระบุเลขที่เอกสารอ้างอิง (ใบกำกับ/ใบสั่งซื้อ/ใบส่งของ)")
+    if len(ref) > 64:
+        raise RmaError("เลขที่เอกสารยาวเกิน 64 ตัวอักษร")
+    try:
+        qty = int(fields.get("qty"))
+    except (TypeError, ValueError):
+        raise RmaError("จำนวนต้องเป็นจำนวนเต็ม") from None
+    if qty <= 0:
+        raise RmaError("จำนวนต้องมากกว่า 0")
+    if qty > MAX_STOCK_QTY:
+        raise RmaError("จำนวนมากเกินไป")
+    sku = str(fields.get("sku") or "").strip()
+    if not sku:
+        raise RmaError("กรุณาระบุรหัสสินค้า (SKU)")
+    wh_code = str(fields.get("warehouse_code") or "WH-01").strip() or "WH-01"
+    reason_raw = str(fields.get("reason") or "").strip()
+    reason = normalize_rma_reason(reason_raw)
+    note = str(fields.get("note") or "").strip() or None
+    if reason == "other" and reason_raw and reason_raw.lower() not in ("other", "อื่น", "อื่นๆ", "อื่น ๆ") \
+            and reason_raw != RMA_REASON_TH["other"] and not note:
+        note = reason_raw[:500]
+    if note:
+        note = note[:500]
+    party = str(fields.get("party_name") or "").strip()[:200] or None
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _uo21_lock(conn, "rma:create")
+            product = await _uo21_product(conn, sku)
+            if not product:
+                raise RmaError(f"ไม่พบรหัสสินค้า {sku}", 404)
+            wh = await _uo21_warehouse(conn, wh_code)
+            if not wh:
+                raise RmaError(f"ไม่พบรหัสคลัง {wh_code}", 404)
+            existing = await _uo21_latest(RMA_EVENT, "rma_id", conn)
+            rid = _uo21_new_id("RMA", set(existing))
+            state = {
+                "rma_id": rid, "ref_no": ref, "sku": product["sku"], "product_id": int(product["id"]),
+                "product_name": product["name"], "unit": product.get("unit") or "ชิ้น",
+                "warehouse_id": int(wh["id"]), "warehouse_code": wh["code"], "warehouse_name": wh["name"],
+                "qty": qty, "reason": reason, "reason_text": reason_raw[:200] or None, "note": note,
+                "party_name": party, "photos": [], "status": "open", "resolution": None, "stock_posted": False,
+                "created_at": now, "updated_at": now, "created_by": actor.get("username"), "source": source,
+                "history": [{"at": now, "event": "create", "status": "open", "from_status": None, "note": None,
+                             "source": source, **_uo21_actor(actor)}],
+                "last_event": "create",
+            }
+            await _uo21_append(conn, RMA_EVENT, state, actor, line_user_id)
+    return state
+
+
+def rma_summary(rows: list[dict[str, Any]]) -> dict[str, int]:
+    out = {"open_cases": 0, "claim_qty": 0, "restocked_qty": 0, "returned_scrap_qty": 0}
+    for d in rows:
+        st = d.get("status")
+        q = int(d.get("qty") or 0)
+        if st in ("open", "inspecting"):
+            out["open_cases"] += 1
+            out["claim_qty"] += q
+        elif st == "resolved":
+            res = d.get("resolution")
+            if res == "damaged_claim":
+                out["claim_qty"] += q
+            elif res == "restock":
+                out["restocked_qty"] += q
+            elif res in ("supplier_return", "scrap"):
+                out["returned_scrap_qty"] += q
+    return out
+
+
+async def list_rmas(status: str | None = None, q: str | None = None) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    rows = list((await _uo21_latest(RMA_EVENT, "rma_id")).values())
+    term = (q or "").strip().lower()
+    if term:
+        rows = [d for d in rows if term in " ".join(str(d.get(k) or "") for k in (
+            "rma_id", "ref_no", "sku", "product_name", "party_name", "note", "warehouse_code")).lower()]
+    counts = {s: 0 for s in RMA_STATUSES}
+    for d in rows:
+        if d.get("status") in counts:
+            counts[d["status"]] += 1
+    counts["all"] = len(rows)
+    summary = rma_summary(rows)
+    if status and status != "all":
+        rows = [d for d in rows if d.get("status") == status]
+    rows.sort(key=lambda d: (str(d.get("updated_at") or ""), d.get("_log_id", 0)), reverse=True)
+    return rows, {"counts": counts, "summary": summary}
+
+
+async def get_rma(rma_id: str) -> dict[str, Any] | None:
+    rid = (rma_id or "").strip().upper()
+    return (await _uo21_latest(RMA_EVENT, "rma_id")).get(rid)
+
+
+async def _rma_mutate_locked(conn: Any, rma_id: str) -> dict[str, Any]:
+    rid = (rma_id or "").strip().upper()
+    await _uo21_lock(conn, "rma:" + rid)
+    cur = (await _uo21_latest(RMA_EVENT, "rma_id", conn)).get(rid)
+    if cur is None:
+        raise RmaError("ไม่พบเคสรับคืนนี้", 404)
+    cur = dict(cur)
+    cur.pop("_log_id", None)
+    return cur
+
+
+async def set_rma_status(rma_id: str, new_status: str, actor: dict[str, Any], source: str = "web",
+                         line_user_id: str | None = None, note: str | None = None,
+                         expected_status: str | None = None) -> dict[str, Any]:
+    """open -> inspecting, or cancel (open/inspecting)."""
+    if new_status not in ("inspecting", "cancelled"):
+        raise RmaError("สถานะไม่ถูกต้อง")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _rma_mutate_locked(conn, rma_id)
+            old = cur.get("status")
+            if expected_status is not None and old != expected_status:
+                raise RmaError(f"สถานะเปลี่ยนไปแล้ว (ปัจจุบัน: {RMA_STATUS_TH.get(old, old)}) ไม่ทำรายการซ้ำ", 409)
+            if old in ("resolved", "cancelled"):
+                raise RmaError(f"เคสนี้{RMA_STATUS_TH.get(old, old)}แล้ว เปลี่ยนสถานะไม่ได้", 409)
+            if new_status == "inspecting" and old == "inspecting":
+                raise RmaError("เคสนี้อยู่ระหว่างตรวจสอบอยู่แล้ว", 409)
+            now = _uo21_now()
+            cur["status"] = new_status
+            cur["updated_at"] = now
+            cur["last_event"] = "cancel" if new_status == "cancelled" else "status"
+            _uo21_hist(cur, {"at": now, "event": cur["last_event"], "status": new_status, "from_status": old,
+                             "note": (note or None), "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, RMA_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+async def resolve_rma(rma_id: str, resolution: str, actor: dict[str, Any], source: str = "web",
+                      line_user_id: str | None = None, note: str | None = None,
+                      expected_status: str | None = None) -> dict[str, Any]:
+    """Close a case. Only 'restock' posts an IN movement (once, guarded by stock_posted + idempotency key),
+    in the SAME transaction as the closing event."""
+    resolution = (resolution or "").strip().lower()
+    if resolution not in RMA_RESOLUTIONS:
+        raise RmaError("ผลการปิดเคสไม่ถูกต้อง (restock / damaged_claim / supplier_return / scrap)")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _rma_mutate_locked(conn, rma_id)
+            old = cur.get("status")
+            if old == "resolved":
+                raise RmaError("เคสนี้ปิดไปแล้ว (" + RMA_RESOLUTION_TH.get(cur.get("resolution"), "") + ") ไม่ทำรายการซ้ำ",
+                               409)
+            if old == "cancelled":
+                raise RmaError("เคสนี้ถูกยกเลิกแล้ว ปิดเคสไม่ได้", 409)
+            if expected_status is not None and old != expected_status:
+                raise RmaError(f"สถานะเปลี่ยนไปแล้ว (ปัจจุบัน: {RMA_STATUS_TH.get(old, old)}) ไม่ทำรายการซ้ำ", 409)
+            now = _uo21_now()
+            posted = None
+            if resolution == "restock":
+                if cur.get("stock_posted"):
+                    raise RmaError("เคสนี้คืนเข้าสต็อกไปแล้ว ไม่บันทึกซ้ำ", 409)
+                cur2 = await conn.execute("SELECT id FROM products WHERE id = %s AND is_active = TRUE",
+                                          (int(cur["product_id"]),))
+                if not await cur2.fetchone():
+                    raise RmaError("สินค้านี้ถูกปิดใช้งานแล้ว คืนเข้าสต็อกไม่ได้", 409)
+                posted = await _uo21_post_in(
+                    conn, int(cur["product_id"]), int(cur["warehouse_id"]), int(cur["qty"]), str(cur["rma_id"]),
+                    f"คืนเข้าสต็อกจากเคสรับคืน {cur['rma_id']} (เอกสาร {cur.get('ref_no')})", int(actor["id"]),
+                    "rma-restock:" + str(cur["rma_id"]))
+                if posted.get("already"):
+                    raise RmaError("เคสนี้คืนเข้าสต็อกไปแล้ว ไม่บันทึกซ้ำ", 409)
+                cur["stock_posted"] = True
+                cur["stock_movement_id"] = posted.get("movement_id")
+                cur["on_hand_after"] = posted.get("on_hand_after")
+            cur["status"] = "resolved"
+            cur["resolution"] = resolution
+            cur["resolved_at"] = now
+            cur["resolved_by"] = actor.get("username")
+            cur["resolution_note"] = (note or "").strip()[:500] or None
+            cur["updated_at"] = now
+            cur["last_event"] = "resolve"
+            _uo21_hist(cur, {"at": now, "event": "resolve", "status": "resolved", "from_status": old,
+                             "resolution": resolution, "note": cur["resolution_note"], "source": source,
+                             **_uo21_actor(actor)})
+            await _uo21_append(conn, RMA_EVENT, cur, actor, line_user_id)
+            if posted:
+                cur["_posted"] = posted
+            return cur
+
+
+async def add_rma_photo(rma_id: str, photo: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                        line_user_id: str | None = None) -> dict[str, Any]:
+    url = str(photo.get("url") or "")
+    if not url.startswith("https://"):
+        raise RmaError("ลิงก์รูปต้องขึ้นต้นด้วย https://")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _rma_mutate_locked(conn, rma_id)
+            photos = list(cur.get("photos") or [])
+            if len(photos) >= 10:
+                raise RmaError("แนบรูปได้สูงสุด 10 รูปต่อเคส", 409)
+            now = _uo21_now()
+            photos.append({"url": url, "path": photo.get("path"), "at": now, "by": actor.get("username")})
+            cur["photos"] = photos
+            cur["updated_at"] = now
+            cur["last_event"] = "photo"
+            _uo21_hist(cur, {"at": now, "event": "photo", "status": cur.get("status"), "from_status": cur.get("status"),
+                             "note": None, "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, RMA_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+# ---------------------------------------------------------------- stock take
+async def _st_snapshot(conn: Any, product_id: int, warehouse_id: int) -> tuple[int, int]:
+    cur = await conn.execute(
+        "SELECT on_hand_qty, reserved_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s",
+        (product_id, warehouse_id))
+    row = await cur.fetchone()
+    return (int(row["on_hand_qty"]), int(row["reserved_qty"])) if row else (0, 0)
+
+
+def _st_item(product: dict[str, Any], on_hand: int, reserved: int, counted: int | None, note: str | None,
+             actor: dict[str, Any], now: str) -> dict[str, Any]:
+    return {"product_id": int(product["id"]), "sku": product["sku"], "name": product["name"],
+            "unit": product.get("unit") or "ชิ้น", "system_on_hand": on_hand, "reserved_qty": reserved,
+            "counted_qty": counted, "variance": (counted - on_hand) if counted is not None else None,
+            "note": note, "counted_by": actor.get("username") if counted is not None else None,
+            "counted_at": now if counted is not None else None}
+
+
+async def create_stocktake(warehouse_code: str, actor: dict[str, Any], title: str | None = None,
+                           ref_no: str | None = None, preload: bool = False, source: str = "web",
+                           line_user_id: str | None = None) -> dict[str, Any]:
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _uo21_lock(conn, "st:create")
+            wh = await _uo21_warehouse(conn, warehouse_code)
+            if not wh:
+                raise StockTakeError(f"ไม่พบรหัสคลัง {warehouse_code}", 404)
+            existing = await _uo21_latest(STOCKTAKE_EVENT, "count_id", conn)
+            cid = _uo21_new_id("ST", set(existing))
+            items: list[dict[str, Any]] = []
+            if preload:
+                cur = await conn.execute(
+                    """
+                    SELECT p.id, p.sku, p.name, p.unit, i.on_hand_qty, i.reserved_qty
+                    FROM inventory i JOIN products p ON p.id = i.product_id
+                    WHERE i.warehouse_id = %s AND p.is_active = TRUE
+                      AND (i.on_hand_qty <> 0 OR i.reserved_qty <> 0)
+                    ORDER BY p.sku
+                    """, (wh["id"],))
+                for r in await cur.fetchall():
+                    items.append(_st_item(r, int(r["on_hand_qty"]), int(r["reserved_qty"]), None, None, actor, now))
+            ref = (ref_no or "").strip()[:64] or cid
+            state = {"count_id": cid, "warehouse_id": int(wh["id"]), "warehouse_code": wh["code"],
+                     "warehouse_name": wh["name"], "ref_no": ref, "title": (title or "").strip()[:200] or None,
+                     "note": None, "status": "draft", "items": items, "created_at": now, "updated_at": now,
+                     "created_by": actor.get("username"), "source": source,
+                     "history": [{"at": now, "event": "create", "status": "draft", "source": source,
+                                  **_uo21_actor(actor)}],
+                     "last_event": "create"}
+            await _uo21_append(conn, STOCKTAKE_EVENT, state, actor, line_user_id)
+    return state
+
+
+async def list_stocktakes(status: str | None = None, warehouse_code: str | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rows = list((await _uo21_latest(STOCKTAKE_EVENT, "count_id")).values())
+    if warehouse_code:
+        rows = [d for d in rows if str(d.get("warehouse_code", "")).upper() == warehouse_code.strip().upper()]
+    counts = {s: 0 for s in STOCKTAKE_STATUSES}
+    for d in rows:
+        if d.get("status") in counts:
+            counts[d["status"]] += 1
+    counts["all"] = len(rows)
+    if status and status != "all":
+        rows = [d for d in rows if d.get("status") == status]
+    rows.sort(key=lambda d: (str(d.get("updated_at") or ""), d.get("_log_id", 0)), reverse=True)
+    return rows, counts
+
+
+async def get_stocktake(count_id: str) -> dict[str, Any] | None:
+    return (await _uo21_latest(STOCKTAKE_EVENT, "count_id")).get((count_id or "").strip().upper())
+
+
+async def find_open_stocktake_for_warehouse(warehouse_code: str) -> dict[str, Any] | None:
+    rows, _ = await list_stocktakes("draft", warehouse_code)
+    return rows[0] if rows else None
+
+
+async def refresh_stocktake_view(state: dict[str, Any]) -> dict[str, Any]:
+    """Attach live on_hand/reserved per item for display (does not write anything)."""
+    out = dict(state)
+    items = []
+    for it in state.get("items") or []:
+        it = dict(it)
+        try:
+            row = await fetch_one(
+                "SELECT on_hand_qty, reserved_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s",
+                (int(it["product_id"]), int(state["warehouse_id"])))
+        except RuntimeError:
+            row = None
+        it["live_on_hand"] = int(row["on_hand_qty"]) if row else 0
+        it["live_reserved"] = int(row["reserved_qty"]) if row else 0
+        items.append(it)
+    out["items"] = items
+    return out
+
+
+async def _st_mutate_locked(conn: Any, count_id: str) -> dict[str, Any]:
+    cid = (count_id or "").strip().upper()
+    await _uo21_lock(conn, "st:" + cid)
+    cur = (await _uo21_latest(STOCKTAKE_EVENT, "count_id", conn)).get(cid)
+    if cur is None:
+        raise StockTakeError("ไม่พบรอบนับสต็อกนี้", 404)
+    cur = dict(cur)
+    cur.pop("_log_id", None)
+    return cur
+
+
+async def count_stocktake_item(count_id: str, product: dict[str, Any], counted_qty: int | None,
+                               actor: dict[str, Any], note: str | None = None, source: str = "web",
+                               line_user_id: str | None = None) -> tuple[dict[str, Any], dict[str, Any]]:
+    """Record / update a counted qty (or add an uncounted line when counted_qty is None). Never touches inventory."""
+    if counted_qty is not None:
+        counted_qty = int(counted_qty)
+        if counted_qty < 0:
+            raise StockTakeError("จำนวนที่นับต้องไม่ติดลบ")
+        if counted_qty > MAX_STOCK_QTY * 10:
+            raise StockTakeError("จำนวนมากเกินไป")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _st_mutate_locked(conn, count_id)
+            if cur.get("status") != "draft":
+                raise StockTakeError(
+                    f"รอบนับนี้อยู่ในสถานะ '{STOCKTAKE_STATUS_TH.get(cur.get('status'), cur.get('status'))}' "
+                    "บันทึกยอดนับไม่ได้", 409)
+            now = _uo21_now()
+            on_hand, reserved = await _st_snapshot(conn, int(product["id"]), int(cur["warehouse_id"]))
+            items = [dict(i) for i in (cur.get("items") or [])]
+            found = None
+            for it in items:
+                if int(it["product_id"]) == int(product["id"]):
+                    found = it
+            if found is None:
+                found = _st_item(product, on_hand, reserved, None, None, actor, now)
+                items.append(found)
+            else:
+                # refresh snapshot to the system qty at the moment of counting
+                found["system_on_hand"] = on_hand
+                found["reserved_qty"] = reserved
+            if counted_qty is not None:
+                found["counted_qty"] = counted_qty
+                found["counted_by"] = actor.get("username")
+                found["counted_at"] = now
+            if note is not None:
+                found["note"] = (note or "").strip()[:300] or None
+            if found.get("counted_qty") is not None:
+                found["variance"] = int(found["counted_qty"]) - int(found["system_on_hand"])
+            cur["items"] = items
+            cur["updated_at"] = now
+            cur["last_event"] = "count"
+            _uo21_hist(cur, {"at": now, "event": "count", "sku": product["sku"], "counted_qty": counted_qty,
+                             "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, STOCKTAKE_EVENT, cur, actor, line_user_id)
+            return cur, found
+
+
+async def remove_stocktake_item(count_id: str, product_id: int, actor: dict[str, Any],
+                                source: str = "web") -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _st_mutate_locked(conn, count_id)
+            if cur.get("status") != "draft":
+                raise StockTakeError("ลบรายการได้เฉพาะรอบที่กำลังนับ", 409)
+            items = [i for i in (cur.get("items") or []) if int(i["product_id"]) != int(product_id)]
+            if len(items) == len(cur.get("items") or []):
+                raise StockTakeError("ไม่พบรายการนี้ในรอบนับ", 404)
+            now = _uo21_now()
+            cur["items"] = items
+            cur["updated_at"] = now
+            cur["last_event"] = "remove_item"
+            _uo21_hist(cur, {"at": now, "event": "remove_item", "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, STOCKTAKE_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+async def submit_stocktake(count_id: str, actor: dict[str, Any], source: str = "web",
+                           line_user_id: str | None = None) -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _st_mutate_locked(conn, count_id)
+            st = cur.get("status")
+            if st != "draft":
+                raise StockTakeError(f"ส่งขออนุมัติไม่ได้: รอบนับอยู่ในสถานะ '{STOCKTAKE_STATUS_TH.get(st, st)}'", 409)
+            items = cur.get("items") or []
+            counted = [i for i in items if i.get("counted_qty") is not None]
+            if not counted:
+                raise StockTakeError("ยังไม่มีรายการที่นับแล้ว กรุณาบันทึกยอดนับอย่างน้อย 1 รายการ", 400)
+            missing = [i["sku"] for i in items if i.get("counted_qty") is None]
+            if missing:
+                raise StockTakeError("ยังมีรายการที่ยังไม่ได้นับ: " + ", ".join(missing[:10])
+                                     + " (กรุณานับให้ครบ หรือลบรายการที่ไม่ได้นับออก)", 400)
+            now = _uo21_now()
+            cur["status"] = "submitted"
+            cur["submitted_at"] = now
+            cur["submitted_by"] = actor.get("username")
+            cur["updated_at"] = now
+            cur["last_event"] = "submit"
+            _uo21_hist(cur, {"at": now, "event": "submit", "status": "submitted", "source": source,
+                             **_uo21_actor(actor)})
+            await _uo21_append(conn, STOCKTAKE_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+async def cancel_stocktake(count_id: str, actor: dict[str, Any], source: str = "web",
+                           line_user_id: str | None = None) -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _st_mutate_locked(conn, count_id)
+            st = cur.get("status")
+            if st in ("approved", "cancelled"):
+                raise StockTakeError(f"รอบนับนี้{STOCKTAKE_STATUS_TH.get(st, st)}แล้ว ยกเลิกไม่ได้", 409)
+            now = _uo21_now()
+            cur["status"] = "cancelled"
+            cur["updated_at"] = now
+            cur["last_event"] = "cancel"
+            _uo21_hist(cur, {"at": now, "event": "cancel", "status": "cancelled", "from_status": st, "source": source,
+                             **_uo21_actor(actor)})
+            await _uo21_append(conn, STOCKTAKE_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+async def approve_stocktake(count_id: str, actor: dict[str, Any], source: str = "web",
+                            line_user_id: str | None = None) -> dict[str, Any]:
+    """Admin approval: ONE transaction. Locks the session + inventory rows (ordered by product_id), re-reads live
+    on_hand/reserved, blocks if any counted_qty < reserved_qty, posts ADJUST movements (ref_no = count_id)."""
+    if (actor or {}).get("role") != "admin":
+        raise StockTakeError("อนุมัติและปรับยอดได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น", 403)
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _st_mutate_locked(conn, count_id)
+            st = cur.get("status")
+            if st == "approved":
+                raise StockTakeError("รอบนับนี้อนุมัติและปรับยอดไปแล้ว ไม่ปรับซ้ำ", 409)
+            if st != "submitted":
+                raise StockTakeError(f"อนุมัติได้เฉพาะรอบที่ส่งขออนุมัติแล้ว (สถานะปัจจุบัน: "
+                                     f"{STOCKTAKE_STATUS_TH.get(st, st)})", 409)
+            cur2 = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (int(actor["id"]),))
+            u = await cur2.fetchone()
+            if not u or u["role"] != "admin":
+                raise StockTakeError("อนุมัติและปรับยอดได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น", 403)
+            items = sorted([dict(i) for i in (cur.get("items") or []) if i.get("counted_qty") is not None],
+                           key=lambda i: int(i["product_id"]))
+            wid = int(cur["warehouse_id"])
+            problems: list[str] = []
+            locked: dict[int, tuple[int, int]] = {}
+            for it in items:
+                pid = int(it["product_id"])
+                locked[pid] = await _lock_inventory(conn, pid, wid)
+            for it in items:
+                pid = int(it["product_id"])
+                on_hand, reserved = locked[pid]
+                if int(it["counted_qty"]) < reserved:
+                    problems.append(f"{it['sku']} (นับได้ {it['counted_qty']} แต่ถูกจองไว้ {reserved})")
+            if problems:
+                raise StockTakeError("ปรับยอดไม่ได้ เพราะยอดนับน้อยกว่ายอดที่ถูกจองไว้: " + "; ".join(problems)
+                                     + " — กรุณายกเลิกการจองก่อน หรือยกเลิกรอบนับนี้", 409)
+            now = _uo21_now()
+            adjustments = []
+            for it in items:
+                pid = int(it["product_id"])
+                res = await _uo21_post_adjust(
+                    conn, pid, wid, int(it["counted_qty"]), str(cur["count_id"]),
+                    f"ปรับยอดจากการนับสต็อก {cur['count_id']}", int(actor["id"]),
+                    f"stocktake:{cur['count_id']}:{pid}")
+                it["approved_system_on_hand"] = res["on_hand_before"]
+                it["approved_reserved"] = res["reserved"]
+                it["posted_change"] = res["qty_change"]
+                if res.get("movement_id"):
+                    it["movement_id"] = res["movement_id"]
+                adjustments.append({"sku": it["sku"], "before": res["on_hand_before"], "after": res["on_hand_after"],
+                                    "change": res["qty_change"]})
+            by_pid = {int(i["product_id"]): i for i in items}
+            cur["items"] = [by_pid.get(int(i["product_id"]), i) for i in (cur.get("items") or [])]
+            cur["status"] = "approved"
+            cur["approved_at"] = now
+            cur["approved_by"] = actor.get("username")
+            cur["adjustments"] = adjustments
+            cur["updated_at"] = now
+            cur["last_event"] = "approve"
+            _uo21_hist(cur, {"at": now, "event": "approve", "status": "approved", "source": source,
+                             "adjusted": sum(1 for a in adjustments if a["change"]), **_uo21_actor(actor)})
+            await _uo21_append(conn, STOCKTAKE_EVENT, cur, actor, line_user_id)
+            return cur
+
+
+# ---------------------------------------------------------------- LINE pending RMA photo mode (10 min)
+PENDING_RMA_PHOTO = "rma_photo_pending"
+RMA_PHOTO_CLEARED = "rma_photo_cleared"
+
+
+async def start_pending_rma_photo(user_id: int, line_user_id: str, rma_id: str) -> int:
+    import json
+
+    row = await fetch_one(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s) RETURNING id",
+        (user_id, line_user_id, json.dumps({"rma_id": rma_id}), PENDING_RMA_PHOTO),
+    )
+    return int(row["id"]) if row else 0
+
+
+async def get_pending_rma_photo(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    import json
+
+    try:
+        row = await fetch_one(
+            """
+            SELECT id, user_id, raw_query, response_type,
+                   created_at >= NOW() - make_interval(mins => %s) AS fresh
+            FROM chatbot_logs
+            WHERE line_user_id = %s AND response_type IN (%s, %s)
+            ORDER BY id DESC LIMIT 1
+            """,
+            (PENDING_PHOTO_TTL_MINUTES, line_user_id, PENDING_RMA_PHOTO, RMA_PHOTO_CLEARED),
+        )
+    except RuntimeError:
+        return None
+    if not row or row["response_type"] != PENDING_RMA_PHOTO or not row["fresh"] or row["user_id"] != user_id:
+        return None
+    newer = await fetch_one(
+        "SELECT 1 AS x FROM chatbot_logs WHERE line_user_id = %s AND id > %s AND response_type IN "
+        "('pending_photo', %s, %s) LIMIT 1",
+        (line_user_id, int(row["id"]), PENDING_LOGI_PHOTO, PENDING_OCR),
+    )
+    if newer:
+        return None
+    try:
+        d = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        return None
+    if not d.get("rma_id"):
+        return None
+    return {"id": int(row["id"]), "rma_id": d["rma_id"]}
+
+
+async def clear_pending_rma_photo(user_id: int, line_user_id: str) -> None:
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, "[rma photo] cleared", RMA_PHOTO_CLEARED),
     )

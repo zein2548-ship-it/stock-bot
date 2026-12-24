@@ -1,0 +1,474 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>นับสต็อก / ตรวจนับ | ระบบสต็อก</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); text-decoration: none; display: inline-block; }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    input:focus, select:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .banner.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .banner.ok { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 12px; }
+    .tab { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 9px 14px; font-weight: 700; font-size: 14px; color: var(--muted); }
+    .tab.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .panel h2 { font-size: 16px; margin: 0 0 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .sumcards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+    .sum { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; }
+    .sum .lbl { font-size: 12px; color: var(--muted); font-weight: 700; }
+    .sum .val { font-size: 18px; font-weight: 800; margin-top: 2px; word-break: break-all; }
+    .sum.in .val { color: var(--green-dark); }
+    .sum.out .val { color: var(--danger); }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: flex-end; }
+    .toolbar > div { flex: 1 1 140px; }
+    .toolbar label { margin-top: 0; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: #fff; }
+    th, td { border-bottom: 1px solid var(--border); padding: 7px 6px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; font-size: 12px; white-space: nowrap; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: #fff; }
+    .items input, .items select { padding: 7px 8px; font-size: 14px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .st-pending_review { background: #fef3c7; color: #92400e; }
+    .st-confirmed_accounting, .st-confirmed_stock_in, .st-confirmed_stock_out, .st-confirmed_shipment { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .warn-list { margin: 6px 0 0; padding-left: 18px; color: #92400e; font-size: 13px; }
+    .docimg { max-width: 100%; max-height: 320px; border-radius: 10px; border: 1px solid var(--border); display: block; margin: 6px 0; }
+    .empty { text-align: center; color: var(--muted); padding: 20px 12px; }
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+    @media (max-width: 600px) { .grid2, .grid3 { grid-template-columns: 1fr 1fr; } .topbar h1 { font-size: 16px; flex-basis: 100%; } .sum .val { font-size: 15px; } }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: flex; align-items: flex-end; justify-content: center; padding: 0; }
+    .modal { background: #fff; width: 100%; max-width: 640px; max-height: 92vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 16px; }
+    @media (min-width: 640px) { .modal-bg { align-items: center; padding: 16px; } .modal { border-radius: 16px; } }
+    .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 8px; font-size: 14px; }
+    .kv .k { color: var(--muted); }
+    .photos { display: flex; gap: 8px; flex-wrap: wrap; }
+    .photos img { width: 96px; height: 96px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
+    .st-open, .st-draft { background: #fef3c7; color: #92400e; }
+    .st-inspecting, .st-submitted { background: #dbeafe; color: #1e40af; }
+    .st-resolved, .st-approved { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .case { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+    .case .row1 { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .case .rid { font-weight: 800; }
+    .case .meta { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-word; }
+    .var { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 800; white-space: nowrap; }
+    .var.short { background: #fee2e2; color: #991b1b; }
+    .var.over { background: #fef3c7; color: #92400e; }
+    .var.same { background: #dcfce7; color: #166534; }
+    .var.none { background: #f3f4f6; color: #6b7280; }
+    .cnt { font-size: 22px !important; font-weight: 800; text-align: center; padding: 12px !important; }
+    .sumcards.four { grid-template-columns: repeat(4, 1fr); }
+    @media (max-width: 600px) { .sumcards.four { grid-template-columns: repeat(2, 1fr); } }
+    .sum.warn .val { color: #b45309; }
+    .hist { font-size: 12px; color: var(--muted); margin: 2px 0; }
+    .btn.amber { background: #fef3c7; color: #92400e; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>📋 นับสต็อก / ตรวจนับ</h1>
+      <p class="sub">เข้าสู่ระบบเพื่อดูรอบนับสต็อก</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>📋 นับสต็อก / ตรวจนับ</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" data-nav="products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" data-nav="admin">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" data-nav="admin">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" data-nav="admin">🏬 คลังสินค้า</a>
+        <a href="/admin/audit" data-nav="admin">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics" data-nav="logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr" data-nav="ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/rma">↩️ คืน/ชำรุด</a>
+        <a href="/admin/stocktake" class="active" aria-current="page">📋 นับสต็อก</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+        <a href="/liff/scan">📷 สแกน</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="pageError" class="banner" role="alert" hidden></div>
+
+      <div id="permNotice" class="banner info" hidden></div>
+      <div class="panel" id="newPanel">
+        <h2>➕ เปิดรอบนับสต็อกใหม่</h2>
+        <div class="grid2">
+          <div><label for="nWh">คลัง</label><select id="nWh"></select></div>
+          <div><label for="nTitle">ชื่อรอบ / หมายเหตุ</label><input id="nTitle" maxlength="200" placeholder="เช่น นับสิ้นเดือน ธ.ค." /></div>
+        </div>
+        <label style="font-weight:500"><input type="checkbox" id="nPreload" style="width:auto;margin-right:6px" checked />โหลดสินค้าที่มีสต็อกในคลังนี้ทั้งหมด</label>
+        <div id="nError" class="banner" role="alert" hidden style="margin-top:10px"></div>
+        <div class="actions"><button type="button" class="btn primary" id="nStart">เริ่มนับ</button></div>
+      </div>
+
+      <div class="panel" id="sessionPanel" hidden>
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+          <h2 id="sTitle" style="margin:0"></h2>
+          <span id="sBadge" class="badge"></span>
+        </div>
+        <p id="sMeta" class="hint"></p>
+        <div id="addRow" class="toolbar" style="margin-top:10px">
+          <div style="flex:2 1 180px"><label for="aCode">สแกนบาร์โค้ด / พิมพ์ SKU แล้วกด Enter</label><input id="aCode" maxlength="128" placeholder="บาร์โค้ด หรือ SKU" autocomplete="off" /></div>
+          <div style="flex:0 0 auto"><button type="button" class="btn blue" id="aAdd">➕ เพิ่มรายการ</button></div>
+        </div>
+        <div id="sError" class="banner" role="alert" hidden></div>
+        <div id="itemsBox"></div>
+        <div class="actions" id="sActions"></div>
+        <div class="actions">
+          <button type="button" class="btn small" id="sExpCsv">⬇️ CSV รอบนี้</button>
+          <button type="button" class="btn small" id="sExpXlsx">⬇️ Excel รอบนี้</button>
+          <button type="button" class="btn small ghost" id="sClose">ปิดรอบนี้ (กลับรายการ)</button>
+        </div>
+      </div>
+
+      <div class="panel">
+        <div style="display:flex;justify-content:space-between;gap:8px;align-items:center;flex-wrap:wrap">
+          <h2 style="margin:0">🗂️ ประวัติรอบนับ</h2>
+          <div class="actions" style="margin:0">
+            <select id="hStatus" style="width:auto"><option value="all">ทุกสถานะ</option><option value="draft">กำลังนับ</option><option value="submitted">รออนุมัติ</option><option value="approved">อนุมัติแล้ว</option><option value="cancelled">ยกเลิก</option></select>
+            <button type="button" class="btn small" id="hCsv">⬇️ CSV</button>
+            <button type="button" class="btn small" id="hXlsx">⬇️ Excel</button>
+          </div>
+        </div>
+        <div id="histList" style="margin-top:10px"></div>
+      </div>
+
+    </main>
+  </section>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var MAX_SIDE = 1600, JPEG_QUALITY = 0.85;
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function showBanner(id, text, kind) { var b = $(id); b.className = "banner" + (kind ? " " + kind : ""); b.textContent = text || ""; b.hidden = !text; }
+      function toast(text, kind) { var t = el("div", "toast " + (kind || "ok"), text); $("toasts").appendChild(t); setTimeout(function () { t.remove(); }, 4500); }
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+        var res;
+        try { res = await fetch(path, init); } catch (e) { var ne = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ"); ne.status = 0; throw ne; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(d || (data && data.message) || ("เกิดข้อผิดพลาด (" + res.status + ")")); err.status = res.status; err.data = data; throw err;
+        }
+        return data;
+      }
+      function handleErr(err, bannerId) {
+        if (err.status === 401) { showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"); return; }
+        if (bannerId) showBanner(bannerId, err.message); else toast(err.message, "err");
+      }
+      function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
+      function showDash() {
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
+        document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
+        document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });
+        document.querySelectorAll("[data-nav=ocr]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canOcr); });
+      }
+      function loadImageElement(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, url: url }); };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("อ่านไฟล์รูปไม่ได้")); };
+          img.src = url;
+        });
+      }
+      async function compressImage(file) {
+        try {
+          var loaded = await loadImageElement(file);
+          var img = loaded.img;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("no size");
+          var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+          var small = file.size < 400 * 1024 && scale === 1 && /^image\/(jpeg|png|webp)$/.test(file.type);
+          if (small) { URL.revokeObjectURL(loaded.url); return file; }
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement("canvas"); canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext("2d"); if (!ctx) throw new Error("no canvas");
+          ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
+          var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY); });
+          URL.revokeObjectURL(loaded.url);
+          return blob || file;
+        } catch (e) { return file; }
+      }
+      function blobToBase64(blob) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () { var s = String(r.result || ""); var i = s.indexOf(","); resolve(i >= 0 ? s.slice(i + 1) : s); };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่ได้")); };
+          r.readAsDataURL(blob);
+        });
+      }
+      function wireLogin(after) {
+        $("loginForm").addEventListener("submit", async function (e) {
+          e.preventDefault();
+          try {
+            await api("/api/admin/login", { method: "POST", body: { username: $("loginUsername").value.trim(), password: $("loginPassword").value } });
+            await after();
+          } catch (err) { showBanner("loginError", err.message); }
+        });
+        document.querySelectorAll("[data-toggle]").forEach(function (b) {
+          b.addEventListener("click", function () { var i = $(b.dataset.toggle); var show = i.type === "password"; i.type = show ? "text" : "password"; b.textContent = show ? "ซ่อน" : "แสดง"; });
+        });
+        $("logoutBtn").addEventListener("click", async function () { try { await api("/api/admin/logout", { method: "POST" }); } catch (e) {} showLogin(""); });
+      }
+      async function loadMe() {
+        var me = await api("/api/admin/uo21/me");
+        state.me = me.user; state.isAdmin = !!me.isAdmin; state.canLogi = !!me.canManageLogistics;
+        state.canProducts = !!me.canManageProducts; state.canOcr = !!me.canManageOcr; state.storage = !!me.storageUploadEnabled;
+        state.warehouses = me.warehouses || []; state.rma = me.rma || {}; state.st = me.stocktake || {};
+        return me;
+      }
+      function fillWh(sel) {
+        clear(sel);
+        state.warehouses.forEach(function (w) { var o = el("option", "", w.name + " (" + w.code + ")"); o.value = w.code; sel.appendChild(o); });
+      }
+
+
+      var state = { me: null, session: null, busy: false };
+
+      function varBadge(it) {
+        var v = it.variance;
+        if (v === null || v === undefined) return el("span", "var none", "ยังไม่นับ");
+        v = Number(v);
+        if (v === 0) return el("span", "var same", "ตรง 0");
+        if (v < 0) return el("span", "var short", "ขาด -" + Math.abs(v));
+        return el("span", "var over", "เกิน +" + v);
+      }
+      async function loadHistory() {
+        try {
+          var d = await api("/api/admin/stocktake?status=" + encodeURIComponent($("hStatus").value));
+          var box = $("histList"); clear(box);
+          if (!(d.items || []).length) { box.appendChild(el("div", "empty", "ยังไม่มีรอบนับ")); return; }
+          d.items.forEach(function (s) {
+            var c = el("div", "case");
+            var r1 = el("div", "row1"); r1.appendChild(el("span", "rid", "📋 " + s.count_id));
+            r1.appendChild(el("span", "badge st-" + s.status, s.status_label)); c.appendChild(r1);
+            c.appendChild(el("div", "meta", s.warehouse_code + (s.title ? " · " + s.title : "") + " · นับแล้ว " + s.counted_count + "/" + s.item_count
+              + " · ผลต่าง " + s.variance_count + " รายการ · " + (s.updated_at_display || "") + (s.created_by ? " · โดย " + s.created_by : "")));
+            var b = el("button", "btn small blue", "เปิดดู"); b.type = "button";
+            b.addEventListener("click", function () { openSession(s.count_id); });
+            var a = el("div", "actions"); a.appendChild(b); c.appendChild(a);
+            box.appendChild(c);
+          });
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      async function openSession(id) {
+        try {
+          var d = await api("/api/admin/stocktake/" + encodeURIComponent(id));
+          state.session = d.session; renderSession();
+          $("sessionPanel").scrollIntoView({ behavior: "smooth", block: "start" });
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      function renderSession() {
+        var s = state.session;
+        if (!s) { $("sessionPanel").hidden = true; return; }
+        $("sessionPanel").hidden = false;
+        $("sTitle").textContent = "📋 " + s.count_id + " · " + s.warehouse_code;
+        $("sBadge").className = "badge st-" + s.status; $("sBadge").textContent = s.status_label;
+        $("sMeta").textContent = (s.warehouse_name || "") + (s.title ? " · " + s.title : "") + " · นับแล้ว " + s.counted_count + "/" + s.item_count
+          + " · มีผลต่าง " + s.variance_count + " รายการ" + (s.approved_by ? " · อนุมัติโดย " + s.approved_by + " " + (s.approved_at_display || "") : "");
+        var caps = state.st || {};
+        var editable = s.status === "draft" && caps.canCount;
+        $("addRow").hidden = !editable;
+        var box = $("itemsBox"); clear(box);
+        if (!(s.items || []).length) box.appendChild(el("div", "empty", "ยังไม่มีรายการ — สแกนหรือพิมพ์ SKU เพื่อเพิ่ม"));
+        (s.items || []).forEach(function (it) {
+          var c = el("div", "case");
+          var r1 = el("div", "row1"); r1.appendChild(el("span", "rid", it.sku)); r1.appendChild(varBadge(it)); c.appendChild(r1);
+          c.appendChild(el("div", "", it.name || ""));
+          var sys = it.system_on_hand;
+          var liveNote = "";
+          if (s.status !== "approved" && it.live_on_hand !== null && it.live_on_hand !== undefined && Number(it.live_on_hand) !== Number(sys)) liveNote = " · ตอนนี้ในระบบ " + it.live_on_hand;
+          c.appendChild(el("div", "meta", "ระบบ (ตอนนับ) " + sys + " · จอง " + (it.reserved_qty || 0) + liveNote
+            + (s.status === "approved" && it.approved_system_on_hand !== null && it.approved_system_on_hand !== undefined ? " · ก่อนอนุมัติ " + it.approved_system_on_hand + " · ปรับ " + (it.posted_change || 0) : "")
+            + (it.counted_by ? " · นับโดย " + it.counted_by : "")));
+          var reserved = Number(it.live_reserved !== null && it.live_reserved !== undefined ? it.live_reserved : it.reserved_qty) || 0;
+          if (reserved > 0) {
+            var w = el("div", "banner warn", "📌 มีการจอง " + reserved + " " + (it.unit || "") + (it.counted_qty !== null && Number(it.counted_qty) < reserved ? " — ยอดนับน้อยกว่ายอดจอง จะอนุมัติไม่ได้" : ""));
+            w.style.marginTop = "6px"; c.appendChild(w);
+          }
+          var lab = el("label", "", "จำนวนที่นับได้ (" + (it.unit || "ชิ้น") + ")"); c.appendChild(lab);
+          var inp = el("input", "cnt"); inp.type = "number"; inp.inputMode = "numeric"; inp.min = "0"; inp.step = "1";
+          inp.value = it.counted_qty === null || it.counted_qty === undefined ? "" : String(it.counted_qty);
+          inp.disabled = !editable; inp.setAttribute("aria-label", "จำนวนที่นับได้ " + it.sku);
+          c.appendChild(inp);
+          if (editable) {
+            var a = el("div", "actions");
+            var sv = el("button", "btn small primary", "💾 บันทึกยอดนับ"); sv.type = "button";
+            sv.addEventListener("click", function () { saveCount(it.sku, inp.value); });
+            inp.addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); saveCount(it.sku, inp.value); } });
+            inp.addEventListener("input", function () {
+              var v = inp.value === "" ? null : Number(inp.value) - Number(sys);
+              var old = r1.querySelector(".var"); var nb = varBadge({ variance: v === null || isNaN(v) ? null : v });
+              if (old) r1.replaceChild(nb, old);
+            });
+            var rm = el("button", "btn small danger", "ลบรายการ"); rm.type = "button";
+            rm.addEventListener("click", function () { if (window.confirm("ลบ " + it.sku + " ออกจากรอบนับนี้?")) removeItem(it.product_id); });
+            a.appendChild(sv); a.appendChild(rm); c.appendChild(a);
+          }
+          box.appendChild(c);
+        });
+        var acts = $("sActions"); clear(acts);
+        function ab(label, cls, fn, id) { var b = el("button", "btn " + cls, label); b.type = "button"; if (id) b.id = id; b.addEventListener("click", fn); acts.appendChild(b); }
+        if (s.status === "draft" && caps.canCount) {
+          ab("📨 ส่งขออนุมัติ", "primary", function () { if (window.confirm("ส่งรอบนับ " + s.count_id + " ขออนุมัติ? หลังส่งจะแก้ไขยอดนับไม่ได้")) sessionAction("submit"); }, "submitBtn");
+          ab("❌ ยกเลิกรอบนับ", "danger", function () { if (window.confirm("ยกเลิกรอบนับ " + s.count_id + "?")) sessionAction("cancel"); }, "cancelBtn");
+        }
+        if (s.status === "submitted") {
+          if (caps.canApprove) {
+            var changed = (s.items || []).filter(function (i) { return i.counted_qty !== null && Number(i.counted_qty) !== Number(i.live_on_hand !== null && i.live_on_hand !== undefined ? i.live_on_hand : i.system_on_hand); });
+            var delta = changed.reduce(function (t, i) { return t + (Number(i.counted_qty) - Number(i.live_on_hand !== null && i.live_on_hand !== undefined ? i.live_on_hand : i.system_on_hand)); }, 0);
+            ab("✅ อนุมัติและปรับยอดทั้งหมด", "primary", function () {
+              var msg = "อนุมัติรอบนับ " + s.count_id + "?\nสินค้าที่ต้องปรับยอด " + changed.length + " รายการ · ผลต่างรวม " + (delta > 0 ? "+" : "") + delta
+                + "\nระบบจะปรับยอดคงเหลือให้เท่ายอดที่นับได้ทันที";
+              if (window.confirm(msg)) sessionAction("approve");
+            }, "approveBtn");
+          } else {
+            acts.appendChild(el("span", "hint", "รอผู้ดูแลระบบ (admin) อนุมัติ"));
+          }
+          if (caps.canCount) ab("❌ ยกเลิกรอบนับ", "danger", function () { if (window.confirm("ยกเลิกรอบนับ " + s.count_id + "?")) sessionAction("cancel"); }, "cancelBtn");
+        }
+      }
+      async function saveCount(sku, val) {
+        val = String(val).trim();
+        if (val === "" || !/^\d+$/.test(val)) { showBanner("sError", "กรุณากรอกจำนวนที่นับเป็นจำนวนเต็มไม่ติดลบ"); return; }
+        try {
+          var d = await api("/api/admin/stocktake/" + encodeURIComponent(state.session.count_id) + "/count", { method: "POST", body: { code: sku, counted_qty: Number(val) } });
+          state.session = d.session; renderSession(); showBanner("sError", "");
+          toast(sku + ": " + d.item.variance_label, "ok");
+        } catch (err) { handleErr(err, "sError"); }
+      }
+      async function addItem() {
+        var code = $("aCode").value.trim();
+        if (!code || !state.session) return;
+        try {
+          var d = await api("/api/admin/stocktake/" + encodeURIComponent(state.session.count_id) + "/count", { method: "POST", body: { code: code } });
+          state.session = d.session; renderSession(); $("aCode").value = ""; showBanner("sError", "");
+          toast("เพิ่ม " + d.item.sku + " แล้ว กรอกจำนวนที่นับได้", "ok");
+        } catch (err) { handleErr(err, "sError"); }
+      }
+      async function removeItem(pid) {
+        try {
+          var d = await api("/api/admin/stocktake/" + encodeURIComponent(state.session.count_id) + "/items/" + pid, { method: "DELETE" });
+          state.session = d.session; renderSession();
+        } catch (err) { handleErr(err, "sError"); }
+      }
+      async function sessionAction(act) {
+        try {
+          var d = await api("/api/admin/stocktake/" + encodeURIComponent(state.session.count_id) + "/" + act, { method: "POST", body: {} });
+          state.session = d.session; renderSession(); showBanner("sError", "");
+          toast({ submit: "ส่งขออนุมัติแล้ว", approve: "อนุมัติและปรับยอดแล้ว", cancel: "ยกเลิกรอบนับแล้ว" }[act], "ok");
+          loadHistory();
+        } catch (err) { handleErr(err, "sError"); openSession(state.session.count_id); }
+      }
+      async function startSession() {
+        showBanner("nError", "");
+        try {
+          var d = await api("/api/admin/stocktake", { method: "POST", body: { warehouse_code: $("nWh").value, title: $("nTitle").value.trim() || null, preload: $("nPreload").checked } });
+          state.session = d.session; $("nTitle").value = ""; renderSession(); loadHistory();
+          toast("เปิดรอบนับ " + d.session.count_id + " แล้ว", "ok");
+        } catch (err) { handleErr(err, "nError"); }
+      }
+      async function boot() {
+        try {
+          await loadMe(); showDash(); fillWh($("nWh"));
+          var caps = state.st || {};
+          $("newPanel").hidden = !caps.canCount;
+          if (!caps.canCount) showBanner("permNotice", "บัญชีนี้ดูรอบนับสต็อกได้อย่างเดียว (นับได้เฉพาะ admin และพนักงานคลัง)", "info");
+          await loadHistory();
+        } catch (err) {
+          if (err.status === 401) showLogin(""); else showLogin(err.message);
+        }
+      }
+      wireLogin(boot);
+      $("refreshBtn").addEventListener("click", function () { loadHistory(); if (state.session) openSession(state.session.count_id); });
+      $("nStart").addEventListener("click", startSession);
+      $("aAdd").addEventListener("click", addItem);
+      $("aCode").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); addItem(); } });
+      $("sClose").addEventListener("click", function () { state.session = null; renderSession(); });
+      $("hStatus").addEventListener("change", loadHistory);
+      $("hCsv").addEventListener("click", function () { window.location.href = "/api/admin/export/stocktake?format=csv&status=" + encodeURIComponent($("hStatus").value); });
+      $("hXlsx").addEventListener("click", function () { window.location.href = "/api/admin/export/stocktake?format=xlsx&status=" + encodeURIComponent($("hStatus").value); });
+      $("sExpCsv").addEventListener("click", function () { if (state.session) window.location.href = "/api/admin/export/stocktake?format=csv&count_id=" + encodeURIComponent(state.session.count_id); });
+      $("sExpXlsx").addEventListener("click", function () { if (state.session) window.location.href = "/api/admin/export/stocktake?format=xlsx&count_id=" + encodeURIComponent(state.session.count_id); });
+      boot();
+
+    })();
+  </script>
+</body>
+</html>

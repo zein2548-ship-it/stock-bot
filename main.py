@@ -1664,6 +1664,316 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return _export_response(format, "accounting", "รายรับ-รายจ่าย", headers, out)
 
 
+    # ---------------------------------------------------------- UO-21: RMA / damaged returns
+    async def _uo21_user(request: Request) -> dict[str, Any]:
+        return await _logistics_session_user(request)
+
+    async def require_rma_create(request: Request) -> dict[str, Any]:
+        user = await _uo21_user(request)
+        if not rma_caps(user)["canCreate"]:
+            raise _admin_error(403, RMA_CREATE_FORBIDDEN_MSG)
+        return user
+
+    async def require_rma_manage(request: Request) -> dict[str, Any]:
+        user = await _uo21_user(request)
+        if not rma_caps(user)["canManage"]:
+            raise _admin_error(403, RMA_MANAGE_FORBIDDEN_MSG)
+        return user
+
+    async def require_st_count(request: Request) -> dict[str, Any]:
+        user = await _uo21_user(request)
+        if not st_caps(user)["canCount"]:
+            raise _admin_error(403, ST_COUNT_FORBIDDEN_MSG)
+        return user
+
+    @app.get("/admin/rma", response_class=HTMLResponse)
+    async def admin_rma_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-rma.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=LOGISTICS_PAGE_HEADERS)
+
+    @app.get("/admin/stocktake", response_class=HTMLResponse)
+    async def admin_stocktake_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-stocktake.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/uo21/me")
+    async def uo21_me(request: Request) -> JSONResponse:
+        user = await _uo21_user(request)
+        product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        whs = await db.list_warehouses()
+        return JSONResponse({
+            "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
+                                 "role": user["role"]},
+            "isAdmin": user["role"] == "admin",
+            "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
+            "canManageLogistics": await db.can_manage_logistics(user),
+            "canManageOcr": await db.can_manage_ocr(user),
+            "rma": rma_caps(user), "stocktake": st_caps(user),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "storageUploadEnabled": request.app.state.settings.storage_upload_enabled,
+            "warehouses": [{"code": w["code"], "name": w["name"]} for w in whs],
+            "reasons": db.RMA_REASON_TH, "resolutions": db.RMA_RESOLUTION_TH,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/uo21/lookup")
+    async def uo21_lookup(request: Request, code: str = "", warehouse: str = "") -> JSONResponse:
+        await _uo21_user(request)
+        q = (code or "").strip()
+        if not q:
+            raise _admin_error(400, "กรุณาระบุบาร์โค้ดหรือรหัสสินค้า (SKU)")
+        if len(q) > 128:
+            raise _admin_error(400, "รหัสไม่ถูกต้อง")
+        product, matched_by = await db.find_product_for_scan(q)
+        if product is None:
+            cands = await db.search_products(q, limit=8)
+            return JSONResponse({"ok": False, "found": False, "candidates": [
+                {"sku": c["sku"], "name": c["name"]} for c in cands]}, status_code=404,
+                headers={"Cache-Control": "no-store"})
+        stock = await db.get_stock_by_warehouse(int(product["id"]))
+        wh = (warehouse or "").strip().upper()
+        here = next((r for r in stock if str(r["code"]).upper() == wh), None) if wh else None
+        return JSONResponse({"ok": True, "found": True, "matchedBy": matched_by, "product": {
+            "id": int(product["id"]), "sku": product["sku"], "name": product["name"],
+            "barcode": product.get("barcode"), "unit": product.get("unit") or "ชิ้น",
+            "warehouses": [{"code": r["code"], "name": r["name"], "on_hand_qty": int(r["on_hand_qty"]),
+                            "reserved_qty": int(r["reserved_qty"]), "available_qty": int(r["available_qty"])}
+                           for r in stock]},
+            "warehouse": ({"code": here["code"], "on_hand_qty": int(here["on_hand_qty"]),
+                           "reserved_qty": int(here["reserved_qty"])} if here else None)},
+            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/rma")
+    async def rma_list_api(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+        user = await _uo21_user(request)
+        if status and status != "all" and status not in db.RMA_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        rows, meta = await db.list_rmas(status, (q or "")[:100])
+        return JSONResponse({"ok": True, "items": [_rma_item(r) for r in rows[:500]], "counts": meta["counts"],
+                             "summary": meta["summary"], "caps": rma_caps(user),
+                             "statuses": db.RMA_STATUS_TH, "resolutions": db.RMA_RESOLUTION_TH},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/rma")
+    async def rma_create_api(payload: RmaCreateRequest, request: Request) -> JSONResponse:
+        user = await require_rma_create(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        try:
+            state = await db.create_rma(payload.model_dump(), user, source="web")
+        except db.RmaError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        warn = None
+        if payload.data_base64 or payload.image_url:
+            try:
+                url, path = await _uo21_photo_from_payload(s, state["rma_id"], payload.data_base64, payload.image_url)
+                state = await db.add_rma_photo(state["rma_id"], {"url": url, "path": path}, user, source="web")
+            except HTTPException as exc:
+                warn = "เปิดเคสแล้ว แต่แนบรูปไม่สำเร็จ: " + str(exc.detail)
+            except db.RmaError as exc:
+                warn = "เปิดเคสแล้ว แต่แนบรูปไม่สำเร็จ: " + exc.message
+        return JSONResponse({"ok": True, "rma": _rma_item(state), "warning": warn}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/rma/{rma_id}")
+    async def rma_get_api(rma_id: str, request: Request) -> JSONResponse:
+        user = await _uo21_user(request)
+        state = await db.get_rma(rma_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบเคสรับคืนนี้")
+        return JSONResponse({"ok": True, "rma": _rma_item(state), "caps": rma_caps(user)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/rma/{rma_id}/photos")
+    async def rma_photo_api(rma_id: str, payload: RmaPhotoRequest, request: Request) -> JSONResponse:
+        user = await require_rma_create(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        state = await db.get_rma(rma_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบเคสรับคืนนี้")
+        url, path = await _uo21_photo_from_payload(s, state["rma_id"], payload.data_base64, payload.image_url)
+        try:
+            state = await db.add_rma_photo(state["rma_id"], {"url": url, "path": path}, user, source="web")
+        except db.RmaError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "rma": _rma_item(state)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/rma/{rma_id}/action")
+    async def rma_action_api(rma_id: str, payload: RmaActionRequest, request: Request) -> JSONResponse:
+        user = await require_rma_manage(request)
+        _check_admin_csrf(request)
+        action = (payload.action or "").strip().lower()
+        note = (payload.note or "").strip() or None
+        try:
+            if action == "inspecting":
+                state = await db.set_rma_status(rma_id, "inspecting", user, source="web", note=note)
+            elif action in ("cancel", "cancelled"):
+                state = await db.set_rma_status(rma_id, "cancelled", user, source="web", note=note)
+            elif action in db.RMA_RESOLUTIONS:
+                if action == "restock" and not rma_caps(user)["canRestock"]:
+                    raise _admin_error(403, RMA_RESTOCK_FORBIDDEN_MSG)
+                state = await db.resolve_rma(rma_id, action, user, source="web", note=note)
+            else:
+                raise _admin_error(400, "คำสั่งไม่ถูกต้อง")
+        except db.RmaError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "rma": _rma_item(state)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/rma")
+    async def export_rma(request: Request, format: str | None = "csv", status: str | None = None,
+                         q: str | None = None) -> Any:
+        await _uo21_user(request)
+        rows, _meta = await db.list_rmas(status, (q or "")[:100])
+        headers = ["รหัสเคส", "เลขที่เอกสาร", "SKU", "สินค้า", "คลัง", "จำนวน", "เหตุผล", "ลูกค้า/โครงการ",
+                   "หมายเหตุ", "สถานะ", "ผลการปิดเคส", "บันทึกเข้าสต็อกแล้ว", "จำนวนรูป", "ผู้เปิดเคส",
+                   "สร้างเมื่อ (UTC+7)", "อัปเดตล่าสุด (UTC+7)"]
+        out = [[r.get("rma_id"), r.get("ref_no"), r.get("sku"), r.get("product_name"), r.get("warehouse_code"),
+                int(r.get("qty") or 0), db.RMA_REASON_TH.get(r.get("reason"), r.get("reason")), r.get("party_name"),
+                r.get("note"), db.RMA_STATUS_TH.get(r.get("status"), r.get("status")),
+                db.RMA_RESOLUTION_TH.get(r.get("resolution"), "") if r.get("resolution") else "",
+                "ใช่" if r.get("stock_posted") else "ไม่", len(r.get("photos") or []), r.get("created_by"),
+                _uo21_time(r.get("created_at")), _uo21_time(r.get("updated_at"))] for r in rows]
+        return _export_response(format, "rma", "รับคืน-ชำรุด", headers, out)
+
+    # ---------------------------------------------------------- UO-21: stock take / cycle count
+    @app.get("/api/admin/stocktake")
+    async def st_list_api(request: Request, status: str | None = None,
+                          warehouse: str | None = None) -> JSONResponse:
+        user = await _uo21_user(request)
+        if status and status != "all" and status not in db.STOCKTAKE_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        rows, counts = await db.list_stocktakes(status, warehouse)
+        return JSONResponse({"ok": True, "items": [_st_out(r, detail=False) for r in rows[:300]], "counts": counts,
+                             "caps": st_caps(user), "statuses": db.STOCKTAKE_STATUS_TH},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stocktake")
+    async def st_create_api(payload: StockTakeCreateRequest, request: Request) -> JSONResponse:
+        user = await require_st_count(request)
+        _check_admin_csrf(request)
+        wh = (payload.warehouse_code or "").strip()
+        if not wh:
+            raise _admin_error(400, "กรุณาเลือกคลัง")
+        try:
+            st = await db.create_stocktake(wh, user, title=payload.title, ref_no=payload.ref_no,
+                                           preload=bool(payload.preload), source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st))}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/stocktake/{count_id}")
+    async def st_get_api(count_id: str, request: Request) -> JSONResponse:
+        user = await _uo21_user(request)
+        st = await db.get_stocktake(count_id)
+        if not st:
+            raise _admin_error(404, "ไม่พบรอบนับสต็อกนี้")
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st)),
+                             "caps": st_caps(user)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stocktake/{count_id}/count")
+    async def st_count_api(count_id: str, payload: StockTakeCountRequest, request: Request) -> JSONResponse:
+        user = await require_st_count(request)
+        _check_admin_csrf(request)
+        code = (payload.code or "").strip()
+        if not code:
+            raise _admin_error(400, "กรุณาระบุบาร์โค้ดหรือรหัสสินค้า (SKU)")
+        product, _m = await db.find_product_for_scan(code)
+        if product is None:
+            raise _admin_error(404, f"ไม่พบสินค้าที่ตรงกับ \"{code}\"")
+        cq = payload.counted_qty
+        if cq is not None and cq != "":
+            if isinstance(cq, bool):
+                raise _admin_error(400, "จำนวนที่นับต้องเป็นจำนวนเต็ม")
+            try:
+                if isinstance(cq, float) and not cq.is_integer():
+                    raise ValueError
+                cq = int(str(cq).strip()) if isinstance(cq, str) else int(cq)
+            except (TypeError, ValueError):
+                raise _admin_error(400, "จำนวนที่นับต้องเป็นจำนวนเต็ม") from None
+        else:
+            cq = None
+        try:
+            st, item = await db.count_stocktake_item(count_id, product, cq, user, note=payload.note, source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st)),
+                             "item": _st_item_out(item)}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/stocktake/{count_id}/items/{product_id}")
+    async def st_remove_api(count_id: str, product_id: int, request: Request) -> JSONResponse:
+        user = await require_st_count(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.remove_stocktake_item(count_id, product_id, user, source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st))},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stocktake/{count_id}/submit")
+    async def st_submit_api(count_id: str, request: Request) -> JSONResponse:
+        user = await require_st_count(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.submit_stocktake(count_id, user, source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st))},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stocktake/{count_id}/approve")
+    async def st_approve_api(count_id: str, request: Request) -> JSONResponse:
+        user = await _uo21_user(request)
+        _check_admin_csrf(request)
+        if not st_caps(user)["canApprove"]:
+            raise _admin_error(403, ST_APPROVE_FORBIDDEN_MSG)
+        try:
+            st = await db.approve_stocktake(count_id, user, source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st))},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stocktake/{count_id}/cancel")
+    async def st_cancel_api(count_id: str, request: Request) -> JSONResponse:
+        user = await require_st_count(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.cancel_stocktake(count_id, user, source="web")
+        except db.StockTakeError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "session": _st_out(await db.refresh_stocktake_view(st))},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/stocktake")
+    async def export_stocktake(request: Request, format: str | None = "csv", status: str | None = None,
+                               count_id: str | None = None) -> Any:
+        await _uo21_user(request)
+        if count_id:
+            one = await db.get_stocktake(count_id)
+            rows = [one] if one else []
+        else:
+            rows, _c = await db.list_stocktakes(status)
+        headers = ["รหัสรอบนับ", "คลัง", "ชื่อรอบ/เอกสาร", "สถานะรอบ", "SKU", "สินค้า", "ยอดระบบ (ตอนนับ)",
+                   "ยอดจอง", "ยอดนับได้", "ผลต่าง", "ยอดระบบก่อนอนุมัติ", "ปรับไป", "หมายเหตุ", "ผู้นับ",
+                   "สร้างเมื่อ (UTC+7)", "อัปเดตล่าสุด (UTC+7)"]
+        out: list[list[Any]] = []
+        for r in rows:
+            items = r.get("items") or [None]
+            for i in items:
+                i = i or {}
+                out.append([r.get("count_id"), r.get("warehouse_code"), r.get("title") or r.get("ref_no"),
+                            db.STOCKTAKE_STATUS_TH.get(r.get("status"), r.get("status")), i.get("sku"), i.get("name"),
+                            i.get("system_on_hand"), i.get("reserved_qty"), i.get("counted_qty"),
+                            variance_label(i.get("variance")) if i else "", i.get("approved_system_on_hand"),
+                            i.get("posted_change"), i.get("note"), i.get("counted_by"),
+                            _uo21_time(r.get("created_at")), _uo21_time(r.get("updated_at"))])
+        return _export_response(format, "stocktake", "นับสต็อก", headers, out)
+
+
+
     return app
 
 
@@ -2181,6 +2491,13 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
         if logi_pending:
             return await handle_logistics_image(logi_pending, message, user, line_user_id, s, line)
         try:
+            rma_pending = await db.get_pending_rma_photo(line_user_id, user["id"])
+        except Exception:
+            log.exception("pending rma photo lookup failed")
+            rma_pending = None
+        if rma_pending:
+            return await handle_rma_image(rma_pending, message, user, line_user_id, s, line)
+        try:
             ocr_pending = await db.get_pending_ocr(line_user_id, user["id"])
         except Exception:
             log.exception("pending ocr lookup failed")
@@ -2567,6 +2884,21 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "ocr_list":
         return await ocr_list_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "rma_list":
+        return await rma_list_messages(text, user, line_user_id, s)
+    if cmd.kind == "rma_create":
+        return await rma_create_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "rma_photo":
+        return await rma_photo_request_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "st_list":
+        return await stocktake_list_messages(text, user, line_user_id, s)
+    if cmd.kind == "st_open":
+        return await stocktake_open_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "st_count":
+        return await stocktake_count_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "st_submit":
+        return await stocktake_submit_messages(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "logi_list":
         return await logistics_list_messages(text, user, line_user_id, s)
     if cmd.kind == "logi_create":
@@ -2636,6 +2968,16 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
                 ocr_pending = await db.get_pending_ocr(line_user_id, user["id"])
             except Exception:
                 log.exception("pending ocr lookup failed")
+        rma_pending = None
+        if line_user_id:
+            try:
+                rma_pending = await db.get_pending_rma_photo(line_user_id, user["id"])
+            except Exception:
+                log.exception("pending rma photo lookup failed")
+        if rma_pending:
+            await db.clear_pending_rma_photo(user["id"], line_user_id)
+            await _log(text, user, line_user_id, None, "rma_photo_cleared_cmd")
+            return [flex.text_message(f"✅ จบการแนบรูปสำหรับ {rma_pending['rma_id']} แล้วครับ")]
         if ocr_pending:
             await db.clear_pending_ocr(user["id"], line_user_id)
             await _log(text, user, line_user_id, None, "ocr_pending_cleared_cmd")
@@ -2760,6 +3102,10 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_logistics_postback(pact, params, user, line_user_id, s)
     if pact in OCR_ACTS:
         return await handle_ocr_postback(pact, params, user, line_user_id, s)
+    if pact in RMA_ACTS:
+        return await handle_rma_postback(pact, params, user, line_user_id, s)
+    if pact in ST_ACTS:
+        return await handle_stocktake_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -3393,6 +3739,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
 
     if await db.can_manage_ocr(user):
         can.append("สแกนใบเสร็จ/สลิป/PO: พิมพ์  สแกนเอกสาร  แล้วส่งรูป · สรุปบัญชี: พิมพ์  สรุปบัญชี  · หน้าเว็บ /admin/ocr")
+    can.append("รับคืน/ของชำรุด: พิมพ์  รับคืน  หรือ  ของชำรุด" + ("  · เปิดเคส:  สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]  · แนบรูป:  แนบรูปคืน <RMA-...>" if user.get("role") in ("admin", "warehouse", "sales") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/rma")
+    can.append("นับสต็อก: พิมพ์  นับสต็อก" + ("  · เปิดนับ <WH-01>  · นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  · ส่งอนุมัติ <ST-...>" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/stocktake")
     can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
@@ -4378,6 +4726,14 @@ AUDIT_ACTION_LABELS = {
     "OCR_CONFIRM_STOCK": "📦 ยืนยันรับเข้า/ตัดสต็อกจากเอกสาร",
     "OCR_CONFIRM_SHIPMENT": "🚚 สร้างงานจัดส่งจากเอกสาร",
     "OCR_CANCEL": "❌ ยกเลิกรายการสแกน",
+    "RMA_CREATE": "↩️ เปิดเคสรับคืน/ของชำรุด",
+    "RMA_STATUS": "↩️ อัปเดตสถานะเคสรับคืน",
+    "RMA_PHOTO": "📸 รูปหลักฐานเคสรับคืน",
+    "RMA_RESOLVE": "✅ ปิดเคสรับคืน",
+    "STOCKTAKE_CREATE": "📋 เปิดรอบนับสต็อก",
+    "STOCKTAKE_SUBMIT": "📨 ส่งรอบนับขออนุมัติ",
+    "STOCKTAKE_APPROVE": "✅ อนุมัติและปรับยอดจากการนับ",
+    "STOCKTAKE_CANCEL": "❌ ยกเลิกรอบนับสต็อก",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -4651,6 +5007,59 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
                                         for c in (hist.get("changed") or []))
                     details = f"{sid}{ref_txt} · แก้ไขข้อมูล" + (f": {changed}" if changed else "")
             if (hist.get("source") or d.get("source")) == "line":
+                details += " · ผ่าน LINE"
+        elif rt == db.RMA_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "status"
+            rid = str(d.get("rma_id") or "-")
+            target = rid
+            sku = d.get("sku")
+            ref_txt = f" · เอกสาร {d.get('ref_no')}" if d.get("ref_no") else ""
+            base_txt = f"{rid}{ref_txt} · {sku} x{d.get('qty')} · {d.get('warehouse_code') or ''}"
+            if ev == "create":
+                action = "RMA_CREATE"
+                details = (f"เปิดเคสรับคืน {base_txt} · เหตุผล "
+                           f"{db.RMA_REASON_TH.get(d.get('reason'), d.get('reason'))} · แยกจากสต็อกขายได้")
+            elif ev == "photo":
+                action = "RMA_PHOTO"
+                details = f"แนบรูปหลักฐาน {rid} (รวม {len(d.get('photos') or [])} รูป)"
+            elif ev == "resolve":
+                action = "RMA_RESOLVE"
+                res = d.get("resolution")
+                details = f"ปิดเคส {base_txt} · ผล: {db.RMA_RESOLUTION_TH.get(res, res)}"
+                details += " · บวกเข้าสต็อกขายได้แล้ว" if d.get("stock_posted") else " · สต็อกขายได้ไม่เปลี่ยน"
+            else:
+                action = "RMA_STATUS"
+                hist = (d.get("history") or [{}])[-1] or {}
+                details = (f"{base_txt} · สถานะ {db.RMA_STATUS_TH.get(hist.get('from_status'), hist.get('from_status'))}"
+                           f" → {db.RMA_STATUS_TH.get(d.get('status'), d.get('status'))}")
+            if d.get("source") == "line" or ((d.get("history") or [{}])[-1] or {}).get("source") == "line":
+                details += " · ผ่าน LINE"
+        elif rt == db.STOCKTAKE_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or ""
+            cid = str(d.get("count_id") or "-")
+            target = cid
+            sku = None
+            items = d.get("items") or []
+            base_txt = f"{cid} · คลัง {d.get('warehouse_code')} · {len(items)} รายการ"
+            if ev == "create":
+                action = "STOCKTAKE_CREATE"
+                details = f"เปิดรอบนับสต็อก {base_txt}"
+            elif ev == "submit":
+                action = "STOCKTAKE_SUBMIT"
+                nv = sum(1 for i in items if i.get("counted_qty") is not None and int(i.get("variance") or 0) != 0)
+                details = f"ส่งรอบนับขออนุมัติ {base_txt} · มีผลต่าง {nv} รายการ"
+            elif ev == "approve":
+                action = "STOCKTAKE_APPROVE"
+                adj = d.get("adjustments") or []
+                changed = [a for a in adj if a.get("change")]
+                lst = ", ".join(f"{a.get('sku')} {a.get('before')}→{a.get('after')}" for a in changed[:8])
+                details = f"อนุมัติและปรับยอด {base_txt} · ปรับ {len(changed)} รายการ" + (f": {lst}" if lst else "")
+            elif ev == "cancel":
+                action = "STOCKTAKE_CANCEL"
+                details = f"ยกเลิกรอบนับ {base_txt} (ไม่ปรับสต็อก)"
+            if action and (d.get("source") == "line" or ((d.get("history") or [{}])[-1] or {}).get("source") == "line"):
                 details += " · ผ่าน LINE"
         elif rt == db.LOW_STOCK_ALERT_EVENT:
             action = "LOW_STOCK_ALERT"
@@ -6134,6 +6543,508 @@ async def handle_ocr_postback(act: str, params: dict[str, list[str]], user: dict
     if res.get("scan"):
         msgs += await ocr_review_messages(res["scan"], user, s)
     return msgs[:5]
+
+
+# ------------------------------------------------------------------ UO-21: RMA / damaged returns + stock take
+RMA_VIEW_FORBIDDEN_MSG = "กรุณาเข้าสู่ระบบ"
+RMA_CREATE_FORBIDDEN_MSG = "บัญชีนี้ดูได้อย่างเดียว ไม่มีสิทธิ์เปิดเคสรับคืน/แนบรูป"
+RMA_MANAGE_FORBIDDEN_MSG = "เฉพาะผู้ดูแลระบบ (admin) และพนักงานคลังเท่านั้นที่ตรวจ/ปิดเคสรับคืนได้"
+RMA_RESTOCK_FORBIDDEN_MSG = "บัญชีนี้ไม่มีสิทธิ์คืนสินค้าเข้าสต็อกขายได้ (เฉพาะ admin และพนักงานคลัง)"
+ST_COUNT_FORBIDDEN_MSG = "นับสต็อกได้เฉพาะผู้ดูแลระบบ (admin) และพนักงานคลัง"
+ST_APPROVE_FORBIDDEN_MSG = "อนุมัติและปรับยอดได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"
+UO21_TTL_SECONDS = 600
+RMA_ACTS = ("rmi", "rmr", "rmc", "rms", "rmd")
+RMA_ACT_TARGET = {"rmi": "inspecting", "rmr": "restock", "rmc": "damaged_claim", "rms": "supplier_return",
+                  "rmd": "scrap"}
+ST_ACTS = ("sta",)
+
+
+def rma_caps(user: dict[str, Any] | None) -> dict[str, bool]:
+    role = (user or {}).get("role")
+    active = bool(user) and bool(user.get("is_active", True))
+    manage = active and role in ("admin", "warehouse")
+    return {"canView": active, "canCreate": active and role in ("admin", "warehouse", "sales"),
+            "canPhoto": active and role in ("admin", "warehouse", "sales"), "canManage": manage,
+            "canRestock": manage}
+
+
+def st_caps(user: dict[str, Any] | None) -> dict[str, bool]:
+    role = (user or {}).get("role")
+    active = bool(user) and bool(user.get("is_active", True))
+    count = active and role in ("admin", "warehouse")
+    return {"canView": active, "canCount": count, "canApprove": active and role == "admin"}
+
+
+def _uo21_sig(secret: str, *parts: Any) -> str:
+    msg = "uo21:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def uo21_postback(secret: str, act: str, user_id: int, target_id: str, from_status: str = "",
+                  now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + UO21_TTL_SECONDS
+    sig = _uo21_sig(secret, act, user_id, exp, target_id, from_status)
+    return urlencode({"act": act, "u": user_id, "e": exp, "i": target_id, "f": from_status, "s": sig})
+
+
+def _uo21_time(v: Any) -> str | None:
+    return _shp_time_display(v) if v else None
+
+
+def _rma_item(d: dict[str, Any]) -> dict[str, Any]:
+    photos = [{"url": p.get("url"), "at": p.get("at"), "at_display": _uo21_time(p.get("at")), "by": p.get("by")}
+              for p in (d.get("photos") or []) if str(p.get("url") or "").startswith("https://")]
+    hist = []
+    for h in d.get("history") or []:
+        hist.append({"at": h.get("at"), "at_display": _uo21_time(h.get("at")), "event": h.get("event"),
+                     "status": h.get("status"), "status_label": db.RMA_STATUS_TH.get(h.get("status"), h.get("status")),
+                     "from_status": h.get("from_status"), "resolution": h.get("resolution"),
+                     "resolution_label": db.RMA_RESOLUTION_TH.get(h.get("resolution")), "note": h.get("note"),
+                     "by": h.get("by"), "by_name": h.get("by_name"), "source": h.get("source")})
+    return {
+        "rma_id": d.get("rma_id"), "ref_no": d.get("ref_no"), "sku": d.get("sku"),
+        "product_id": d.get("product_id"), "product_name": d.get("product_name"), "unit": d.get("unit") or "ชิ้น",
+        "warehouse_code": d.get("warehouse_code"), "warehouse_name": d.get("warehouse_name"),
+        "qty": d.get("qty"), "reason": d.get("reason"),
+        "reason_label": db.RMA_REASON_TH.get(d.get("reason"), d.get("reason")), "note": d.get("note"),
+        "party_name": d.get("party_name"), "photos": photos, "status": d.get("status"),
+        "status_label": db.RMA_STATUS_TH.get(d.get("status"), d.get("status")), "resolution": d.get("resolution"),
+        "resolution_label": db.RMA_RESOLUTION_TH.get(d.get("resolution")),
+        "stock_posted": bool(d.get("stock_posted")), "resolution_note": d.get("resolution_note"),
+        "created_at": d.get("created_at"), "created_at_display": _uo21_time(d.get("created_at")),
+        "updated_at": d.get("updated_at"), "updated_at_display": _uo21_time(d.get("updated_at")),
+        "created_by": d.get("created_by"), "source": d.get("source"), "history": hist,
+    }
+
+
+def variance_label(v: Any) -> str:
+    if v is None:
+        return "ยังไม่นับ"
+    v = int(v)
+    return "ตรง 0" if v == 0 else (f"ขาด -{abs(v)}" if v < 0 else f"เกิน +{v}")
+
+
+def _st_item_out(i: dict[str, Any]) -> dict[str, Any]:
+    v = i.get("variance")
+    return {"product_id": i.get("product_id"), "sku": i.get("sku"), "name": i.get("name"),
+            "unit": i.get("unit") or "ชิ้น", "system_on_hand": i.get("system_on_hand"),
+            "reserved_qty": i.get("reserved_qty", 0), "live_on_hand": i.get("live_on_hand"),
+            "live_reserved": i.get("live_reserved"), "counted_qty": i.get("counted_qty"), "variance": v,
+            "variance_label": variance_label(v), "note": i.get("note"), "counted_by": i.get("counted_by"),
+            "counted_at_display": _uo21_time(i.get("counted_at")),
+            "approved_system_on_hand": i.get("approved_system_on_hand"), "posted_change": i.get("posted_change")}
+
+
+def _st_out(d: dict[str, Any], detail: bool = True) -> dict[str, Any]:
+    items = d.get("items") or []
+    counted = [i for i in items if i.get("counted_qty") is not None]
+    var = [i for i in counted if int(i.get("variance") or 0) != 0]
+    out = {"count_id": d.get("count_id"), "warehouse_code": d.get("warehouse_code"),
+           "warehouse_name": d.get("warehouse_name"), "ref_no": d.get("ref_no"), "title": d.get("title"),
+           "status": d.get("status"), "status_label": db.STOCKTAKE_STATUS_TH.get(d.get("status"), d.get("status")),
+           "item_count": len(items), "counted_count": len(counted), "variance_count": len(var),
+           "variance_total": sum(int(i.get("variance") or 0) for i in counted),
+           "created_at_display": _uo21_time(d.get("created_at")), "updated_at_display": _uo21_time(d.get("updated_at")),
+           "created_by": d.get("created_by"), "submitted_by": d.get("submitted_by"),
+           "approved_by": d.get("approved_by"), "approved_at_display": _uo21_time(d.get("approved_at")),
+           "adjustments": d.get("adjustments")}
+    if detail:
+        out["items"] = [_st_item_out(i) for i in items]
+        out["history"] = [{"at_display": _uo21_time(h.get("at")), "event": h.get("event"), "by": h.get("by"),
+                           "source": h.get("source")} for h in (d.get("history") or [])[-50:]]
+    return out
+
+
+class RmaCreateRequest(BaseModel):
+    ref_no: str | None = Field(default=None, max_length=200)
+    sku: str | None = Field(default=None, max_length=128)
+    warehouse_code: str | None = Field(default=None, max_length=64)
+    qty: Any = None
+    reason: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=1000)
+    party_name: str | None = Field(default=None, max_length=400)
+    data_base64: str | None = None
+    image_url: str | None = Field(default=None, max_length=2000)
+
+
+class RmaPhotoRequest(BaseModel):
+    data_base64: str | None = None
+    image_url: str | None = Field(default=None, max_length=2000)
+
+
+class RmaActionRequest(BaseModel):
+    action: str | None = Field(default=None, max_length=30)
+    note: str | None = Field(default=None, max_length=1000)
+
+
+class StockTakeCreateRequest(BaseModel):
+    warehouse_code: str | None = Field(default=None, max_length=64)
+    title: str | None = Field(default=None, max_length=400)
+    ref_no: str | None = Field(default=None, max_length=128)
+    preload: bool | None = None
+
+
+class StockTakeCountRequest(BaseModel):
+    code: str | None = Field(default=None, max_length=128)
+    counted_qty: Any = None
+    note: str | None = Field(default=None, max_length=600)
+
+
+async def _uo21_photo_from_payload(s: Settings, rma_id: str, data_base64: str | None,
+                                   image_url: str | None) -> tuple[str, str | None]:
+    if data_base64:
+        if not s.storage_upload_enabled:
+            raise _admin_error(503, "ยังไม่ได้ตั้งค่า Supabase Storage (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY) "
+                                    "จึงอัปโหลดรูปไม่ได้ — ใช้วิธีวางลิงก์รูป https:// แทนได้")
+        max_bytes = s.max_upload_bytes
+        if len(data_base64) > (max_bytes * 4) // 3 + 1024:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        data = _decode_base64_image(data_base64)
+        if not data:
+            raise _admin_error(400, "ไม่พบข้อมูลรูป")
+        if len(data) > max_bytes:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        if storage.detect_image_type(data) is None:
+            raise _admin_error(400, "ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+        try:
+            return await storage.upload_rma_image(s, rma_id, data)
+        except storage.StorageError as exc:
+            raise _admin_error(502, exc.message) from exc
+    if image_url:
+        return _validate_https_url(image_url), None
+    raise _admin_error(400, "กรุณาเลือกรูปหรือระบุลิงก์รูป")
+
+
+async def _rma_buttons(r: dict[str, Any], user: dict[str, Any], line_user_id: str | None,
+                       s: Settings) -> list[dict[str, Any]]:
+    caps = rma_caps(user)
+    st = r.get("status")
+    if not line_user_id or st not in ("open", "inspecting"):
+        return []
+    rid = str(r.get("rma_id"))
+    secret = s.action_signing_secret
+    btns: list[dict[str, Any]] = []
+
+    def pb(label: str, act: str, style: str = "secondary", color: str | None = None) -> dict[str, Any]:
+        b: dict[str, Any] = {"type": "button", "style": style, "height": "sm",
+                             "action": {"type": "postback", "label": label[:20],
+                                        "data": uo21_postback(secret, act, int(user["id"]), rid, str(st)),
+                                        "displayText": f"{label} {rid}"[:300]}}
+        if color:
+            b["color"] = color
+        return b
+
+    if caps["canManage"]:
+        if st == "open":
+            btns.append(pb("🔍 กำลังตรวจ", "rmi", "primary", "#06C755"))
+        btns.append(pb("⏸️ พักรอเคลม", "rmc"))
+        btns.append(pb("📥 คืนเข้าสต็อก", "rmr"))
+        btns.append(pb("📤 ส่งคืนซัพฯ", "rms"))
+        btns.append(pb("🗑️ ตัดทิ้ง", "rmd"))
+    if caps["canPhoto"]:
+        btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "message", "label": "📸 แนบรูปคืน", "text": f"แนบรูปคืน {rid}"}})
+    return btns
+
+
+async def rma_list_messages(raw: str, user: dict[str, Any], line_user_id: str | None,
+                            s: Settings) -> list[dict[str, Any]]:
+    rows, meta = await db.list_rmas()
+    active = [r for r in rows if r.get("status") in ("open", "inspecting")]
+    show = (active + [r for r in rows if r.get("status") not in ("open", "inspecting")])[:9]
+    btns = {}
+    for r in show:
+        btns[str(r.get("rma_id"))] = await _rma_buttons(r, user, line_user_id, s)
+    await _log(raw, user, line_user_id, None, "rma_list_view")
+    caps = rma_caps(user)
+    head = f"↩️ เคสรับคืน/ของชำรุดที่ค้างอยู่ {len(active)} เคส"
+    if not caps["canManage"]:
+        head += "\n(บัญชีนี้" + ("เปิดเคส/แนบรูปได้ แต่ปิดเคส/คืนเข้าสต็อกไม่ได้)" if caps["canCreate"]
+                                  else "ดูได้อย่างเดียว)")
+    return [flex.text_message(head), flex.rma_list_carousel(show, meta["summary"], meta["counts"], btns)]
+
+
+async def rma_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                              s: Settings) -> list[dict[str, Any]]:
+    caps = rma_caps(user)
+    if not caps["canCreate"]:
+        await _log(raw, user, line_user_id, None, "rma_forbidden")
+        return [flex.text_message("⛔ " + RMA_CREATE_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    wh = "WH-01"
+    try:
+        assigned = await db.list_user_assigned_warehouses(int(user["id"]))
+        if user.get("role") == "warehouse" and assigned:
+            wh = assigned[0]["code"]
+    except Exception:
+        pass
+    try:
+        state = await db.create_rma({"ref_no": cmd.ref_no, "sku": cmd.sku, "qty": cmd.qty, "reason": cmd.note,
+                                     "warehouse_code": wh}, user, source="line", line_user_id=line_user_id)
+    except db.RmaError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(raw, user, line_user_id, state.get("product_id"), "rma_created")
+    head = (f"✅ เปิดเคสรับคืน {state['rma_id']} (รอตรวจสอบ) แล้ว — ของถูกแยกไว้ ยังไม่เข้าสต็อกขายได้\n"
+            f"แนบรูปหลักฐาน: แนบรูปคืน {state['rma_id']}")
+    return [flex.rma_card(state, await _rma_buttons(state, user, line_user_id, s), headline=head)]
+
+
+async def rma_photo_request_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                     s: Settings) -> list[dict[str, Any]]:
+    if not rma_caps(user)["canPhoto"]:
+        return [flex.text_message("⛔ " + RMA_CREATE_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทกับบอทครับ")]
+    r = await db.get_rma(str(cmd.query or ""))
+    if not r:
+        return [flex.text_message(f"ไม่พบเคสรับคืน \"{cmd.query}\" 🔍")]
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage จึงแนบรูปผ่าน LINE ไม่ได้ "
+                                  "(เพิ่มรูปจากลิงก์ได้ที่หน้าเว็บ /admin/rma)")]
+    await db.start_pending_rma_photo(int(user["id"]), line_user_id, str(r["rma_id"]))
+    await _log(raw, user, line_user_id, None, "rma_photo_mode")
+    return [flex.text_message(f"📸 พร้อมรับรูปหลักฐานสำหรับ {r['rma_id']} แล้วครับ — ส่งรูปมาได้เลยภายใน 10 นาที "
+                              "(ส่งได้หลายรูปต่อเนื่อง พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ)")]
+
+
+async def handle_rma_image(pending: dict[str, Any], message: dict[str, Any], user: dict[str, Any],
+                           line_user_id: str | None, s: Settings, line: Any) -> list[dict[str, Any]]:
+    from app.line_client import LineApiError, LineContentTooLarge
+
+    rid = str(pending["rma_id"])
+    if not rma_caps(user)["canPhoto"]:
+        await db.clear_pending_rma_photo(int(user["id"]), line_user_id or "")
+        return [flex.text_message("⛔ " + RMA_CREATE_FORBIDDEN_MSG)]
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage จึงแนบรูปผ่าน LINE ไม่ได้")]
+    if line is None:
+        return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+    try:
+        data, _ctype = await line.get_message_content(str(message.get("id") or ""), max_bytes=s.max_upload_bytes)
+    except LineContentTooLarge:
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {s.max_upload_mb} MB กรุณาส่งรูปที่เล็กลง (ระบบยังรอรูปสำหรับ {rid} อยู่)")]
+    except LineApiError:
+        return [flex.text_message("⚠️ ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ กรุณาส่งรูปใหม่อีกครั้ง")]
+    if storage.detect_image_type(data) is None:
+        return [flex.text_message(f"⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP (ระบบยังรอรูปสำหรับ {rid} อยู่)")]
+    try:
+        url, path = await storage.upload_rma_image(s, rid, data)
+    except storage.StorageError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    try:
+        state = await db.add_rma_photo(rid, {"url": url, "path": path}, user, source="line", line_user_id=line_user_id)
+    except db.RmaError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await db.start_pending_rma_photo(int(user["id"]), line_user_id or "", rid)
+    await _log("[image]", user, line_user_id, None, "rma_photo_uploaded")
+    return [flex.rma_card(state, await _rma_buttons(state, user, line_user_id, s),
+                          headline=f"📷 แนบรูปหลักฐานให้ {rid} แล้ว (รูปที่ {len(state.get('photos') or [])})")]
+
+
+async def handle_rma_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                              line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "ปุ่มนี้ไม่ถูกต้อง กรุณาพิมพ์  รับคืน  ใหม่"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    rid = (params.get("i") or [""])[0]
+    frm = (params.get("f") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not rid:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _uo21_sig(s.action_signing_secret, act, uid, exp, rid, frm)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาพิมพ์  รับคืน  ใหม่")]
+    live = await db.get_user_by_id(int(user["id"]))
+    caps = rma_caps(live if live else user)
+    if not caps["canManage"]:
+        await _log("[postback] rma denied", user, line_user_id, None, "rma_forbidden")
+        return [flex.text_message("⛔ " + RMA_MANAGE_FORBIDDEN_MSG)]
+    target = RMA_ACT_TARGET.get(act)
+    try:
+        if target == "inspecting":
+            state = await db.set_rma_status(rid, "inspecting", user, source="line", line_user_id=line_user_id,
+                                            expected_status=frm)
+            head = f"🔍 {rid} เปลี่ยนเป็น \"กำลังตรวจ\" แล้ว"
+        else:
+            if target == "restock" and not caps["canRestock"]:
+                return [flex.text_message("⛔ " + RMA_RESTOCK_FORBIDDEN_MSG)]
+            state = await db.resolve_rma(rid, str(target), user, source="line", line_user_id=line_user_id,
+                                         expected_status=frm)
+            head = f"✅ ปิดเคส {rid}: {db.RMA_RESOLUTION_TH.get(target, target)}"
+            if target == "restock":
+                p = state.get("_posted") or {}
+                head += f"\n📥 บวกเข้าสต็อกขายได้ {state.get('qty')} (คงเหลือ {p.get('on_hand_after', '-')})"
+            else:
+                head += "\nสต็อกขายได้ไม่เปลี่ยนแปลง"
+    except db.RmaError as exc:
+        cur = await db.get_rma(rid)
+        msgs = [flex.text_message("⚠️ " + exc.message)]
+        if cur:
+            msgs.append(flex.rma_card(cur, await _rma_buttons(cur, user, line_user_id, s)))
+        return msgs
+    await _log(f"[postback] rma {rid} {frm}->{target}", user, line_user_id, state.get("product_id"), "rma_updated")
+    return [flex.rma_card(state, await _rma_buttons(state, user, line_user_id, s), headline=head)]
+
+
+# ---------------------------- stock take LINE
+async def _st_resolve_target(target: str) -> tuple[dict[str, Any] | None, str | None]:
+    t = (target or "").strip().upper()
+    if t.startswith("ST-"):
+        st = await db.get_stocktake(t)
+        return st, None if st else f"ไม่พบรอบนับ {t}"
+    st = await db.find_open_stocktake_for_warehouse(t)
+    if st:
+        return st, None
+    return None, f"ไม่มีรอบนับที่กำลังนับของคลัง {t} — เปิดรอบใหม่ด้วย:  เปิดนับ {t}"
+
+
+async def _st_buttons(st: dict[str, Any], user: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    btns: list[dict[str, Any]] = []
+    url = _web_url(s, "/admin/stocktake")
+    if url:
+        btns.append({"type": "button", "style": "primary", "color": "#06C755", "height": "sm",
+                     "action": {"type": "uri", "label": "🌐 เปิดหน้านับสต็อก", "uri": url}})
+    if st.get("status") == "draft" and st_caps(user)["canCount"]:
+        btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "message", "label": "📨 ส่งขออนุมัติ", "text": f"ส่งอนุมัติ {st['count_id']}"}})
+    return btns
+
+
+async def stocktake_list_messages(raw: str, user: dict[str, Any], line_user_id: str | None,
+                                  s: Settings) -> list[dict[str, Any]]:
+    rows, counts = await db.list_stocktakes()
+    active = [r for r in rows if r.get("status") in ("draft", "submitted")][:5]
+    await _log(raw, user, line_user_id, None, "stocktake_list_view")
+    caps = st_caps(user)
+    lines = ["📋 นับสต็อก / ตรวจนับ",
+             f"รอบที่กำลังนับ {counts.get('draft', 0)} · รออนุมัติ {counts.get('submitted', 0)}",
+             "",
+             "วิธีใช้:",
+             "1) เปิดนับ <WH-01>  เพื่อเปิดรอบนับของคลัง",
+             "2) นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  เพื่อบันทึกยอดนับ (แจ้ง ตรง/ขาด/เกิน)",
+             "3) ส่งอนุมัติ <ST-...>  แล้วผู้ดูแลระบบอนุมัติบนเว็บ",
+             "การนับไม่ปรับสต็อก จนกว่าผู้ดูแลระบบจะกดอนุมัติ"]
+    if not caps["canCount"]:
+        lines.append("(บัญชีนี้ดูได้อย่างเดียว)")
+    url = _web_url(s, "/admin/stocktake")
+    if url:
+        lines.append("🌐 " + url)
+    msgs: list[dict[str, Any]] = [flex.text_message("\n".join(lines))]
+    for st in active:
+        msgs.append(flex.stocktake_card(st, await _st_buttons(st, user, s)))
+    return msgs[:5]
+
+
+async def stocktake_open_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                  s: Settings) -> list[dict[str, Any]]:
+    if not st_caps(user)["canCount"]:
+        await _log(raw, user, line_user_id, None, "stocktake_forbidden")
+        return [flex.text_message("⛔ " + ST_COUNT_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    try:
+        st = await db.create_stocktake(str(cmd.warehouse_code), user, title=cmd.note, source="line",
+                                       line_user_id=line_user_id)
+    except db.StockTakeError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(raw, user, line_user_id, None, "stocktake_created")
+    head = (f"✅ เปิดรอบนับ {st['count_id']} ของ {st['warehouse_code']} แล้ว\n"
+            f"บันทึกยอดนับ: นับ {st['count_id']} <SKU> <จำนวน>")
+    return [flex.stocktake_card(st, await _st_buttons(st, user, s), headline=head)]
+
+
+async def stocktake_count_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                   s: Settings) -> list[dict[str, Any]]:
+    if not st_caps(user)["canCount"]:
+        await _log(raw, user, line_user_id, None, "stocktake_forbidden")
+        return [flex.text_message("⛔ " + ST_COUNT_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    st, err = await _st_resolve_target(str(cmd.query or ""))
+    if not st:
+        return [flex.text_message("⚠️ " + str(err))]
+    product = await db.get_product_by_sku(str(cmd.sku or ""))
+    if not product:
+        return [flex.text_message(f"⚠️ ไม่พบรหัสสินค้า {cmd.sku}")]
+    try:
+        st, item = await db.count_stocktake_item(str(st["count_id"]), product, int(cmd.qty), user, note=cmd.note,
+                                                 source="line", line_user_id=line_user_id)
+    except db.StockTakeError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(raw, user, line_user_id, int(product["id"]), "stocktake_counted")
+    v = item.get("variance")
+    vt = "ตรง" if int(v or 0) == 0 else (f"ขาด {abs(int(v))}" if int(v) < 0 else f"เกิน {int(v)}")
+    reserved = int(item.get("reserved_qty") or 0)
+    text = (f"🔢 {st['count_id']} · {item['sku']} นับได้ {item['counted_qty']} / ระบบ {item['system_on_hand']} → {vt}"
+            "\n(ยังไม่ปรับสต็อก)")
+    if reserved and int(item["counted_qty"]) < reserved:
+        text += f"\n⚠️ ยอดนับน้อยกว่ายอดที่ถูกจองไว้ {reserved} — จะอนุมัติปรับยอดไม่ได้จนกว่าจะจัดการการจอง"
+    return [flex.text_message(text)]
+
+
+async def stocktake_submit_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings) -> list[dict[str, Any]]:
+    if not st_caps(user)["canCount"]:
+        return [flex.text_message("⛔ " + ST_COUNT_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    key = str(cmd.query or "").strip().upper()
+    if not key.startswith("ST-"):
+        st = await db.find_open_stocktake_for_warehouse(key)
+        if not st:
+            return [flex.text_message(f"⚠️ ไม่พบรอบนับที่กำลังนับของ {key}")]
+        key = str(st["count_id"])
+    try:
+        st = await db.submit_stocktake(key, user, source="line", line_user_id=line_user_id)
+    except db.StockTakeError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(raw, user, line_user_id, None, "stocktake_submitted")
+    btns = await _st_buttons(st, user, s)
+    if st_caps(user)["canApprove"]:
+        btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "postback", "label": "✅ อนุมัติและปรับยอด",
+                                "data": uo21_postback(s.action_signing_secret, "sta", int(user["id"]),
+                                                      str(st["count_id"]), "submitted"),
+                                "displayText": f"อนุมัติ {st['count_id']}"}})
+    return [flex.stocktake_card(st, btns, headline=f"📨 ส่งรอบนับ {st['count_id']} ขออนุมัติแล้ว — รอผู้ดูแลระบบอนุมัติ")]
+
+
+async def handle_stocktake_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                    line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "ปุ่มนี้ไม่ถูกต้อง กรุณาพิมพ์  นับสต็อก  ใหม่"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    cid = (params.get("i") or [""])[0]
+    frm = (params.get("f") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not cid:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _uo21_sig(s.action_signing_secret, act, uid, exp, cid, frm)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที)")]
+    live = await db.get_user_by_id(int(user["id"]))
+    actor = dict(live) if live else dict(user)
+    if not st_caps(actor)["canApprove"]:
+        await _log("[postback] stocktake approve denied", user, line_user_id, None, "stocktake_forbidden")
+        return [flex.text_message("⛔ " + ST_APPROVE_FORBIDDEN_MSG)]
+    try:
+        st = await db.approve_stocktake(cid, actor, source="line", line_user_id=line_user_id)
+    except db.StockTakeError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(f"[postback] stocktake approve {cid}", user, line_user_id, None, "stocktake_approved")
+    n = sum(1 for a in (st.get("adjustments") or []) if a.get("change"))
+    return [flex.stocktake_card(st, await _st_buttons(st, user, s),
+                                headline=f"✅ อนุมัติ {cid} และปรับยอดแล้ว {n} รายการ")]
 
 # UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined
 app = create_app()

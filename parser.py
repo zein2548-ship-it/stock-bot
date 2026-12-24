@@ -124,6 +124,11 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-21: RMA / stock take commands (checked before search).
+    _u21 = _parse_uo21(cleaned, low)
+    if _u21 is not None:
+        return _u21
+
     # UO-20: OCR / accounting / guide commands (checked before search).
     _oc = _parse_ocr(cleaned, low)
     if _oc is not None:
@@ -633,4 +638,63 @@ def _parse_ocr(cleaned: str, low: str) -> Command | None:
         if rest in ("ทั้งหมด", "all"):
             period = "all"
         return Command("accounting_summary", query=period)
+    return None
+
+
+# ------------------------------------------------------------------ UO-21: RMA / damaged returns + stock take
+RMA_LIST_WORDS = {"รับคืน", "ของชำรุด", "สินค้าชำรุด", "rma", "รายการคืน", "รายการรับคืน", "ของคืน"}
+RMA_CREATE_PREFIXES = ("สร้างคืน", "เปิดเคสคืน", "แจ้งคืน", "สร้างรับคืน")
+RMA_PHOTO_PREFIXES = ("แนบรูปคืน", "แนบรูปรับคืน", "แนบรูปชำรุด", "แนบรูปของคืน")
+RMA_CREATE_USAGE = "รูปแบบ: สร้างคืน <เลขเอกสาร> <SKU> <จำนวน> [เหตุผล] เช่น  สร้างคืน INV-001 SKU-101 2 ชำรุด"
+STOCKTAKE_LIST_WORDS = {"นับสต็อก", "ตรวจนับ", "stocktake", "นับสต๊อก", "ตรวจนับสต็อก"}
+STOCKTAKE_OPEN_PREFIXES = ("เปิดนับ", "เริ่มนับ")
+STOCKTAKE_COUNT_PREFIXES = ("นับ",)
+STOCKTAKE_SUBMIT_PREFIXES = ("ส่งอนุมัติ", "ส่งขอนุมัติ", "ส่งอนุมัตินับ")
+STOCKTAKE_COUNT_USAGE = "รูปแบบ: นับ <ST-... หรือ WH-01> <SKU> <จำนวน> เช่น  นับ WH-01 SKU-101 12"
+
+
+def _parse_uo21(cleaned: str, low: str) -> Command | None:
+    if low in RMA_LIST_WORDS:
+        return Command("rma_list")
+    rest = _starts_with_prefix(cleaned, RMA_PHOTO_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("rma_photo", error="กรุณาระบุรหัสเคส เช่น  แนบรูปคืน RMA-261224-AB12")
+        return Command("rma_photo", query=toks[0])
+    rest = _starts_with_prefix(cleaned, RMA_CREATE_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if len(toks) < 3:
+            return Command("rma_create", error=RMA_CREATE_USAGE)
+        m = QTY_RE.match(toks[2])
+        if not m:
+            return Command("rma_create", error="จำนวนต้องเป็นตัวเลข · " + RMA_CREATE_USAGE)
+        return Command("rma_create", ref_no=toks[0], sku=toks[1], qty=int(m.group(1)),
+                       note=" ".join(toks[3:]) or None)
+    if low in STOCKTAKE_LIST_WORDS:
+        return Command("st_list")
+    rest = _starts_with_prefix(cleaned, STOCKTAKE_OPEN_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("st_open", error="กรุณาระบุคลัง เช่น  เปิดนับ WH-01")
+        wh = normalize_warehouse(toks[0]) or toks[0].upper()
+        return Command("st_open", warehouse_code=wh, note=" ".join(toks[1:]) or None)
+    rest = _starts_with_prefix(cleaned, STOCKTAKE_SUBMIT_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("st_submit", error="กรุณาระบุรหัสรอบนับ เช่น  ส่งอนุมัติ ST-261224-AB12")
+        return Command("st_submit", query=toks[0])
+    rest = _starts_with_prefix(cleaned, STOCKTAKE_COUNT_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if len(toks) < 3:
+            return Command("st_count", error=STOCKTAKE_COUNT_USAGE)
+        m = QTY_RE.match(toks[2])
+        if not m:
+            return Command("st_count", error="จำนวนที่นับต้องเป็นตัวเลข · " + STOCKTAKE_COUNT_USAGE)
+        target = normalize_warehouse(toks[0]) or toks[0].upper()
+        return Command("st_count", query=target, sku=toks[1], qty=int(m.group(1)), note=" ".join(toks[3:]) or None)
     return None

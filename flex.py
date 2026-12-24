@@ -1786,6 +1786,15 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "🔗 ลูกค้าติดตามพัสดุได้จากลิงก์ /track/... (ไม่เห็นข้อมูลภายใน)",
         "🌐 หน้าเว็บ: /admin/logistics",
     ], "buttons": [("🚚 รายการแพ็ก", "แพ็ก")]},
+    {"title": "5️⃣ รับคืน/ของชำรุด & นับสต็อก", "lines": [
+        "↩️ ดูเคสคืน: พิมพ์  รับคืน  หรือ  ของชำรุด",
+        "➕ เปิดเคส: สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]",
+        "📸 แนบรูป: แนบรูปคืน <RMA-...> แล้วส่งรูป",
+        "⚠️ ของคืนถูกแยกไว้ ไม่เข้าสต็อกขายได้ จนกว่าจะปิดเคสแบบ คืนเข้าสต็อก",
+        "📋 นับสต็อก: พิมพ์  นับสต็อก · เปิดรอบ: เปิดนับ <WH-01>",
+        "🔢 บันทึกยอดนับ: นับ <ST-... หรือ WH-01> <SKU> <จำนวน> (แจ้ง ตรง/ขาด/เกิน)",
+        "✅ ส่งอนุมัติ <ST-...> แล้วผู้ดูแลระบบอนุมัติบนเว็บ /admin/stocktake",
+    ], "buttons": [("↩️ รับคืน", "รับคืน"), ("📋 นับสต็อก", "นับสต็อก")]},
     {"title": "4️⃣ สแกนใบเสร็จ/สลิป/PO & บัญชี", "lines": [
         "🧾 เริ่มสแกน: พิมพ์  สแกนเอกสาร  (หรือ สแกนสลิป / สแกนใบเสร็จ / ocr) แล้วส่งรูปเอกสาร",
         "🔍 ระบบอ่านข้อมูลด้วย AI แล้วส่งการ์ดสรุปให้ตรวจสอบ (ยังไม่บันทึกอะไรทั้งสิ้น)",
@@ -1819,3 +1828,140 @@ def guide_carousel(web_guide_url: str | None = None, role_label: str | None = No
                         "footer": {"type": "box", "layout": "vertical", "spacing": "sm",
                                    "contents": [f for f in footer if f]}})
     return _flex("📖 คู่มือวิธีใช้ระบบสต็อก (เลื่อนดูทีละหัวข้อ)", {"type": "carousel", "contents": bubbles})
+
+
+# ------------------------------------------------------------------ UO-21: RMA / stock take cards
+RMA_STATUS_TH = {"open": "รอตรวจสอบ", "inspecting": "กำลังตรวจ", "resolved": "ปิดเคส", "cancelled": "ยกเลิก"}
+RMA_STATUS_COLOR = {"open": "#D97706", "inspecting": "#2563EB", "resolved": "#059669", "cancelled": "#6B7280"}
+RMA_RESOLUTION_TH = {"restock": "คืนเข้าสต็อกขายได้", "damaged_claim": "พักรอเคลม",
+                     "supplier_return": "ส่งคืนซัพพลายเออร์", "scrap": "ตัดชำรุด/จำหน่ายออก"}
+RMA_REASON_TH = {"damaged_transit": "เสียหายระหว่างขนส่ง", "defective": "สินค้าชำรุด/บกพร่อง",
+                 "wrong_size": "ผิดขนาด", "wrong_item": "ผิดรุ่น/ผิดรายการ", "project_surplus": "เหลือจากโครงการ",
+                 "other": "อื่น ๆ"}
+ST_STATUS_TH = {"draft": "กำลังนับ", "submitted": "รออนุมัติ", "approved": "อนุมัติและปรับยอดแล้ว",
+                "cancelled": "ยกเลิก"}
+ST_STATUS_COLOR = {"draft": "#D97706", "submitted": "#2563EB", "approved": "#059669", "cancelled": "#6B7280"}
+
+
+def variance_text(v: Any) -> str:
+    if v is None:
+        return "ยังไม่นับ"
+    v = int(v)
+    if v == 0:
+        return "ตรง 0"
+    return f"ขาด {abs(v)}" if v < 0 else f"เกิน {v}"
+
+
+def rma_bubble(r: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+               headline: str | None = None) -> dict[str, Any]:
+    st = r.get("status") or "open"
+    unit = r.get("unit") or "ชิ้น"
+    body: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "contents": [
+            _txt(f"↩️ {r.get('rma_id')}", weight="bold", size="md", color=BRAND, flex=3),
+            _txt(RMA_STATUS_TH.get(st, st), size="sm", weight="bold", align="end",
+                 color=RMA_STATUS_COLOR.get(st, DARK)),
+        ]},
+        _txt(f"{r.get('sku')} · {_short_text(r.get('product_name'), 40)}", size="sm", weight="bold", margin="sm"),
+        _txt(f"จำนวน: {r.get('qty')} {unit} · {r.get('warehouse_code') or ''}", size="sm", margin="xs"),
+        _txt(f"เอกสาร: {r.get('ref_no') or '-'}", size="sm", margin="xs"),
+        _txt(f"เหตุผล: {RMA_REASON_TH.get(r.get('reason'), r.get('reason') or '-')}", size="sm", margin="xs"),
+    ]
+    if r.get("party_name"):
+        body.append(_txt(f"ลูกค้า/โครงการ: {_short_text(r.get('party_name'), 40)}", size="sm", margin="xs"))
+    if r.get("note"):
+        body.append(_txt(f"หมายเหตุ: {_short_text(r.get('note'), 60)}", size="xs", color=MUTED, margin="xs"))
+    if st == "resolved":
+        res = r.get("resolution")
+        body.append(_txt("ผล: " + RMA_RESOLUTION_TH.get(res, res or "-"), size="sm", weight="bold", margin="sm",
+                         color="#059669" if res == "restock" else DARK))
+    n_ph = len(r.get("photos") or [])
+    body.append(_txt(f"📷 รูปหลักฐาน {n_ph} รูป · อัปเดต {_bangkok_time(r.get('updated_at'))}", size="xs",
+                     color=MUTED, margin="sm"))
+    if st in ("open", "inspecting"):
+        body.append(_txt("ของคืน/ชำรุดถูกแยกไว้ ไม่นับเป็นสต็อกขายได้ จนกว่าจะปิดเคสแบบ 'คืนเข้าสต็อก'",
+                         size="xxs", color=MUTED, margin="xs"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if headline:
+        bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
+            _txt(headline, size="sm", weight="bold", wrap=True)]}
+    if buttons:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": list(buttons)[:6]}
+    return bubble
+
+
+def rma_card(r: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+             headline: str | None = None) -> dict[str, Any]:
+    return _flex(f"เคสรับคืน {r.get('rma_id')} · {RMA_STATUS_TH.get(r.get('status'), '')}",
+                 rma_bubble(r, buttons, headline))
+
+
+def rma_list_carousel(items: list[dict[str, Any]], summary: dict[str, int], counts: dict[str, int],
+                      buttons_by_id: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+    buttons_by_id = buttons_by_id or {}
+    head = [_txt("↩️ รับคืน / ของชำรุด", weight="bold", size="md", color=BRAND),
+            _txt(f"เคสค้าง {summary.get('open_cases', 0)} · ชำรุด/รอเคลม {summary.get('claim_qty', 0)} ชิ้น",
+                 size="sm", margin="sm"),
+            _txt(f"คืนเข้าสต็อกแล้ว {summary.get('restocked_qty', 0)} · ส่งคืนซัพฯ/ตัดทิ้ง "
+                 f"{summary.get('returned_scrap_qty', 0)} ชิ้น", size="sm", margin="xs"),
+            {"type": "separator", "margin": "md"},
+            _txt("สร้างเคส: สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]", size="xs", color=MUTED, margin="md"),
+            _txt("แนบรูป: แนบรูปคืน <RMA-...>", size="xs", color=MUTED, margin="xs")]
+    if not items:
+        head.append(_txt("ยังไม่มีเคสรับคืน", size="sm", margin="md"))
+    bubbles = [{"type": "bubble", "size": "kilo", "body": {"type": "box", "layout": "vertical", "contents": head}}]
+    for r in items[:9]:
+        bubbles.append(rma_bubble(r, buttons_by_id.get(str(r.get("rma_id")))))
+    return _flex(f"รับคืน/ของชำรุด: เคสค้าง {summary.get('open_cases', 0)}",
+                 {"type": "carousel", "contents": bubbles})
+
+
+def stocktake_bubble(st: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+                     headline: str | None = None, max_items: int = 8) -> dict[str, Any]:
+    status = st.get("status") or "draft"
+    items = st.get("items") or []
+    counted = [i for i in items if i.get("counted_qty") is not None]
+    var_items = [i for i in counted if int(i.get("variance") or 0) != 0]
+    body: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "contents": [
+            _txt(f"📋 {st.get('count_id')}", weight="bold", size="md", color=BRAND, flex=3),
+            _txt(ST_STATUS_TH.get(status, status), size="xs", weight="bold", align="end",
+                 color=ST_STATUS_COLOR.get(status, DARK), flex=3),
+        ]},
+        _txt(f"คลัง {st.get('warehouse_code')} · {st.get('warehouse_name') or ''}", size="sm", margin="sm"),
+    ]
+    if st.get("title"):
+        body.append(_txt(_short_text(st.get("title"), 60), size="xs", color=MUTED, margin="xs"))
+    body.append(_txt(f"นับแล้ว {len(counted)}/{len(items)} รายการ · มีผลต่าง {len(var_items)} รายการ",
+                     size="sm", margin="xs"))
+    if items:
+        body.append({"type": "separator", "margin": "md"})
+    for i in items[:max_items]:
+        v = i.get("variance")
+        color = MUTED if v is None else ("#059669" if int(v) == 0 else ("#DC2626" if int(v) < 0 else "#D97706"))
+        cq = i.get("counted_qty")
+        body.append({"type": "box", "layout": "horizontal", "margin": "xs", "contents": [
+            _txt(f"{i.get('sku')}  ระบบ {i.get('system_on_hand')} / นับ {cq if cq is not None else '-'}",
+                 size="xs", flex=4),
+            _txt(variance_text(v), size="xs", align="end", color=color, weight="bold", flex=2),
+        ]})
+    if len(items) > max_items:
+        body.append(_txt(f"… และอีก {len(items) - max_items} รายการ (ดูทั้งหมดบนเว็บ)", size="xxs", color=MUTED,
+                         margin="xs"))
+    body.append(_txt("การนับไม่ปรับสต็อก — ปรับยอดเมื่อผู้ดูแลระบบอนุมัติเท่านั้น", size="xxs", color=MUTED,
+                     margin="md"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if headline:
+        bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
+            _txt(headline, size="sm", weight="bold", wrap=True)]}
+    if buttons:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": list(buttons)[:4]}
+    return bubble
+
+
+def stocktake_card(st: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+                   headline: str | None = None) -> dict[str, Any]:
+    return _flex(f"นับสต็อก {st.get('count_id')} · {ST_STATUS_TH.get(st.get('status'), '')}",
+                 stocktake_bubble(st, buttons, headline))

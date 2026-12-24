@@ -1,0 +1,534 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>รับคืน / ของชำรุด (RMA) | ระบบสต็อก</title>
+  <style>
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); text-decoration: none; display: inline-block; }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    input:focus, select:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .banner.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .banner.ok { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 12px; }
+    .tab { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 9px 14px; font-weight: 700; font-size: 14px; color: var(--muted); }
+    .tab.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .panel h2 { font-size: 16px; margin: 0 0 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .grid3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .sumcards { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-bottom: 8px; }
+    .sum { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; }
+    .sum .lbl { font-size: 12px; color: var(--muted); font-weight: 700; }
+    .sum .val { font-size: 18px; font-weight: 800; margin-top: 2px; word-break: break-all; }
+    .sum.in .val { color: var(--green-dark); }
+    .sum.out .val { color: var(--danger); }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: flex-end; }
+    .toolbar > div { flex: 1 1 140px; }
+    .toolbar label { margin-top: 0; font-size: 12px; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; background: #fff; }
+    th, td { border-bottom: 1px solid var(--border); padding: 7px 6px; text-align: left; vertical-align: top; }
+    th { background: #f9fafb; font-size: 12px; white-space: nowrap; }
+    td.num, th.num { text-align: right; white-space: nowrap; }
+    .tablewrap { overflow-x: auto; border: 1px solid var(--border); border-radius: 12px; background: #fff; }
+    .items input, .items select { padding: 7px 8px; font-size: 14px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .st-pending_review { background: #fef3c7; color: #92400e; }
+    .st-confirmed_accounting, .st-confirmed_stock_in, .st-confirmed_stock_out, .st-confirmed_shipment { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .warn-list { margin: 6px 0 0; padding-left: 18px; color: #92400e; font-size: 13px; }
+    .docimg { max-width: 100%; max-height: 320px; border-radius: 10px; border: 1px solid var(--border); display: block; margin: 6px 0; }
+    .empty { text-align: center; color: var(--muted); padding: 20px 12px; }
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+    @media (max-width: 600px) { .grid2, .grid3 { grid-template-columns: 1fr 1fr; } .topbar h1 { font-size: 16px; flex-basis: 100%; } .sum .val { font-size: 15px; } }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: flex; align-items: flex-end; justify-content: center; padding: 0; }
+    .modal { background: #fff; width: 100%; max-width: 640px; max-height: 92vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 16px; }
+    @media (min-width: 640px) { .modal-bg { align-items: center; padding: 16px; } .modal { border-radius: 16px; } }
+    .kv { display: grid; grid-template-columns: 120px 1fr; gap: 4px 8px; font-size: 14px; }
+    .kv .k { color: var(--muted); }
+    .photos { display: flex; gap: 8px; flex-wrap: wrap; }
+    .photos img { width: 96px; height: 96px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); }
+    .st-open, .st-draft { background: #fef3c7; color: #92400e; }
+    .st-inspecting, .st-submitted { background: #dbeafe; color: #1e40af; }
+    .st-resolved, .st-approved { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .case { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+    .case .row1 { display: flex; justify-content: space-between; gap: 8px; align-items: center; }
+    .case .rid { font-weight: 800; }
+    .case .meta { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-word; }
+    .var { display: inline-block; padding: 4px 10px; border-radius: 999px; font-size: 13px; font-weight: 800; white-space: nowrap; }
+    .var.short { background: #fee2e2; color: #991b1b; }
+    .var.over { background: #fef3c7; color: #92400e; }
+    .var.same { background: #dcfce7; color: #166534; }
+    .var.none { background: #f3f4f6; color: #6b7280; }
+    .cnt { font-size: 22px !important; font-weight: 800; text-align: center; padding: 12px !important; }
+    .sumcards.four { grid-template-columns: repeat(4, 1fr); }
+    @media (max-width: 600px) { .sumcards.four { grid-template-columns: repeat(2, 1fr); } }
+    .sum.warn .val { color: #b45309; }
+    .hist { font-size: 12px; color: var(--muted); margin: 2px 0; }
+    .btn.amber { background: #fef3c7; color: #92400e; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>↩️ รับคืน / ของชำรุด (RMA)</h1>
+      <p class="sub">เข้าสู่ระบบเพื่อดูเคสรับคืน/ของชำรุด</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>↩️ รับคืน / ของชำรุด (RMA)</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" data-nav="products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" data-nav="admin">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" data-nav="admin">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" data-nav="admin">🏬 คลังสินค้า</a>
+        <a href="/admin/audit" data-nav="admin">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics" data-nav="logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr" data-nav="ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/rma" class="active" aria-current="page">↩️ คืน/ชำรุด</a>
+        <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+        <a href="/liff/scan">📷 สแกน</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="pageError" class="banner" role="alert" hidden></div>
+
+      <div id="permNotice" class="banner info" hidden></div>
+      <div class="sumcards four">
+        <div class="sum warn"><div class="lbl">เคสค้าง</div><div class="val" id="kpiOpen">0</div></div>
+        <div class="sum out"><div class="lbl">ชิ้นชำรุด/รอเคลม</div><div class="val" id="kpiClaim">0</div></div>
+        <div class="sum in"><div class="lbl">คืนเข้าสต็อกแล้ว</div><div class="val" id="kpiRestock">0</div></div>
+        <div class="sum"><div class="lbl">ส่งคืนซัพฯ/ตัดทิ้ง</div><div class="val" id="kpiOut">0</div></div>
+      </div>
+      <p class="hint" style="margin-bottom:12px">ของที่รับคืน/ชำรุดถูกแยกออกจากสต็อกขายได้ จนกว่าจะปิดเคสโดยเลือก "คืนเข้าสต็อกขายได้"</p>
+
+      <div class="panel" id="createPanel">
+        <h2>➕ เปิดเคสรับคืน / ของชำรุด</h2>
+        <div class="grid2">
+          <div><label for="cRef">เลขที่เอกสาร (ใบกำกับ/ออเดอร์/ใบส่งของ) *</label><input id="cRef" maxlength="64" placeholder="เช่น INV-001" /></div>
+          <div><label for="cSku">SKU หรือบาร์โค้ด *</label><input id="cSku" list="skuList" maxlength="128" placeholder="พิมพ์หรือสแกน SKU" /><datalist id="skuList"></datalist></div>
+        </div>
+        <p id="cSkuInfo" class="hint"></p>
+        <div class="grid2">
+          <div><label for="cWh">คลังที่รับของคืน</label><select id="cWh"></select></div>
+          <div><label for="cQty">จำนวน *</label><input id="cQty" type="number" inputmode="numeric" min="1" step="1" value="1" /></div>
+        </div>
+        <div class="grid2">
+          <div><label for="cReason">เหตุผล</label><select id="cReason">
+            <option value="damaged_transit">เสียหายระหว่างขนส่ง</option>
+            <option value="defective">สินค้าชำรุด/บกพร่อง</option>
+            <option value="wrong_size">ผิดขนาด</option>
+            <option value="wrong_item">ผิดรุ่น/ผิดรายการ</option>
+            <option value="project_surplus">เหลือจากโครงการ</option>
+            <option value="other">อื่น ๆ</option>
+          </select></div>
+          <div><label for="cParty">ลูกค้า / โครงการ</label><input id="cParty" maxlength="200" /></div>
+        </div>
+        <label for="cNote">หมายเหตุ</label><input id="cNote" maxlength="500" />
+        <label>รูปหลักฐาน (ไม่บังคับ)</label>
+        <div class="actions" style="margin-top:0">
+          <button type="button" class="btn blue" id="cCamBtn">📷 ถ่ายรูป</button>
+          <button type="button" class="btn" id="cGalBtn">🖼️ เลือกจากคลังรูป</button>
+          <input type="file" id="cCam" accept="image/*" capture="environment" hidden />
+          <input type="file" id="cGal" accept="image/*" hidden />
+        </div>
+        <p id="cPhotoInfo" class="hint"></p>
+        <label for="cUrl">หรือวางลิงก์รูป https://</label><input id="cUrl" maxlength="2000" placeholder="https://..." />
+        <div id="cError" class="banner" role="alert" hidden style="margin-top:10px"></div>
+        <div class="actions"><button type="button" class="btn primary" id="cSubmit">บันทึกเปิดเคส</button></div>
+      </div>
+
+      <div class="tabs" role="tablist" id="statusTabs">
+        <button type="button" class="tab active" data-st="all">ทั้งหมด</button>
+        <button type="button" class="tab" data-st="open">รอตรวจสอบ</button>
+        <button type="button" class="tab" data-st="inspecting">กำลังตรวจ</button>
+        <button type="button" class="tab" data-st="resolved">ปิดเคส</button>
+        <button type="button" class="tab" data-st="cancelled">ยกเลิก</button>
+      </div>
+      <div class="toolbar">
+        <div><label for="qBox">ค้นหา</label><input id="qBox" type="search" placeholder="รหัสเคส, เอกสาร, SKU, ลูกค้า" /></div>
+        <div style="flex:0 0 auto" class="actions">
+          <button type="button" class="btn small" id="expCsv">⬇️ CSV</button>
+          <button type="button" class="btn small" id="expXlsx">⬇️ Excel</button>
+        </div>
+      </div>
+      <div id="caseList"></div>
+
+  <div id="detailBg" class="modal-bg" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="dTitle">
+      <div class="row1" style="display:flex;justify-content:space-between;align-items:center;gap:8px">
+        <h2 id="dTitle" style="margin:0;font-size:17px"></h2>
+        <button type="button" class="btn small" id="dClose">✕ ปิด</button>
+      </div>
+      <div id="dBody"></div>
+    </div>
+  </div>
+
+    </main>
+  </section>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var MAX_SIDE = 1600, JPEG_QUALITY = 0.85;
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function showBanner(id, text, kind) { var b = $(id); b.className = "banner" + (kind ? " " + kind : ""); b.textContent = text || ""; b.hidden = !text; }
+      function toast(text, kind) { var t = el("div", "toast " + (kind || "ok"), text); $("toasts").appendChild(t); setTimeout(function () { t.remove(); }, 4500); }
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+        var res;
+        try { res = await fetch(path, init); } catch (e) { var ne = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ"); ne.status = 0; throw ne; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(d || (data && data.message) || ("เกิดข้อผิดพลาด (" + res.status + ")")); err.status = res.status; err.data = data; throw err;
+        }
+        return data;
+      }
+      function handleErr(err, bannerId) {
+        if (err.status === 401) { showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"); return; }
+        if (bannerId) showBanner(bannerId, err.message); else toast(err.message, "err");
+      }
+      function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
+      function showDash() {
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
+        document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
+        document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });
+        document.querySelectorAll("[data-nav=ocr]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canOcr); });
+      }
+      function loadImageElement(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, url: url }); };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("อ่านไฟล์รูปไม่ได้")); };
+          img.src = url;
+        });
+      }
+      async function compressImage(file) {
+        try {
+          var loaded = await loadImageElement(file);
+          var img = loaded.img;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("no size");
+          var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+          var small = file.size < 400 * 1024 && scale === 1 && /^image\/(jpeg|png|webp)$/.test(file.type);
+          if (small) { URL.revokeObjectURL(loaded.url); return file; }
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement("canvas"); canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext("2d"); if (!ctx) throw new Error("no canvas");
+          ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
+          var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY); });
+          URL.revokeObjectURL(loaded.url);
+          return blob || file;
+        } catch (e) { return file; }
+      }
+      function blobToBase64(blob) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () { var s = String(r.result || ""); var i = s.indexOf(","); resolve(i >= 0 ? s.slice(i + 1) : s); };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่ได้")); };
+          r.readAsDataURL(blob);
+        });
+      }
+      function wireLogin(after) {
+        $("loginForm").addEventListener("submit", async function (e) {
+          e.preventDefault();
+          try {
+            await api("/api/admin/login", { method: "POST", body: { username: $("loginUsername").value.trim(), password: $("loginPassword").value } });
+            await after();
+          } catch (err) { showBanner("loginError", err.message); }
+        });
+        document.querySelectorAll("[data-toggle]").forEach(function (b) {
+          b.addEventListener("click", function () { var i = $(b.dataset.toggle); var show = i.type === "password"; i.type = show ? "text" : "password"; b.textContent = show ? "ซ่อน" : "แสดง"; });
+        });
+        $("logoutBtn").addEventListener("click", async function () { try { await api("/api/admin/logout", { method: "POST" }); } catch (e) {} showLogin(""); });
+      }
+      async function loadMe() {
+        var me = await api("/api/admin/uo21/me");
+        state.me = me.user; state.isAdmin = !!me.isAdmin; state.canLogi = !!me.canManageLogistics;
+        state.canProducts = !!me.canManageProducts; state.canOcr = !!me.canManageOcr; state.storage = !!me.storageUploadEnabled;
+        state.warehouses = me.warehouses || []; state.rma = me.rma || {}; state.st = me.stocktake || {};
+        return me;
+      }
+      function fillWh(sel) {
+        clear(sel);
+        state.warehouses.forEach(function (w) { var o = el("option", "", w.name + " (" + w.code + ")"); o.value = w.code; sel.appendChild(o); });
+      }
+
+
+      var state = { me: null, status: "all", items: [], current: null, photoB64: null, busy: false };
+      var RES_TH = { restock: "คืนเข้าสต็อกขายได้", damaged_claim: "พักรอเคลม", supplier_return: "ส่งคืนซัพพลายเออร์", scrap: "ตัดชำรุด/จำหน่ายออก" };
+
+      function badge(r) { return el("span", "badge st-" + r.status, r.status_label + (r.resolution_label ? " · " + r.resolution_label : "")); }
+
+      async function loadList() {
+        var p = new URLSearchParams(); p.set("status", state.status);
+        if ($("qBox").value.trim()) p.set("q", $("qBox").value.trim());
+        try {
+          var d = await api("/api/admin/rma?" + p.toString());
+          state.items = d.items || [];
+          var s = d.summary || {};
+          $("kpiOpen").textContent = s.open_cases || 0; $("kpiClaim").textContent = s.claim_qty || 0;
+          $("kpiRestock").textContent = s.restocked_qty || 0; $("kpiOut").textContent = s.returned_scrap_qty || 0;
+          document.querySelectorAll("#statusTabs .tab").forEach(function (b) {
+            var k = b.dataset.st; var n = (d.counts || {})[k];
+            var base = b.dataset.label || (b.dataset.label = b.textContent);
+            b.textContent = base + (n !== undefined ? " (" + n + ")" : "");
+            b.classList.toggle("active", k === state.status);
+          });
+          renderList();
+          showBanner("pageError", "");
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      function renderList() {
+        var box = $("caseList"); clear(box);
+        if (!state.items.length) { box.appendChild(el("div", "empty", "ไม่มีเคสในหมวดนี้")); return; }
+        state.items.forEach(function (r) {
+          var c = el("div", "case");
+          var r1 = el("div", "row1"); r1.appendChild(el("span", "rid", "↩️ " + r.rma_id)); r1.appendChild(badge(r)); c.appendChild(r1);
+          c.appendChild(el("div", "", r.sku + " · " + (r.product_name || "") + " · " + r.qty + " " + (r.unit || "")));
+          c.appendChild(el("div", "meta", "เอกสาร " + (r.ref_no || "-") + " · " + (r.warehouse_code || "") + " · " + (r.reason_label || "")
+            + (r.party_name ? " · " + r.party_name : "") + " · 📷 " + (r.photos || []).length + " · " + (r.updated_at_display || "")));
+          var a = el("div", "actions");
+          var b = el("button", "btn small blue", "ดูรายละเอียด / จัดการ"); b.type = "button";
+          b.addEventListener("click", function () { openDetail(r.rma_id); });
+          a.appendChild(b); c.appendChild(a);
+          box.appendChild(c);
+        });
+      }
+      function kv(parent, k, v) { parent.appendChild(el("div", "k", k)); parent.appendChild(el("div", "", v === null || v === undefined || v === "" ? "-" : v)); }
+      async function openDetail(id) {
+        try {
+          var d = await api("/api/admin/rma/" + encodeURIComponent(id));
+          state.current = d.rma; renderDetail(); $("detailBg").hidden = false;
+        } catch (err) { handleErr(err); }
+      }
+      function renderDetail() {
+        var r = state.current, box = $("dBody"); clear(box);
+        $("dTitle").textContent = "↩️ " + r.rma_id;
+        var top = el("div", "actions"); top.style.marginTop = "8px"; top.appendChild(badge(r)); box.appendChild(top);
+        var g = el("div", "kv"); g.style.marginTop = "10px";
+        kv(g, "เอกสาร", r.ref_no); kv(g, "สินค้า", r.sku + " · " + (r.product_name || ""));
+        kv(g, "จำนวน", r.qty + " " + (r.unit || "")); kv(g, "คลัง", (r.warehouse_name || "") + " (" + r.warehouse_code + ")");
+        kv(g, "เหตุผล", r.reason_label); kv(g, "ลูกค้า/โครงการ", r.party_name); kv(g, "หมายเหตุ", r.note);
+        kv(g, "ผู้เปิดเคส", r.created_by); kv(g, "สร้างเมื่อ", r.created_at_display);
+        if (r.resolution) { kv(g, "ผลปิดเคส", r.resolution_label); kv(g, "หมายเหตุปิดเคส", r.resolution_note); }
+        box.appendChild(g);
+        box.appendChild(el("h3", "", "📷 รูปหลักฐาน")).style.fontSize = "15px";
+        var ph = el("div", "photos");
+        (r.photos || []).forEach(function (p) {
+          var a = el("a"); a.href = p.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+          var im = el("img"); im.src = p.url; im.alt = "รูปหลักฐาน " + r.rma_id; im.loading = "lazy"; a.appendChild(im); ph.appendChild(a);
+        });
+        if (!(r.photos || []).length) ph.appendChild(el("span", "hint", "ยังไม่มีรูป"));
+        box.appendChild(ph);
+        var caps = state.rma || {};
+        if (caps.canPhoto) {
+          var pa = el("div", "actions");
+          var pb = el("button", "btn small blue", "📸 แนบรูปเพิ่ม"); pb.type = "button"; pb.id = "dPhotoBtn";
+          var fi = el("input"); fi.type = "file"; fi.accept = "image/*"; fi.hidden = true; fi.id = "dPhotoFile";
+          pb.addEventListener("click", function () { fi.click(); });
+          fi.addEventListener("change", function () { var f = this.files && this.files[0]; this.value = ""; if (f) addPhoto({ file: f }); });
+          pa.appendChild(pb); pa.appendChild(fi); box.appendChild(pa);
+          var ur = el("div", "actions");
+          var ui = el("input"); ui.type = "url"; ui.placeholder = "หรือวางลิงก์รูป https://"; ui.id = "dPhotoUrl"; ui.style.flex = "1 1 160px";
+          var ub = el("button", "btn small", "เพิ่มลิงก์"); ub.type = "button";
+          ub.addEventListener("click", function () { if (ui.value.trim()) addPhoto({ url: ui.value.trim() }); });
+          ur.appendChild(ui); ur.appendChild(ub); box.appendChild(ur);
+        }
+        var active = r.status === "open" || r.status === "inspecting";
+        if (active && caps.canManage) {
+          box.appendChild(el("h3", "", "⚙️ ดำเนินการ")).style.fontSize = "15px";
+          var nl = el("label", "", "หมายเหตุการดำเนินการ"); nl.htmlFor = "dNote"; box.appendChild(nl);
+          var ni = el("input"); ni.id = "dNote"; ni.maxLength = 500; box.appendChild(ni);
+          var warn = el("div", "banner warn", "⚠️ การเลือกคืนเข้าสต็อกจะบวกยอดขายได้จริงทันที"); warn.style.marginTop = "10px"; box.appendChild(warn);
+          var acts = el("div", "actions");
+          function ab(label, cls, action, confirmText) {
+            var b = el("button", "btn " + cls, label); b.type = "button"; b.dataset.action = action;
+            b.addEventListener("click", function () { if (!confirmText || window.confirm(confirmText)) doAction(action); });
+            acts.appendChild(b);
+          }
+          if (r.status === "open") ab("🔍 เริ่มตรวจ (กำลังตรวจ)", "blue", "inspecting");
+          ab("⏸️ พักรอเคลม", "amber", "damaged_claim", "ปิดเคสแบบ พักรอเคลม? สต็อกขายได้จะไม่เปลี่ยน");
+          if (caps.canRestock) ab("📥 คืนเข้าสต็อก", "primary", "restock", "การเลือกคืนเข้าสต็อกจะบวกยอดขายได้จริงทันที (" + r.qty + " " + (r.unit || "") + ")\nยืนยันหรือไม่?");
+          ab("📤 ส่งคืนซัพฯ", "", "supplier_return", "ปิดเคสแบบ ส่งคืนซัพพลายเออร์? สต็อกขายได้จะไม่เปลี่ยน");
+          ab("🗑️ ตัดทิ้ง", "danger", "scrap", "ปิดเคสแบบ ตัดชำรุด/จำหน่ายออก? สต็อกขายได้จะไม่เปลี่ยน");
+          ab("❌ ยกเลิกเคส", "danger", "cancel", "ยกเลิกเคส " + r.rma_id + "?");
+          box.appendChild(acts);
+        } else if (active) {
+          box.appendChild(el("p", "hint", "บัญชีนี้เปิดเคส/แนบรูป/ดูได้ แต่ตรวจหรือปิดเคสไม่ได้ (เฉพาะ admin และพนักงานคลัง)"));
+        }
+        box.appendChild(el("div", "banner", "")).id = "dError";
+        $("dError").hidden = true;
+        box.appendChild(el("h3", "", "🕒 ประวัติ")).style.fontSize = "15px";
+        (r.history || []).forEach(function (h) {
+          var t = (h.at_display || "") + " · " + ({ create: "เปิดเคส", status: "เปลี่ยนสถานะ", photo: "แนบรูป", resolve: "ปิดเคส", cancel: "ยกเลิก" }[h.event] || h.event)
+            + (h.resolution_label ? " (" + h.resolution_label + ")" : "") + (h.by ? " · " + h.by : "") + (h.source === "line" ? " · LINE" : "") + (h.note ? " · " + h.note : "");
+          box.appendChild(el("div", "hist", t));
+        });
+      }
+      async function addPhoto(src) {
+        var body = {};
+        try {
+          if (src.file) { var blob = await compressImage(src.file); body.data_base64 = await blobToBase64(blob); }
+          else body.image_url = src.url;
+          var d = await api("/api/admin/rma/" + encodeURIComponent(state.current.rma_id) + "/photos", { method: "POST", body: body });
+          state.current = d.rma; renderDetail(); toast("แนบรูปแล้ว", "ok"); loadList();
+        } catch (err) { handleErr(err, "dError"); }
+      }
+      async function doAction(action) {
+        var note = $("dNote") ? $("dNote").value.trim() : "";
+        try {
+          var d = await api("/api/admin/rma/" + encodeURIComponent(state.current.rma_id) + "/action", { method: "POST", body: { action: action, note: note || null } });
+          state.current = d.rma; renderDetail();
+          toast(action === "restock" ? "คืนเข้าสต็อกขายได้แล้ว" : "บันทึกแล้ว", "ok"); loadList();
+        } catch (err) { handleErr(err, "dError"); loadList(); }
+      }
+      async function lookupSku() {
+        var q = $("cSku").value.trim(); $("cSkuInfo").textContent = "";
+        if (!q) return;
+        try {
+          var d = await api("/api/admin/uo21/lookup?code=" + encodeURIComponent(q) + "&warehouse=" + encodeURIComponent($("cWh").value));
+          var p = d.product; var w = d.warehouse;
+          $("cSkuInfo").textContent = "✅ " + p.sku + " · " + p.name + (w ? " · คงเหลือในคลัง " + w.on_hand_qty + " (จอง " + w.reserved_qty + ")" : "");
+        } catch (err) {
+          var c = err.data && err.data.candidates;
+          $("cSkuInfo").textContent = "❓ ไม่พบสินค้าที่ตรงกับ " + q + (c && c.length ? " — ใกล้เคียง: " + c.map(function (x) { return x.sku; }).join(", ") : "");
+        }
+      }
+      async function createCase() {
+        if (state.busy) return;
+        showBanner("cError", "");
+        var body = { ref_no: $("cRef").value.trim(), sku: $("cSku").value.trim(), warehouse_code: $("cWh").value,
+                     qty: $("cQty").value, reason: $("cReason").value, party_name: $("cParty").value.trim() || null,
+                     note: $("cNote").value.trim() || null };
+        if (state.photoB64) body.data_base64 = state.photoB64;
+        else if ($("cUrl").value.trim()) body.image_url = $("cUrl").value.trim();
+        state.busy = true; $("cSubmit").disabled = true;
+        try {
+          var d = await api("/api/admin/rma", { method: "POST", body: body });
+          toast("เปิดเคส " + d.rma.rma_id + " แล้ว" + (d.warning ? " · " + d.warning : ""), d.warning ? "err" : "ok");
+          ["cRef", "cSku", "cParty", "cNote", "cUrl"].forEach(function (id) { $(id).value = ""; });
+          $("cQty").value = "1"; $("cSkuInfo").textContent = ""; state.photoB64 = null; $("cPhotoInfo").textContent = "";
+          loadList();
+        } catch (err) { handleErr(err, "cError"); }
+        state.busy = false; $("cSubmit").disabled = false;
+      }
+      async function boot() {
+        try {
+          await loadMe(); showDash();
+          fillWh($("cWh"));
+          var caps = state.rma || {};
+          $("createPanel").hidden = !caps.canCreate;
+          if (!caps.canCreate) showBanner("permNotice", "บัญชีนี้ดูรายการรับคืนได้อย่างเดียว", "info");
+          else if (!caps.canManage) showBanner("permNotice", "บัญชีนี้เปิดเคสและแนบรูปได้ แต่การตรวจ/ปิดเคส/คืนเข้าสต็อก ทำได้เฉพาะ admin และพนักงานคลัง", "info");
+          if (!state.storage) $("cPhotoInfo").textContent = "ยังไม่ได้ตั้งค่าที่เก็บรูป — ใช้วิธีวางลิงก์ https:// แทนการอัปโหลด";
+          await loadList();
+        } catch (err) {
+          if (err.status === 401) showLogin(""); else showLogin(err.message);
+        }
+      }
+      wireLogin(boot);
+      $("refreshBtn").addEventListener("click", loadList);
+      $("cSubmit").addEventListener("click", createCase);
+      $("cSku").addEventListener("change", lookupSku);
+      $("cWh").addEventListener("change", lookupSku);
+      $("cCamBtn").addEventListener("click", function () { $("cCam").click(); });
+      $("cGalBtn").addEventListener("click", function () { $("cGal").click(); });
+      ["cCam", "cGal"].forEach(function (id) {
+        $(id).addEventListener("change", async function () {
+          var f = this.files && this.files[0]; this.value = ""; if (!f) return;
+          var blob = await compressImage(f); state.photoB64 = await blobToBase64(blob);
+          $("cPhotoInfo").textContent = "📎 เลือกรูปแล้ว (จะแนบเมื่อกดบันทึกเปิดเคส)";
+        });
+      });
+      document.querySelectorAll("#statusTabs .tab").forEach(function (b) {
+        b.addEventListener("click", function () { state.status = b.dataset.st; loadList(); });
+      });
+      var qt = null;
+      $("qBox").addEventListener("input", function () { clearTimeout(qt); qt = setTimeout(loadList, 350); });
+      function download(fmt) {
+        var p = new URLSearchParams(); p.set("format", fmt); p.set("status", state.status);
+        if ($("qBox").value.trim()) p.set("q", $("qBox").value.trim());
+        window.location.href = "/api/admin/export/rma?" + p.toString();
+      }
+      $("expCsv").addEventListener("click", function () { download("csv"); });
+      $("expXlsx").addEventListener("click", function () { download("xlsx"); });
+      $("dClose").addEventListener("click", function () { $("detailBg").hidden = true; });
+      $("detailBg").addEventListener("click", function (e) { if (e.target === $("detailBg")) $("detailBg").hidden = true; });
+      boot();
+
+    })();
+  </script>
+</body>
+</html>
