@@ -1,0 +1,635 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>แพ็กและจัดส่ง | ระบบสต็อก</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --danger: #dc2626; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    textarea { resize: vertical; min-height: 60px; }
+    input:focus, select:focus, textarea:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .pills { display: flex; gap: 8px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 10px; }
+    .pill { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 8px 12px; font-weight: 700; font-size: 13px; color: var(--muted); }
+    .pill b { margin-left: 6px; color: var(--dark); }
+    .pill.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .pill.active b { color: #fff; }
+    .pill.issue.active { background: var(--danger); border-color: var(--danger); }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+    .toolbar input { flex: 1 1 220px; width: auto; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: 12px; }
+    .ship { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; display: flex; flex-direction: column; gap: 6px; }
+    .ship.issue { border-color: #fca5a5; background: #fff7f7; }
+    .ship-head { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+    .sid { font-weight: 800; font-size: 15px; word-break: break-all; }
+    .kv { font-size: 14px; word-break: break-word; }
+    .kv .k { color: var(--muted); }
+    .issue-note { background: #fef2f2; color: #991b1b; border-radius: 8px; padding: 6px 8px; font-size: 13px; font-weight: 700; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .st-pending_pack { background: #f3f4f6; color: #374151; }
+    .st-packing { background: #fef3c7; color: #92400e; }
+    .st-ready_to_ship { background: #dbeafe; color: #1e40af; }
+    .st-in_transit { background: #ede9fe; color: #5b21b6; }
+    .st-delivered { background: #dcfce7; color: #166534; }
+    .st-issue { background: #fee2e2; color: #991b1b; }
+    .actions { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 6px; }
+    .empty { text-align: center; color: var(--muted); padding: 28px 12px; }
+    dialog { border: 0; border-radius: 16px; padding: 0; width: calc(100% - 24px); max-width: 560px; box-shadow: 0 16px 40px rgba(0,0,0,.2); color: var(--dark); }
+    dialog::backdrop { background: rgba(17,24,39,.5); }
+    .modal-body { padding: 20px 18px 18px; max-height: 88vh; overflow-y: auto; }
+    .modal-body h2 { margin: 0 0 6px; font-size: 19px; }
+    .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .row { display: flex; gap: 8px; align-items: flex-end; }
+    .row input { flex: 1 1 auto; }
+    .photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: 8px; margin-top: 8px; }
+    .photo { position: relative; border: 1px solid var(--border); border-radius: 10px; overflow: hidden; background: #f9fafb; }
+    .photo img { width: 100%; height: 96px; object-fit: cover; display: block; }
+    .photo button { position: absolute; top: 4px; right: 4px; border: 0; border-radius: 999px; background: rgba(220,38,38,.9); color: #fff; font-size: 12px; padding: 3px 8px; }
+    .photo .meta { font-size: 10px; color: var(--muted); padding: 3px 5px; }
+    .section-title { font-weight: 800; margin: 14px 0 4px; font-size: 15px; }
+    .timeline { list-style: none; padding: 0; margin: 6px 0 0; font-size: 13px; }
+    .timeline li { border-left: 3px solid var(--border); padding: 2px 0 8px 10px; }
+    .switch { display: flex; align-items: center; gap: 8px; margin-top: 12px; font-weight: 600; font-size: 14px; }
+    .switch input { width: auto; }
+    .linkbox { display: flex; gap: 6px; margin-top: 6px; }
+    .linkbox input { font-size: 13px; }
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+    @media (max-width: 600px) { .grid2 { grid-template-columns: 1fr; } .topbar h1 { font-size: 16px; flex-basis: 100%; } }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>🚚 แพ็กและจัดส่ง</h1>
+      <p class="sub">เข้าสู่ระบบด้วยบัญชีที่มีสิทธิ์จัดการแพ็ก/จัดส่ง</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="forbiddenView" class="login-wrap" hidden>
+    <div class="card" style="text-align:center">
+      <h1>⛔ ไม่มีสิทธิ์จัดการแพ็ก/จัดส่ง</h1>
+      <p class="sub">บัญชีนี้ยังไม่ได้รับสิทธิ์ "จัดการแพ็ก/จัดส่ง" กรุณาติดต่อผู้ดูแลระบบ</p>
+      <button id="forbiddenLogoutBtn" type="button" class="btn" style="width:100%">ออกจากระบบ</button>
+    </div>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🚚 แพ็กและจัดส่ง</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" data-nav="products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" data-nav="admin">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" data-nav="admin">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" data-nav="admin">🏬 คลังสินค้า</a>
+        <a href="/admin/audit" data-nav="admin">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics" class="active" aria-current="page">🚚 จัดส่ง</a>
+        <a href="/liff/scan">📷 สแกน</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="pageError" class="banner" role="alert" hidden></div>
+      <div id="storageNotice" class="banner info" hidden>📷 ยังไม่ได้ตั้งค่า Supabase Storage จึงอัปโหลดรูปจากมือถือไม่ได้ — ใช้วิธีวางลิงก์รูป https:// แทนได้</div>
+      <div id="pills" class="pills" role="tablist"></div>
+      <div class="toolbar">
+        <input id="searchBox" type="search" placeholder="ค้นหา รหัสจัดส่ง / เลขเอกสาร / ลูกค้า / โครงการ / ทะเบียน-เลขพัสดุ" aria-label="ค้นหารายการจัดส่ง" />
+        <button id="newBtn" type="button" class="btn primary">➕ สร้างรายการจัดส่ง</button>
+        <button id="exportCsvBtn" type="button" class="btn">📥 ส่งออก CSV</button>
+        <button id="exportXlsxBtn" type="button" class="btn">📥 Excel</button>
+      </div>
+      <div id="shipGrid" class="grid"></div>
+      <div id="shipEmpty" class="empty" hidden>ไม่พบรายการจัดส่ง</div>
+    </main>
+  </section>
+
+  <dialog id="createDialog">
+    <form method="dialog" class="modal-body" id="createForm" novalidate>
+      <h2>➕ สร้างรายการจัดส่ง</h2>
+      <div id="createError" class="banner" role="alert" hidden></div>
+      <label for="cRef">เลขที่เอกสาร (PO/QT/DO/OUT)</label>
+      <div class="row">
+        <input id="cRef" maxlength="64" placeholder="เช่น PO-001" />
+        <button id="lookupBtn" type="button" class="btn blue">🔎 ดึงข้อมูล</button>
+      </div>
+      <p class="hint" id="lookupHint">กด "ดึงข้อมูล" เพื่อเติมรายการสินค้า/โครงการ/ลูกค้าจากประวัติสต็อกหรือการจองของเลขเอกสารนี้</p>
+      <div class="grid2">
+        <div><label for="cProject">ชื่อโครงการ</label><input id="cProject" maxlength="200" /></div>
+        <div><label for="cCustomer">ชื่อลูกค้า</label><input id="cCustomer" maxlength="200" /></div>
+        <div><label for="cRecipient">ชื่อผู้รับ</label><input id="cRecipient" maxlength="200" /></div>
+        <div><label for="cPhone">เบอร์โทรผู้รับ (ภายใน)</label><input id="cPhone" maxlength="50" inputmode="tel" /></div>
+      </div>
+      <label for="cAddress">ที่อยู่จัดส่ง (ภายใน)</label><textarea id="cAddress" maxlength="500"></textarea>
+      <label for="cItems">รายการสินค้า</label><textarea id="cItems" maxlength="2000"></textarea>
+      <div class="grid2">
+        <div><label for="cCarrier">ผู้ขนส่ง/คนขับ</label><input id="cCarrier" maxlength="200" /></div>
+        <div><label for="cTracking">ทะเบียนรถ/เลขพัสดุ</label><input id="cTracking" maxlength="100" /></div>
+      </div>
+      <label for="cNote">หมายเหตุ (ภายใน)</label><textarea id="cNote" maxlength="1000"></textarea>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="createDialog">ยกเลิก</button>
+        <button id="createSaveBtn" type="submit" class="btn primary">สร้างรายการ (รอแพ็ก)</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="editDialog">
+    <div class="modal-body">
+      <h2 id="editTitle">รายการจัดส่ง</h2>
+      <div id="editError" class="banner" role="alert" hidden></div>
+      <div id="editHead" class="kv"></div>
+      <label for="eStatus">สถานะ</label>
+      <select id="eStatus"></select>
+      <div class="grid2">
+        <div><label for="eRef">เลขที่เอกสาร</label><input id="eRef" maxlength="64" /></div>
+        <div><label for="eProject">ชื่อโครงการ</label><input id="eProject" maxlength="200" /></div>
+        <div><label for="eCustomer">ชื่อลูกค้า</label><input id="eCustomer" maxlength="200" /></div>
+        <div><label for="eRecipient">ชื่อผู้รับ</label><input id="eRecipient" maxlength="200" /></div>
+        <div><label for="ePhone">เบอร์โทรผู้รับ (ภายใน)</label><input id="ePhone" maxlength="50" /></div>
+        <div><label for="eCarrier">ผู้ขนส่ง/คนขับ</label><input id="eCarrier" maxlength="200" /></div>
+        <div><label for="eTracking">ทะเบียนรถ/เลขพัสดุ</label><input id="eTracking" maxlength="100" /></div>
+      </div>
+      <label for="eAddress">ที่อยู่จัดส่ง (ภายใน)</label><textarea id="eAddress" maxlength="500"></textarea>
+      <label for="eItems">รายการสินค้า</label><textarea id="eItems" maxlength="2000"></textarea>
+      <label for="eNote">หมายเหตุ (ภายใน — ไม่แสดงให้ลูกค้า)</label><textarea id="eNote" maxlength="1000"></textarea>
+      <label class="switch"><input id="eShowPod" type="checkbox" /> แสดงรูปส่งของ (POD) ให้ลูกค้าเห็นในหน้าติดตาม</label>
+      <div class="modal-actions">
+        <button type="button" class="btn primary" id="editSaveBtn">💾 บันทึก</button>
+      </div>
+
+      <div class="section-title">🔗 ลิงก์ติดตามสำหรับลูกค้า</div>
+      <div class="linkbox">
+        <input id="trackLink" readonly aria-label="ลิงก์ติดตาม" />
+        <button type="button" class="btn small blue" id="copyLinkBtn">คัดลอก</button>
+        <button type="button" class="btn small danger" id="rotateBtn">เปลี่ยนลิงก์</button>
+      </div>
+      <p class="hint">เมื่อเปลี่ยนลิงก์ ลิงก์เดิมที่ส่งให้ลูกค้าจะใช้ไม่ได้ทันที</p>
+
+      <div class="section-title">📦 รูปแพ็ก (Packing)</div>
+      <div class="actions">
+        <button type="button" class="btn small" data-pick="packing-camera">📷 ถ่ายรูป</button>
+        <button type="button" class="btn small" data-pick="packing-gallery">🖼️ เลือกจากคลังภาพ</button>
+      </div>
+      <div class="row" style="margin-top:6px"><input id="packingUrl" placeholder="หรือวางลิงก์รูป https://" /><button type="button" class="btn small" data-addurl="packing">เพิ่มลิงก์</button></div>
+      <div id="packingPhotos" class="photos"></div>
+
+      <div class="section-title">📬 รูปส่งของ (POD)</div>
+      <div class="actions">
+        <button type="button" class="btn small" data-pick="pod-camera">📷 ถ่ายรูป</button>
+        <button type="button" class="btn small" data-pick="pod-gallery">🖼️ เลือกจากคลังภาพ</button>
+      </div>
+      <div class="row" style="margin-top:6px"><input id="podUrl" placeholder="หรือวางลิงก์รูป https://" /><button type="button" class="btn small" data-addurl="pod">เพิ่มลิงก์</button></div>
+      <div id="podPhotos" class="photos"></div>
+      <input id="packingCamera" type="file" accept="image/*" capture="environment" hidden />
+      <input id="packingGallery" type="file" accept="image/*" multiple hidden />
+      <input id="podCamera" type="file" accept="image/*" capture="environment" hidden />
+      <input id="podGallery" type="file" accept="image/*" multiple hidden />
+      <p class="hint" id="uploadStatus"></p>
+
+      <div class="section-title">🕒 ประวัติ</div>
+      <ul id="historyList" class="timeline"></ul>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="editDialog">ปิด</button>
+      </div>
+    </div>
+  </dialog>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      var STATUSES = [["all", "ทั้งหมด"], ["pending_pack", "รอแพ็ก"], ["packing", "กำลังแพ็ก"], ["ready_to_ship", "พร้อมส่ง"],
+                      ["in_transit", "กำลังจัดส่ง"], ["delivered", "ส่งสำเร็จ"], ["issue", "ติดปัญหา"]];
+      var STATUS_TH = { pending_pack: "รอแพ็ก", packing: "กำลังแพ็ก", ready_to_ship: "พร้อมส่ง", in_transit: "กำลังจัดส่ง",
+                        delivered: "ส่งสำเร็จ", issue: "ติดปัญหา/เลื่อนส่ง" };
+      var NEXT = { pending_pack: "packing", packing: "ready_to_ship", ready_to_ship: "in_transit", in_transit: "delivered", issue: "in_transit" };
+      var NEXT_LABEL = { packing: "▶️ เริ่มแพ็ก", ready_to_ship: "✅ แพ็กเสร็จ พร้อมส่ง", in_transit: "🚚 เริ่มจัดส่ง", delivered: "📬 ส่งสำเร็จ" };
+      var EVENT_TH = { create: "สร้างรายการ", status: "เปลี่ยนสถานะ", update: "แก้ไขข้อมูล", photo_add: "เพิ่มรูป", photo_del: "ลบรูป", token_rotate: "เปลี่ยนลิงก์ติดตาม" };
+      var MAX_SIDE = 1280, JPEG_QUALITY = 0.82;
+      var state = { me: null, isAdmin: false, canProducts: false, status: "all", items: [], counts: {}, current: null, storage: true, publicBase: "", timer: null };
+
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function showBanner(id, text) { var b = $(id); b.textContent = text || ""; b.hidden = !text; }
+      function toast(text, kind) {
+        var t = el("div", "toast " + (kind || "ok"), text); $("toasts").appendChild(t);
+        setTimeout(function () { t.remove(); }, 3000);
+      }
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+        var res;
+        try { res = await fetch(path, init); } catch (e) { var ne = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ"); ne.status = 0; throw ne; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(d || ("เกิดข้อผิดพลาด (" + res.status + ")")); err.status = res.status; throw err;
+        }
+        return data;
+      }
+      function handleErr(err, bannerId) {
+        if (err.status === 401) { showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"); return; }
+        if (err.status === 403 && !state.current) { showForbidden(); return; }
+        if (bannerId) showBanner(bannerId, err.message); else toast(err.message, "err");
+      }
+      function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("forbiddenView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
+      function showForbidden() { $("loginView").hidden = true; $("dashView").hidden = true; $("forbiddenView").hidden = false; }
+      function showDash() {
+        $("loginView").hidden = true; $("forbiddenView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
+        document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
+        $("storageNotice").hidden = !!state.storage;
+      }
+      function trackUrl(sh) {
+        var base = state.publicBase || window.location.origin;
+        return base.replace(/\/$/, "") + "/track/" + encodeURIComponent(sh.track_token || "");
+      }
+
+      function renderPills() {
+        var box = $("pills"); clear(box);
+        STATUSES.forEach(function (p) {
+          var b = el("button", "pill" + (p[0] === "issue" ? " issue" : "") + (state.status === p[0] ? " active" : ""));
+          b.type = "button"; b.appendChild(document.createTextNode(p[1]));
+          b.appendChild(el("b", "", state.counts[p[0]] || 0));
+          b.addEventListener("click", function () { state.status = p[0]; load(); });
+          box.appendChild(b);
+        });
+      }
+      function kv(parent, k, v) { if (v) { var d = el("div", "kv"); d.appendChild(el("span", "k", k + ": ")); d.appendChild(document.createTextNode(v)); parent.appendChild(d); } }
+
+      function card(sh) {
+        var c = el("div", "ship" + (sh.status === "issue" ? " issue" : ""));
+        var head = el("div", "ship-head");
+        var left = el("div"); left.appendChild(el("div", "sid", sh.shipment_id));
+        if (sh.ref_no) left.appendChild(el("div", "hint", "เอกสาร " + sh.ref_no));
+        head.appendChild(left);
+        head.appendChild(el("span", "badge st-" + sh.status, sh.status_label));
+        c.appendChild(head);
+        kv(c, "โครงการ/ลูกค้า", [sh.project_name, sh.customer_name].filter(Boolean).join(" / "));
+        kv(c, "ผู้รับ", sh.recipient_name);
+        kv(c, "ผู้ขนส่ง", [sh.carrier_or_driver, sh.tracking_no].filter(Boolean).join(" · "));
+        kv(c, "สินค้า", sh.items_summary);
+        c.appendChild(el("div", "hint", "รูปแพ็ก " + (sh.packing_photos || []).length + " · รูปส่งของ " + (sh.pod_photos || []).length + " · อัปเดต " + (sh.updated_at_display || "-")));
+        if (sh.status === "issue") c.appendChild(el("div", "issue-note", "⚠️ ติดปัญหา/เลื่อนส่ง" + (sh.note ? ": " + sh.note : "")));
+        var acts = el("div", "actions");
+        var nx = NEXT[sh.status];
+        if (nx && sh.status !== "delivered") {
+          var nb = el("button", "btn small primary", sh.status === "issue" ? "▶️ กลับมาจัดส่งต่อ" : NEXT_LABEL[nx]);
+          nb.type = "button";
+          nb.addEventListener("click", function () { setStatus(sh, nx, nb); });
+          acts.appendChild(nb);
+        }
+        var eb = el("button", "btn small", "✏️ รายละเอียด/แก้ไข"); eb.type = "button";
+        eb.addEventListener("click", function () { openEdit(sh.shipment_id); });
+        acts.appendChild(eb);
+        var cb = el("button", "btn small blue", "🔗 คัดลอกลิงก์ลูกค้า"); cb.type = "button";
+        cb.addEventListener("click", function () { copyText(trackUrl(sh)); });
+        acts.appendChild(cb);
+        c.appendChild(acts);
+        return c;
+      }
+      function render() {
+        var g = $("shipGrid"); clear(g);
+        state.items.forEach(function (sh) { g.appendChild(card(sh)); });
+        $("shipEmpty").hidden = state.items.length !== 0;
+        renderPills();
+      }
+      async function load() {
+        showBanner("pageError", "");
+        var p = new URLSearchParams();
+        if (state.status !== "all") p.set("status", state.status);
+        var q = $("searchBox").value.trim(); if (q) p.set("q", q);
+        try {
+          var data = await api("/api/admin/logistics/shipments?" + p.toString());
+          state.items = data.items || []; state.counts = data.counts || {};
+          render();
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      async function setStatus(sh, st, btn) {
+        btn.disabled = true;
+        try {
+          await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id), { method: "PATCH", body: { status: st } });
+          toast(sh.shipment_id + " → " + STATUS_TH[st], "ok");
+          await load();
+        } catch (err) { handleErr(err); btn.disabled = false; }
+      }
+      async function copyText(text) {
+        try { await navigator.clipboard.writeText(text); toast("คัดลอกลิงก์ติดตามแล้ว", "ok"); }
+        catch (e) {
+          var ta = document.createElement("textarea"); ta.value = text; document.body.appendChild(ta); ta.select();
+          try { document.execCommand("copy"); toast("คัดลอกลิงก์ติดตามแล้ว", "ok"); } catch (e2) { window.prompt("คัดลอกลิงก์นี้", text); }
+          ta.remove();
+        }
+      }
+
+      // create
+      function openCreate() {
+        ["cRef", "cProject", "cCustomer", "cRecipient", "cPhone", "cAddress", "cItems", "cCarrier", "cTracking", "cNote"].forEach(function (id) { $(id).value = ""; });
+        showBanner("createError", "");
+        $("lookupHint").textContent = "กด \"ดึงข้อมูล\" เพื่อเติมรายการสินค้า/โครงการ/ลูกค้าจากประวัติสต็อกหรือการจองของเลขเอกสารนี้";
+        $("createDialog").showModal();
+      }
+      async function lookupRef() {
+        var ref = $("cRef").value.trim();
+        if (!ref) { showBanner("createError", "กรุณากรอกเลขที่เอกสารก่อน"); return; }
+        showBanner("createError", "");
+        try {
+          var d = await api("/api/admin/logistics/lookup-ref?ref_no=" + encodeURIComponent(ref));
+          if (!d.found) { $("lookupHint").textContent = "ไม่พบข้อมูลของเอกสาร " + ref + " ในประวัติสต็อก/การจอง — กรอกเองได้เลย"; return; }
+          if (d.project_name && !$("cProject").value) $("cProject").value = d.project_name;
+          if (d.customer_name && !$("cCustomer").value) $("cCustomer").value = d.customer_name;
+          if (d.items_summary && !$("cItems").value) $("cItems").value = d.items_summary;
+          var msg = "ดึงข้อมูลจาก" + (d.source === "reservation" ? "รายการจอง" : "ประวัติสต็อก") + "แล้ว";
+          if (d.existing_shipments && d.existing_shipments.length) msg += " · ⚠️ เอกสารนี้มีรายการจัดส่งแล้ว: " + d.existing_shipments.join(", ");
+          $("lookupHint").textContent = msg;
+        } catch (err) { handleErr(err, "createError"); }
+      }
+      async function createShipment(ev) {
+        ev.preventDefault();
+        var body = { ref_no: $("cRef").value.trim() || null, project_name: $("cProject").value.trim() || null,
+          customer_name: $("cCustomer").value.trim() || null, recipient_name: $("cRecipient").value.trim() || null,
+          recipient_phone: $("cPhone").value.trim() || null, delivery_address: $("cAddress").value.trim() || null,
+          items_summary: $("cItems").value.trim() || null, carrier_or_driver: $("cCarrier").value.trim() || null,
+          tracking_no: $("cTracking").value.trim() || null, note: $("cNote").value.trim() || null };
+        if (!body.ref_no && !body.customer_name && !body.project_name) { showBanner("createError", "กรุณากรอกเลขที่เอกสาร หรือชื่อลูกค้า/โครงการ"); return; }
+        $("createSaveBtn").disabled = true;
+        try {
+          var d = await api("/api/admin/logistics/shipments", { method: "POST", body: body });
+          $("createDialog").close();
+          toast("สร้างรายการ " + d.shipment.shipment_id + " แล้ว", "ok");
+          await load();
+          openEdit(d.shipment.shipment_id);
+        } catch (err) { handleErr(err, "createError"); }
+        finally { $("createSaveBtn").disabled = false; }
+      }
+
+      // edit
+      async function openEdit(sid) {
+        try {
+          var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sid));
+          state.current = d.shipment;
+          fillEdit();
+          if (!$("editDialog").open) $("editDialog").showModal();
+        } catch (err) { handleErr(err); }
+      }
+      function fillEdit() {
+        var sh = state.current;
+        showBanner("editError", "");
+        $("editTitle").textContent = "🚚 " + sh.shipment_id;
+        var h = $("editHead"); clear(h);
+        h.appendChild(el("span", "badge st-" + sh.status, sh.status_label));
+        h.appendChild(el("div", "hint", "สร้างเมื่อ " + (sh.created_at_display || "-") + " · อัปเดต " + (sh.updated_at_display || "-")));
+        var sel = $("eStatus"); clear(sel);
+        Object.keys(STATUS_TH).forEach(function (k) { var o = el("option", "", STATUS_TH[k]); o.value = k; sel.appendChild(o); });
+        sel.value = sh.status;
+        var map = { eRef: "ref_no", eProject: "project_name", eCustomer: "customer_name", eRecipient: "recipient_name", ePhone: "recipient_phone",
+                    eCarrier: "carrier_or_driver", eTracking: "tracking_no", eAddress: "delivery_address", eItems: "items_summary", eNote: "note" };
+        Object.keys(map).forEach(function (id) { $(id).value = sh[map[id]] || ""; });
+        $("eShowPod").checked = !!sh.show_pod_public;
+        $("trackLink").value = trackUrl(sh);
+        renderPhotos("packing"); renderPhotos("pod");
+        var ul = $("historyList"); clear(ul);
+        (sh.history || []).forEach(function (e) {
+          var li = el("li");
+          var txt = (e.at_display || "") + " · " + (EVENT_TH[e.event] || e.event);
+          if (e.event === "status") txt += ": " + (STATUS_TH[e.from_status] || e.from_status || "-") + " → " + (e.status_label || "");
+          else if (e.event === "create") txt += ": " + (e.status_label || "");
+          if (e.kind) txt += " (" + (e.kind === "packing" ? "รูปแพ็ก" : "รูปส่งของ") + ")";
+          txt += " · โดย " + (e.by_name || e.by || "-") + (e.source === "line" ? " (LINE)" : "");
+          li.textContent = txt;
+          ul.appendChild(li);
+        });
+      }
+      function renderPhotos(kind) {
+        var box = $(kind + "Photos"); clear(box);
+        ((state.current && state.current[kind + "_photos"]) || []).forEach(function (p) {
+          var d = el("div", "photo");
+          var a = el("a"); a.href = p.url; a.target = "_blank"; a.rel = "noopener noreferrer";
+          var img = el("img"); img.src = p.url; img.alt = kind === "packing" ? "รูปแพ็ก" : "รูปส่งของ"; img.loading = "lazy";
+          a.appendChild(img); d.appendChild(a);
+          var del = el("button", "", "ลบ"); del.type = "button";
+          del.addEventListener("click", function () { deletePhoto(kind, p); });
+          d.appendChild(del);
+          d.appendChild(el("div", "meta", (p.uploaded_at_display || "") + (p.uploaded_by ? " · " + p.uploaded_by : "")));
+          box.appendChild(d);
+        });
+      }
+      async function saveEdit() {
+        var sh = state.current; if (!sh) return;
+        var body = { status: $("eStatus").value, ref_no: $("eRef").value.trim(), project_name: $("eProject").value.trim(),
+          customer_name: $("eCustomer").value.trim(), recipient_name: $("eRecipient").value.trim(), recipient_phone: $("ePhone").value.trim(),
+          carrier_or_driver: $("eCarrier").value.trim(), tracking_no: $("eTracking").value.trim(), delivery_address: $("eAddress").value.trim(),
+          items_summary: $("eItems").value.trim(), note: $("eNote").value.trim(), show_pod_public: $("eShowPod").checked };
+        $("editSaveBtn").disabled = true;
+        try {
+          var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id), { method: "PATCH", body: body });
+          state.current = d.shipment; fillEdit(); toast("บันทึกแล้ว", "ok"); load();
+        } catch (err) { handleErr(err, "editError"); }
+        finally { $("editSaveBtn").disabled = false; }
+      }
+      async function rotate() {
+        var sh = state.current; if (!sh) return;
+        if (!window.confirm("เปลี่ยนลิงก์ติดตามใหม่? ลิงก์เดิมที่ส่งให้ลูกค้าจะใช้ไม่ได้ทันที")) return;
+        try {
+          var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/rotate-token", { method: "POST", body: {} });
+          state.current = d.shipment; fillEdit(); toast("สร้างลิงก์ติดตามใหม่แล้ว", "ok"); load();
+        } catch (err) { handleErr(err, "editError"); }
+      }
+
+      // photos
+      function loadImageElement(file) {
+        return new Promise(function (resolve, reject) {
+          var url = URL.createObjectURL(file);
+          var img = new Image();
+          img.onload = function () { resolve({ img: img, url: url }); };
+          img.onerror = function () { URL.revokeObjectURL(url); reject(new Error("อ่านไฟล์รูปไม่ได้")); };
+          img.src = url;
+        });
+      }
+      async function compressImage(file) {
+        try {
+          var loaded = await loadImageElement(file);
+          var img = loaded.img;
+          var w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+          if (!w || !h) throw new Error("no size");
+          var scale = Math.min(1, MAX_SIDE / Math.max(w, h));
+          var small = file.size < 300 * 1024 && scale === 1 && /^image\/(jpeg|png|webp)$/.test(file.type);
+          if (small) { URL.revokeObjectURL(loaded.url); return file; }
+          var cw = Math.max(1, Math.round(w * scale)), ch = Math.max(1, Math.round(h * scale));
+          var canvas = document.createElement("canvas"); canvas.width = cw; canvas.height = ch;
+          var ctx = canvas.getContext("2d"); if (!ctx) throw new Error("no canvas");
+          ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, cw, ch); ctx.drawImage(img, 0, 0, cw, ch);
+          var blob = await new Promise(function (resolve) { canvas.toBlob(resolve, "image/jpeg", JPEG_QUALITY); });
+          URL.revokeObjectURL(loaded.url);
+          return blob || file;
+        } catch (e) { return file; }
+      }
+      function blobToBase64(blob) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () { var s = String(r.result || ""); var i = s.indexOf(","); resolve(i >= 0 ? s.slice(i + 1) : s); };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่ได้")); };
+          r.readAsDataURL(blob);
+        });
+      }
+      async function uploadFiles(kind, files) {
+        var sh = state.current; if (!sh || !files || !files.length) return;
+        showBanner("editError", "");
+        for (var i = 0; i < files.length; i++) {
+          $("uploadStatus").textContent = "กำลังอัปโหลดรูป " + (i + 1) + "/" + files.length + "...";
+          try {
+            var blob = await compressImage(files[i]);
+            var b64 = await blobToBase64(blob);
+            var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/photos", { method: "POST", body: { kind: kind, data_base64: b64 } });
+            state.current = d.shipment; fillEdit();
+          } catch (err) { handleErr(err, "editError"); break; }
+        }
+        $("uploadStatus").textContent = "";
+        load();
+      }
+      async function addUrl(kind) {
+        var sh = state.current; if (!sh) return;
+        var url = $(kind + "Url").value.trim();
+        if (!/^https:\/\/\S+$/i.test(url)) { showBanner("editError", "ลิงก์รูปต้องขึ้นต้นด้วย https:// และไม่มีช่องว่าง"); return; }
+        try {
+          var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/photos", { method: "POST", body: { kind: kind, image_url: url } });
+          state.current = d.shipment; $(kind + "Url").value = ""; fillEdit(); toast("เพิ่มรูปจากลิงก์แล้ว", "ok"); load();
+        } catch (err) { handleErr(err, "editError"); }
+      }
+      async function deletePhoto(kind, p) {
+        var sh = state.current; if (!sh) return;
+        if (!window.confirm("ลบรูปนี้?")) return;
+        try {
+          var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/photos?kind=" + kind + "&index=" + p.index, { method: "DELETE" });
+          state.current = d.shipment; fillEdit(); toast("ลบรูปแล้ว", "ok"); load();
+        } catch (err) { handleErr(err, "editError"); }
+      }
+
+      async function exportFile(fmt) {
+        var p = new URLSearchParams(); p.set("format", fmt);
+        if (state.status !== "all") p.set("status", state.status);
+        var q = $("searchBox").value.trim(); if (q) p.set("q", q);
+        try {
+          var res = await fetch("/api/admin/export/shipments?" + p.toString(), { credentials: "same-origin", cache: "no-store" });
+          if (!res.ok) { var d = await res.json().catch(function () { return {}; }); showBanner("pageError", d.detail || "ส่งออกไม่สำเร็จ"); return; }
+          var blob = await res.blob();
+          var m = /filename="([^"]+)"/.exec(res.headers.get("Content-Disposition") || "");
+          var a = document.createElement("a"); a.href = URL.createObjectURL(blob); a.download = m ? m[1] : ("shipments." + fmt);
+          document.body.appendChild(a); a.click();
+          setTimeout(function () { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+        } catch (e) { showBanner("pageError", "ส่งออกไม่สำเร็จ กรุณาลองใหม่"); }
+      }
+
+      async function loadMe() {
+        var d = await api("/api/admin/logistics/me");
+        state.me = Object.assign({}, d.user, { roleLabel: d.roleLabel });
+        state.isAdmin = !!d.isAdmin; state.canProducts = !!d.canManageProducts;
+        state.storage = !!d.storageUploadEnabled; state.publicBase = d.publicBaseUrl || "";
+        return !!d.canManageLogistics;
+      }
+      async function logout(msg) { try { await api("/api/admin/logout", { method: "POST", body: {} }); } catch (e) {} showLogin(msg || ""); }
+
+      document.addEventListener("click", function (ev) {
+        var t = ev.target; if (!(t instanceof Element)) return;
+        var tg = t.closest("[data-toggle]");
+        if (tg) { var inp = $(tg.getAttribute("data-toggle")); var show = inp.type === "password"; inp.type = show ? "text" : "password"; tg.textContent = show ? "ซ่อน" : "แสดง"; }
+        var cl = t.closest("[data-close]"); if (cl) $(cl.getAttribute("data-close")).close();
+        var pk = t.closest("[data-pick]");
+        if (pk) { var parts = pk.getAttribute("data-pick").split("-"); var inp2 = $(parts[0] + (parts[1] === "camera" ? "Camera" : "Gallery")); inp2.value = ""; inp2.click(); }
+        var au = t.closest("[data-addurl]"); if (au) addUrl(au.getAttribute("data-addurl"));
+      });
+      [["packingCamera", "packing"], ["packingGallery", "packing"], ["podCamera", "pod"], ["podGallery", "pod"]].forEach(function (pair) {
+        $(pair[0]).addEventListener("change", function (ev) { uploadFiles(pair[1], ev.target.files); });
+      });
+      $("loginForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        var u = $("loginUsername").value.trim(), pw = $("loginPassword").value;
+        if (!u || !pw) { showBanner("loginError", "กรุณากรอกชื่อผู้ใช้และรหัสผ่าน"); return; }
+        $("loginBtn").disabled = true;
+        try {
+          await api("/api/admin/login", { method: "POST", body: { username: u, password: pw } });
+          if (await loadMe()) { showDash(); await load(); } else { showForbidden(); }
+        } catch (err) { showBanner("loginError", err.message); }
+        finally { $("loginBtn").disabled = false; }
+      });
+      $("logoutBtn").addEventListener("click", function () { logout("ออกจากระบบแล้ว"); });
+      $("forbiddenLogoutBtn").addEventListener("click", function () { logout(""); });
+      $("refreshBtn").addEventListener("click", function () { load(); });
+      $("searchBox").addEventListener("input", function () { clearTimeout(state.timer); state.timer = setTimeout(load, 300); });
+      $("newBtn").addEventListener("click", openCreate);
+      $("lookupBtn").addEventListener("click", lookupRef);
+      $("createForm").addEventListener("submit", createShipment);
+      $("editSaveBtn").addEventListener("click", saveEdit);
+      $("copyLinkBtn").addEventListener("click", function () { copyText($("trackLink").value); });
+      $("rotateBtn").addEventListener("click", rotate);
+      $("editDialog").addEventListener("close", function () { state.current = null; });
+      $("exportCsvBtn").addEventListener("click", function () { exportFile("csv"); });
+      $("exportXlsxBtn").addEventListener("click", function () { exportFile("xlsx"); });
+      (async function boot() {
+        try {
+          if (await loadMe()) { showDash(); await load(); } else { showForbidden(); }
+        } catch (err) { showLogin(err.status === 403 ? err.message : ""); }
+      })();
+    })();
+  </script>
+</body>
+</html>

@@ -3,6 +3,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import logging
+import re
 from typing import Any
 
 from psycopg.rows import dict_row
@@ -2321,6 +2322,7 @@ AUDIT_LOG_TYPES = (
     "prod_edited", "product_deleted", "prod_sku_released", "photo_deleted", "prod_created",
     AUDIT_WAREHOUSE_EVENT, AUDIT_PRODUCT_EVENT, AUDIT_PHOTO_ADD_EVENT, AUDIT_PHOTO_DEL_EVENT,
     PRODUCT_PERM_EVENT, LOW_STOCK_ALERT_EVENT,
+    "user_perm_logistics", "shipment_event",  # UO-19
 )
 
 
@@ -3036,3 +3038,506 @@ async def daily_summary_data(start: Any, end: Any) -> dict[str, Any]:
     active = await fetch_one(
         "SELECT count(*) AS n, COALESCE(SUM(qty), 0) AS qty FROM reservations WHERE status = 'ACTIVE'") or {}
     return {"totals": totals, "moves": moves, "top": top, "low": low, "active_reservations": active}
+
+
+
+# ------------------------------------------------------------------ UO-19: logistics permission (per user, stored in chatbot_logs, latest row wins)
+LOGISTICS_PERM_EVENT = "user_perm_logistics"
+
+
+def default_logistics_permission(role: str | None) -> bool:
+    return role in ("admin", "warehouse")
+
+
+async def get_logistics_permission(user_id: int, role: str | None) -> dict[str, bool]:
+    """Live effective can_manage_logistics (admin always True)."""
+    import json
+
+    if role == "admin":
+        return {"can_manage_logistics": True, "logistics_overridden": False}
+    try:
+        row = await fetch_one(
+        """
+        SELECT raw_query FROM chatbot_logs
+        WHERE response_type = %s AND raw_query LIKE %s
+          AND (raw_query::jsonb ->> 'target_user_id')::int = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+            (LOGISTICS_PERM_EVENT, "{%", int(user_id)),
+        )
+    except RuntimeError:
+        row = None  # pool not initialised (unit tests with fake DB)
+    if row:
+        try:
+            v = json.loads(row["raw_query"]).get("can_manage_logistics")
+        except Exception:
+            v = None
+        if isinstance(v, bool):
+            return {"can_manage_logistics": v, "logistics_overridden": True}
+    return {"can_manage_logistics": default_logistics_permission(role), "logistics_overridden": False}
+
+
+async def can_manage_logistics(user: dict[str, Any] | None) -> bool:
+    if not user or not user.get("is_active", True):
+        return False
+    return (await get_logistics_permission(int(user["id"]), user.get("role")))["can_manage_logistics"]
+
+
+async def list_logistics_permission_overrides() -> dict[int, bool]:
+    import json
+
+    try:
+        rows = await fetch_all("SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+                               (LOGISTICS_PERM_EVENT,))
+    except RuntimeError:
+        rows = []
+    out: dict[int, bool] = {}
+    for r in rows:
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+            if isinstance(d.get("can_manage_logistics"), bool):
+                out[int(d["target_user_id"])] = d["can_manage_logistics"]
+        except Exception:
+            continue
+    return out
+
+
+async def set_logistics_permission(target_user_id: int, actor_user_id: int, value: bool) -> None:
+    import json
+
+    payload = json.dumps({"target_user_id": int(target_user_id), "can_manage_logistics": bool(value),
+                          "by": int(actor_user_id)}, ensure_ascii=False)
+    await execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                  (actor_user_id, payload, LOGISTICS_PERM_EVENT))
+
+
+# ------------------------------------------------------------------ UO-19: shipments (append-only event store in chatbot_logs)
+# Every change to a shipment appends one row (response_type = 'shipment_event') holding the FULL new state as JSON.
+# The latest row per shipment_id is the current state. No schema change.
+SHIPMENT_EVENT = "shipment_event"
+SHIPMENT_STATUSES = ("pending_pack", "packing", "ready_to_ship", "in_transit", "delivered", "issue")
+SHIPMENT_STATUS_TH = {
+    "pending_pack": "รอแพ็ก", "packing": "กำลังแพ็ก", "ready_to_ship": "พร้อมส่ง",
+    "in_transit": "กำลังจัดส่ง", "delivered": "ส่งสำเร็จ", "issue": "ติดปัญหา/เลื่อนส่ง",
+}
+SHIPMENT_NEXT_STATUS = {"pending_pack": "packing", "packing": "ready_to_ship", "ready_to_ship": "in_transit",
+                        "in_transit": "delivered", "issue": "in_transit"}
+SHIPMENT_TEXT_FIELDS = ("ref_no", "project_name", "customer_name", "recipient_name", "recipient_phone",
+                        "delivery_address", "items_summary", "carrier_or_driver", "tracking_no", "note")
+MAX_SHIPMENT_PHOTOS = 20
+_SHIPMENT_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class ShipmentError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _shp_now_iso() -> str:
+    from datetime import datetime, timezone
+
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _shp_actor(actor: dict[str, Any] | None) -> dict[str, Any]:
+    actor = actor or {}
+    return {"by_id": actor.get("id"), "by": actor.get("username"), "by_name": actor.get("full_name")}
+
+
+def _new_track_token() -> str:
+    import secrets
+
+    return secrets.token_urlsafe(24)
+
+
+def _shp_token_hash(token: str) -> str:
+    import hashlib
+
+    return hashlib.sha256(("shp-track:" + token).encode("utf-8")).hexdigest()
+
+
+async def _shp_append(conn: Any, state: dict[str, Any], actor: dict[str, Any] | None,
+                      line_user_id: str | None = None) -> None:
+    import json
+
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        ((actor or {}).get("id"), line_user_id, json.dumps(state, ensure_ascii=False, default=str), SHIPMENT_EVENT),
+    )
+
+
+async def _shp_lock(conn: Any, key: str) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo19:" + key,))
+
+
+async def _shp_latest_rows(conn: Any | None = None) -> list[dict[str, Any]]:
+    import json
+
+    sql = ("SELECT id, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC")
+    if conn is None:
+        rows = await fetch_all(sql, (SHIPMENT_EVENT,))
+    else:
+        cur = await conn.execute(sql, (SHIPMENT_EVENT,))
+        rows = await cur.fetchall()
+    latest: dict[str, dict[str, Any]] = {}
+    for r in rows:
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+            sid = str(d["shipment_id"])
+        except Exception:
+            continue
+        d["_log_id"] = int(r["id"])
+        latest[sid] = d
+    return list(latest.values())
+
+
+async def list_shipments(status: str | None = None, q: str | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rows = await _shp_latest_rows()
+    term = (q or "").strip().lower()
+    if term:
+        def hit(d: dict[str, Any]) -> bool:
+            hay = " ".join(str(d.get(k) or "") for k in ("shipment_id", "ref_no", "customer_name", "project_name",
+                                                         "recipient_name", "tracking_no", "carrier_or_driver"))
+            return term in hay.lower()
+        rows = [d for d in rows if hit(d)]
+    counts = {s: 0 for s in SHIPMENT_STATUSES}
+    for d in rows:
+        if d.get("status") in counts:
+            counts[d["status"]] += 1
+    counts["all"] = len(rows)
+    if status and status != "all":
+        rows = [d for d in rows if d.get("status") == status]
+    rows.sort(key=lambda d: (str(d.get("updated_at") or ""), d.get("_log_id", 0)), reverse=True)
+    return rows, counts
+
+
+async def get_shipment(shipment_id: str) -> dict[str, Any] | None:
+    sid = (shipment_id or "").strip().upper()
+    for d in await _shp_latest_rows():
+        if str(d.get("shipment_id", "")).upper() == sid:
+            return d
+    return None
+
+
+async def find_shipments_by_ref(key: str) -> list[dict[str, Any]]:
+    """Shipments whose shipment_id or ref_no equals key (case-insensitive), newest first."""
+    k = (key or "").strip().upper()
+    if not k:
+        return []
+    rows = [d for d in await _shp_latest_rows()
+            if str(d.get("shipment_id", "")).upper() == k or str(d.get("ref_no") or "").strip().upper() == k]
+    rows.sort(key=lambda d: d.get("_log_id", 0), reverse=True)
+    return rows
+
+
+async def find_shipment_by_track_token(token: str) -> dict[str, Any] | None:
+    import hmac
+
+    t = (token or "").strip()
+    if not t or len(t) > 128 or not re.fullmatch(r"[A-Za-z0-9_-]+", t):
+        return None
+    h = _shp_token_hash(t)
+    for d in await _shp_latest_rows():
+        stored_hash = str(d.get("track_token_hash") or "")
+        if stored_hash and hmac.compare_digest(stored_hash, h):
+            return d
+        stored = str(d.get("track_token") or "")
+        if stored and hmac.compare_digest(stored, t):
+            return d
+    return None
+
+
+async def create_shipment(fields: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                          line_user_id: str | None = None, dedupe_ref: bool = False) -> tuple[dict[str, Any], bool]:
+    """Create a shipment in status pending_pack. Returns (state, created). With dedupe_ref, an existing
+    non-delivered shipment with the same ref_no is returned instead (created=False)."""
+    import secrets
+    from datetime import datetime, timedelta, timezone
+
+    now = _shp_now_iso()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _shp_lock(conn, "create")
+            existing = await _shp_latest_rows(conn)
+            ref = str(fields.get("ref_no") or "").strip()
+            if dedupe_ref and ref:
+                same = [d for d in existing if str(d.get("ref_no") or "").strip().upper() == ref.upper()
+                        and d.get("status") != "delivered"]
+                if same:
+                    same.sort(key=lambda d: d.get("_log_id", 0), reverse=True)
+                    return same[0], False
+            ids = {str(d.get("shipment_id")) for d in existing}
+            day = datetime.now(timezone(timedelta(hours=7))).strftime("%y%m%d")
+            for _ in range(50):
+                sid = f"SHP-{day}-" + "".join(secrets.choice(_SHIPMENT_ID_ALPHABET) for _ in range(4))
+                if sid not in ids:
+                    break
+            else:
+                raise ShipmentError("สร้างรหัสการจัดส่งไม่สำเร็จ กรุณาลองใหม่", 500)
+            token = _new_track_token()
+            state: dict[str, Any] = {"shipment_id": sid}
+            for k in SHIPMENT_TEXT_FIELDS:
+                v = fields.get(k)
+                state[k] = (str(v).strip() or None) if v is not None else None
+            state.update({
+                "status": "pending_pack", "packing_photos": [], "pod_photos": [], "show_pod_public": False,
+                "track_token": token, "track_token_hash": _shp_token_hash(token),
+                "created_at": now, "updated_at": now, "created_by": actor.get("username"), "source": source,
+                "history": [{"at": now, "event": "create", "status": "pending_pack", "from_status": None,
+                             "note": None, "source": source, **_shp_actor(actor)}],
+                "last_event": "create",
+            })
+            await _shp_append(conn, state, actor, line_user_id)
+    return state, True
+
+
+async def _shp_mutate(shipment_id: str, actor: dict[str, Any], fn: Any, line_user_id: str | None = None) -> dict[str, Any]:
+    sid = (shipment_id or "").strip().upper()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _shp_lock(conn, "ship:" + sid)
+            cur_state = None
+            for d in await _shp_latest_rows(conn):
+                if str(d.get("shipment_id", "")).upper() == sid:
+                    cur_state = d
+            if cur_state is None:
+                raise ShipmentError("ไม่พบรายการจัดส่งนี้", 404)
+            cur_state.pop("_log_id", None)
+            new_state = fn(dict(cur_state))
+            if new_state is None:  # no change (idempotent)
+                return cur_state
+            new_state["updated_at"] = _shp_now_iso()
+            await _shp_append(conn, new_state, actor, line_user_id)
+            return new_state
+
+
+def _shp_hist(state: dict[str, Any], entry: dict[str, Any]) -> None:
+    hist = list(state.get("history") or [])
+    hist.append(entry)
+    state["history"] = hist[-200:]
+
+
+async def update_shipment(shipment_id: str, changes: dict[str, Any], actor: dict[str, Any], source: str = "web",
+                          line_user_id: str | None = None, expected_status: str | None = None) -> dict[str, Any]:
+    """Apply field/status changes. expected_status (LINE buttons): only apply when current status matches."""
+    def fn(state: dict[str, Any]) -> dict[str, Any] | None:
+        now = _shp_now_iso()
+        old_status = state.get("status")
+        if expected_status is not None and old_status != expected_status:
+            raise ShipmentError(
+                f"สถานะปัจจุบันคือ \"{SHIPMENT_STATUS_TH.get(old_status, old_status)}\" "
+                f"(อาจถูกเปลี่ยนไปแล้ว หรือกดปุ่มซ้ำ) กรุณาพิมพ์  สถานะส่ง {state.get('shipment_id')}  เพื่อดูสถานะล่าสุด", 409)
+        diff: dict[str, list[Any]] = {}
+        for k in SHIPMENT_TEXT_FIELDS:
+            if k in changes:
+                v = changes[k]
+                v = (str(v).strip() or None) if v is not None else None
+                if v != state.get(k):
+                    diff[k] = [state.get(k), v]
+                    state[k] = v
+        if "show_pod_public" in changes and changes["show_pod_public"] is not None:
+            v = bool(changes["show_pod_public"])
+            if v != bool(state.get("show_pod_public")):
+                diff["show_pod_public"] = [bool(state.get("show_pod_public")), v]
+                state["show_pod_public"] = v
+        new_status = changes.get("status")
+        status_changed = bool(new_status) and new_status != old_status
+        if new_status and new_status not in SHIPMENT_STATUSES:
+            raise ShipmentError("สถานะไม่ถูกต้อง")
+        if not status_changed and not diff:
+            if expected_status is not None:
+                raise ShipmentError("สถานะนี้ถูกบันทึกไว้แล้ว", 409)
+            return None
+        if status_changed:
+            state["status"] = new_status
+        note = changes.get("status_note")
+        _shp_hist(state, {"at": now, "event": "status" if status_changed else "update",
+                          "status": state.get("status"), "from_status": old_status,
+                          "note": (str(note).strip() or None) if note else None,
+                          "changed": sorted(diff.keys()), "source": source, **_shp_actor(actor)})
+        state["last_event"] = "status" if status_changed else "update"
+        return state
+
+    return await _shp_mutate(shipment_id, actor, fn, line_user_id)
+
+
+async def add_shipment_photo(shipment_id: str, kind: str, photo: dict[str, Any], actor: dict[str, Any],
+                             source: str = "web", line_user_id: str | None = None) -> dict[str, Any]:
+    if kind not in ("packing", "pod"):
+        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+    key = f"{kind}_photos"
+
+    def fn(state: dict[str, Any]) -> dict[str, Any]:
+        photos = list(state.get(key) or [])
+        if len(photos) >= MAX_SHIPMENT_PHOTOS:
+            raise ShipmentError(f"แนบรูปได้ไม่เกิน {MAX_SHIPMENT_PHOTOS} รูปต่อประเภท")
+        photos.append({"url": photo["url"], "path": photo.get("path"), "uploaded_at": _shp_now_iso(),
+                       "uploaded_by": actor.get("username")})
+        state[key] = photos
+        _shp_hist(state, {"at": _shp_now_iso(), "event": "photo_add", "kind": kind, "status": state.get("status"),
+                          "from_status": state.get("status"), "source": source, **_shp_actor(actor)})
+        state["last_event"] = "photo_add"
+        state["last_photo_kind"] = kind
+        return state
+
+    return await _shp_mutate(shipment_id, actor, fn, line_user_id)
+
+
+async def delete_shipment_photo(shipment_id: str, kind: str, index: int | None, path: str | None,
+                                actor: dict[str, Any], source: str = "web") -> tuple[dict[str, Any], dict[str, Any]]:
+    if kind not in ("packing", "pod"):
+        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+    key = f"{kind}_photos"
+    removed: dict[str, Any] = {}
+
+    def fn(state: dict[str, Any]) -> dict[str, Any]:
+        photos = list(state.get(key) or [])
+        idx = None
+        if path:
+            idx = next((i for i, p in enumerate(photos) if p.get("path") == path or p.get("url") == path), None)
+        elif index is not None and 0 <= int(index) < len(photos):
+            idx = int(index)
+        if idx is None:
+            raise ShipmentError("ไม่พบรูปนี้", 404)
+        removed.update(photos.pop(idx))
+        state[key] = photos
+        _shp_hist(state, {"at": _shp_now_iso(), "event": "photo_del", "kind": kind, "status": state.get("status"),
+                          "from_status": state.get("status"), "source": source, **_shp_actor(actor)})
+        state["last_event"] = "photo_del"
+        state["last_photo_kind"] = kind
+        return state
+
+    st = await _shp_mutate(shipment_id, actor, fn)
+    return st, removed
+
+
+async def rotate_shipment_token(shipment_id: str, actor: dict[str, Any], source: str = "web") -> dict[str, Any]:
+    def fn(state: dict[str, Any]) -> dict[str, Any]:
+        token = _new_track_token()
+        state["track_token"] = token
+        state["track_token_hash"] = _shp_token_hash(token)
+        _shp_hist(state, {"at": _shp_now_iso(), "event": "token_rotate", "status": state.get("status"),
+                          "from_status": state.get("status"), "source": source, **_shp_actor(actor)})
+        state["last_event"] = "token_rotate"
+        return state
+
+    return await _shp_mutate(shipment_id, actor, fn)
+
+
+async def lookup_ref_for_shipment(ref_no: str) -> dict[str, Any]:
+    """Pre-fill data for a shipment from stock_movements / reservations with this ref_no."""
+    import json
+
+    ref = (ref_no or "").strip()
+    if not ref:
+        return {"found": False, "ref_no": ref}
+    moves = await fetch_all(
+        """
+        SELECT m.movement_type, m.qty_change, m.note, m.created_at, p.sku, p.name AS product_name, p.unit
+        FROM stock_movements m JOIN products p ON p.id = m.product_id
+        WHERE upper(COALESCE(m.ref_no, '')) = upper(%s)
+        ORDER BY m.id ASC
+        """,
+        (ref,),
+    )
+    rsv = await fetch_all(
+        """
+        SELECT r.id, r.qty, r.customer_or_project, r.ref_no, r.status, p.sku, p.name AS product_name, p.unit
+        FROM reservations r JOIN products p ON p.id = r.product_id
+        WHERE upper(COALESCE(r.ref_no, '')) = upper(%s)
+        ORDER BY r.id ASC
+        """,
+        (ref,),
+    )
+    project, customer = "", ""
+    if rsv:
+        meta: dict[int, dict[str, Any]] = {}
+        for m in await fetch_all("SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+                                 (RESERVATION_META_EVENT,)):
+            try:
+                d = json.loads(m["raw_query"] or "{}")
+                meta[int(d.get("reservation_id"))] = d
+            except Exception:
+                continue
+        for r in rsv:
+            d = meta.get(int(r["id"]))
+            p_, c_ = (d.get("project_name") or "", d.get("customer_name") or "") if d \
+                else decode_reservation_label(r["customer_or_project"], r["ref_no"])
+            project = project or p_
+            customer = customer or c_
+    lines: dict[str, dict[str, Any]] = {}
+    active_rsv = [r for r in rsv if r["status"] == "ACTIVE"]
+    if active_rsv:
+        for r in active_rsv:
+            ln = lines.setdefault(r["sku"], {"sku": r["sku"], "name": r["product_name"], "unit": r["unit"], "qty": 0})
+            ln["qty"] += int(r["qty"])
+        source = "reservation"
+    else:
+        outs = [m for m in moves if m["movement_type"] == "OUT"]
+        pick = outs or [m for m in moves if m["movement_type"] in ("IN", "TRANSFER", "RESERVE")] or moves
+        for m in pick:
+            ln = lines.setdefault(m["sku"], {"sku": m["sku"], "name": m["product_name"], "unit": m["unit"], "qty": 0})
+            ln["qty"] += abs(int(m["qty_change"]))
+        source = "movement" if moves else ("reservation" if rsv else None)
+    items = list(lines.values())
+    summary = ", ".join(f"{i['sku']} {i['name']} x{i['qty']} {i['unit'] or ''}".strip() for i in items)
+    existing = await find_shipments_by_ref(ref)
+    return {"found": bool(moves or rsv), "ref_no": ref, "project_name": project or None,
+            "customer_name": customer or None, "items": items, "items_summary": summary or None,
+            "source": source, "movement_count": len(moves), "reservation_count": len(rsv),
+            "existing_shipments": [d.get("shipment_id") for d in existing]}
+
+
+# ------------------------------------------------------------------ UO-19: LINE pending logistics photo target
+PENDING_LOGI_PHOTO = "pending_logi_photo"
+LOGI_PHOTO_CLEARED = "logi_photo_cleared"
+
+
+async def start_pending_logistics_photo(user_id: int, line_user_id: str, shipment_id: str, kind: str) -> int:
+    import json
+
+    row = await fetch_one(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s) RETURNING id",
+        (user_id, line_user_id, json.dumps({"shipment_id": shipment_id, "kind": kind}), PENDING_LOGI_PHOTO),
+    )
+    return int(row["id"]) if row else 0
+
+
+async def get_pending_logistics_photo(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT id, user_id, raw_query, response_type,
+               created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs
+        WHERE line_user_id = %s AND response_type IN (%s, %s)
+        ORDER BY id DESC LIMIT 1
+        """,
+        (PENDING_PHOTO_TTL_MINUTES, line_user_id, PENDING_LOGI_PHOTO, LOGI_PHOTO_CLEARED),
+    )
+    if not row or row["response_type"] != PENDING_LOGI_PHOTO or not row["fresh"] or row["user_id"] != user_id:
+        return None
+    # superseded by a newer product-photo request from the same chat?
+    newer = await fetch_one(
+        "SELECT 1 AS x FROM chatbot_logs WHERE line_user_id = %s AND response_type = 'pending_photo' AND id > %s LIMIT 1",
+        (line_user_id, int(row["id"])),
+    )
+    if newer:
+        return None
+    try:
+        d = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        return None
+    if not d.get("shipment_id") or d.get("kind") not in ("packing", "pod"):
+        return None
+    return {"id": int(row["id"]), "shipment_id": d["shipment_id"], "kind": d["kind"]}
+
+
+async def clear_pending_logistics_photo(user_id: int, line_user_id: str) -> None:
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, "[logistics photo] cleared", LOGI_PHOTO_CLEARED),
+    )

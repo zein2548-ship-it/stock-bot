@@ -1459,3 +1459,120 @@ def spec_quote_text(product: dict[str, Any], total_available: int) -> str:
     lines.append(f"สินค้าพร้อมส่ง: {_fmt_qty(avail)} {unit}" if avail > 0 else "สินค้าพร้อมส่ง: สอบถามเพิ่มเติม")
     lines.append("สนใจสั่งจองหรือขอใบเสนอราคาสำหรับโครงการ แจ้งจำนวนได้เลยครับ")
     return "\n".join(lines)
+
+
+
+# ------------------------------------------------------------------ UO-19: logistics cards
+LOGI_STATUS_TH = {
+    "pending_pack": "รอแพ็ก", "packing": "กำลังแพ็ก", "ready_to_ship": "พร้อมส่ง",
+    "in_transit": "กำลังจัดส่ง", "delivered": "ส่งสำเร็จ", "issue": "ติดปัญหา/เลื่อนส่ง",
+}
+LOGI_STATUS_COLOR = {
+    "pending_pack": "#6B7280", "packing": "#D97706", "ready_to_ship": "#2563EB",
+    "in_transit": "#7C3AED", "delivered": "#059669", "issue": "#DC2626",
+}
+LOGI_NEXT_TH = {"packing": "▶️ เริ่มแพ็ก", "ready_to_ship": "✅ แพ็กเสร็จ พร้อมส่ง",
+                "in_transit": "🚚 เริ่มจัดส่ง", "delivered": "📬 ส่งสำเร็จ"}
+
+
+def _logi_badge(status: str) -> dict[str, Any]:
+    return _txt(LOGI_STATUS_TH.get(status, status), size="sm", weight="bold", align="end",
+                color=LOGI_STATUS_COLOR.get(status, DARK))
+
+
+def _logi_lines(sh: dict[str, Any]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    who = " / ".join(x for x in (sh.get("project_name"), sh.get("customer_name")) if x)
+    if sh.get("ref_no"):
+        rows.append(_txt(f"เอกสาร: {sh['ref_no']}", size="xs", margin="xs"))
+    if who:
+        rows.append(_txt(f"โครงการ/ลูกค้า: {_short_text(who, 60)}", size="xs", margin="xs"))
+    carrier = " · ".join(x for x in (sh.get("carrier_or_driver"), sh.get("tracking_no")) if x)
+    if carrier:
+        rows.append(_txt(f"ผู้ขนส่ง/ทะเบียน: {_short_text(carrier, 60)}", size="xs", margin="xs"))
+    rows.append(_txt(f"รูปแพ็ก {len(sh.get('packing_photos') or [])} รูป · รูปส่งของ {len(sh.get('pod_photos') or [])} รูป",
+                     size="xs", color=MUTED, margin="xs"))
+    return rows
+
+
+def _logi_footer(buttons: list[dict[str, Any]] | None, track_url: str | None) -> dict[str, Any] | None:
+    contents: list[dict[str, Any]] = list(buttons or [])
+    if track_url and track_url.startswith("https://"):
+        contents.append({"type": "button", "style": "link", "height": "sm",
+                         "action": {"type": "uri", "label": "🔗 ลิงก์ติดตามลูกค้า", "uri": track_url}})
+    if not contents:
+        return None
+    return {"type": "box", "layout": "vertical", "spacing": "sm", "contents": contents[:6]}
+
+
+def logistics_shipment_bubble(sh: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+                              track_url: str | None = None, timeline: bool = False) -> dict[str, Any]:
+    status = sh.get("status") or "pending_pack"
+    body: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "contents": [
+            _txt(f"🚚 {sh.get('shipment_id')}", weight="bold", size="md", color=BRAND, flex=3),
+            _logi_badge(status),
+        ]},
+    ]
+    body += _logi_lines(sh)
+    if status == "issue":
+        body.append(_txt("⚠️ ติดปัญหา/เลื่อนส่ง" + (f": {_short_text(sh.get('note'), 80)}" if sh.get("note") else ""),
+                         size="xs", color="#DC2626", weight="bold", margin="sm", wrap=True))
+    elif sh.get("note"):
+        body.append(_txt(f"หมายเหตุ: {_short_text(sh.get('note'), 80)}", size="xs", color=MUTED, margin="xs"))
+    if timeline:
+        hist = [h for h in (sh.get("history") or []) if h.get("event") in ("create", "status")][-6:]
+        if hist:
+            body.append({"type": "separator", "margin": "md"})
+            body.append(_txt("🕒 ประวัติสถานะ", size="xs", weight="bold", margin="md"))
+            for h in hist:
+                line = f"• {_bangkok_time(h.get('at'))} · {LOGI_STATUS_TH.get(h.get('status'), h.get('status'))}"
+                if h.get("event") == "create":
+                    line += " (สร้างรายการ)"
+                body.append(_txt(line, size="xs", color=MUTED, margin="xs"))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    footer = _logi_footer(buttons, track_url)
+    if footer:
+        bubble["footer"] = footer
+    return bubble
+
+
+def logistics_shipment_card(sh: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
+                            track_url: str | None = None, headline: str | None = None) -> dict[str, Any]:
+    bubble = logistics_shipment_bubble(sh, buttons, track_url, timeline=True)
+    if headline:
+        bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
+            _txt(headline, weight="bold", size="sm", color=BRAND, wrap=True)]}
+    alt = f"จัดส่ง {sh.get('shipment_id')} · {LOGI_STATUS_TH.get(sh.get('status'), '')}"
+    return _flex(alt, bubble)
+
+
+def logistics_list_carousel(items: list[dict[str, Any]], counts: dict[str, int],
+                            bubbles_extra: list[tuple[list[dict[str, Any]] | None, str | None]],
+                            can_manage: bool) -> dict[str, Any]:
+    bubbles = []
+    for sh, (btns, url) in zip(items, bubbles_extra):
+        bubbles.append(logistics_shipment_bubble(sh, btns, url))
+    summary = " · ".join(f"{LOGI_STATUS_TH[k]} {counts.get(k, 0)}" for k in
+                         ("pending_pack", "packing", "ready_to_ship", "in_transit", "issue"))
+    alt = "รายการแพ็ก/จัดส่ง: " + summary
+    if not bubbles:
+        body = [_txt("🚚 รายการแพ็ก/จัดส่ง", weight="bold", size="md", color=BRAND),
+                _txt("ยังไม่มีรายการจัดส่งที่กำลังดำเนินการ", size="sm", margin="md")]
+        if can_manage:
+            body.append(_txt("สร้างรายการใหม่: พิมพ์  สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]", size="xs",
+                             color=MUTED, margin="sm"))
+        return _flex(alt, {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}})
+    return _flex(alt, {"type": "carousel", "contents": bubbles[:10]})
+
+
+def logistics_photo_added_card(sh: dict[str, Any], kind: str, url: str | None,
+                               buttons: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ (POD)"
+    bubble = logistics_shipment_bubble(sh, buttons, None)
+    bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
+        _txt(f"📸 แนบ{label}ให้ {sh.get('shipment_id')} แล้ว", weight="bold", size="sm", color=BRAND, wrap=True)]}
+    if url and str(url).startswith("https://"):
+        bubble["hero"] = {"type": "image", "url": url, "size": "full", "aspectRatio": "4:3", "aspectMode": "cover"}
+    return _flex(f"แนบ{label} {sh.get('shipment_id')} แล้ว", bubble)

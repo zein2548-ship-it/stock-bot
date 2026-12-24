@@ -120,3 +120,63 @@ async def delete_product_image_if_owned(settings: Any, image_url: str) -> None:
             await client.delete(url, headers=_auth_headers(settings))
     except Exception:  # never break DB delete because the file is already gone / network issue
         log.info("supabase storage delete skipped (best effort)")
+
+
+
+# ------------------------------------------------------------------ UO-19: logistics packing / POD photos
+def logistics_storage_path(shipment_id: str, kind: str, ext: str) -> str:
+    """Object path inside the bucket: logistics/<shipment_id>/<packing|pod>/<name>.<ext>"""
+    ext = ext.lower().lstrip(".")
+    if ext not in ("jpg", "png", "webp"):
+        raise ValueError("unsupported extension")
+    if kind not in ("packing", "pod"):
+        raise ValueError("unsupported kind")
+    sid = _UNSAFE_RE.sub("-", (shipment_id or "").strip()).strip("-._")[:40] or "shipment"
+    return f"logistics/{sid}/{kind}/{kind}-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
+
+
+async def upload_logistics_image(settings: Any, shipment_id: str, kind: str, data: bytes) -> tuple[str, str]:
+    """Upload a packing / POD photo. Returns (public_url, object_path)."""
+    detected = detect_image_type(data)
+    if not detected:
+        raise StorageError("ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+    mime, ext = detected
+    path = logistics_storage_path(shipment_id, kind, ext)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดรูปไปยัง Supabase Storage ไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage logistics upload failed: status=%s", resp.status_code)
+        if resp.status_code in (401, 403):
+            raise StorageError("อัปโหลดรูปไม่สำเร็จ: Supabase ปฏิเสธสิทธิ์ กรุณาตรวจสอบ SUPABASE_SERVICE_ROLE_KEY")
+        if resp.status_code == 404:
+            raise StorageError(f"อัปโหลดรูปไม่สำเร็จ: ไม่พบ bucket '{_bucket(settings)}' ใน Supabase Storage")
+        if resp.status_code == 413:
+            raise StorageError("อัปโหลดรูปไม่สำเร็จ: ไฟล์ใหญ่เกินกว่าที่ Supabase Storage อนุญาต")
+        raise StorageError(f"อัปโหลดรูปไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path, path
+
+
+async def delete_logistics_image(settings: Any, path: str | None) -> None:
+    """Best-effort delete of a logistics photo (only paths under logistics/)."""
+    if not path or not settings.storage_upload_enabled:
+        return
+    if not path.startswith("logistics/") or ".." in path or "//" in path:
+        return
+    base = settings.supabase_url.rstrip("/")
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            await client.delete(url, headers=_auth_headers(settings))
+    except Exception:
+        log.info("supabase storage logistics delete skipped (best effort)")

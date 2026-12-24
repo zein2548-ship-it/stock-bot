@@ -167,6 +167,7 @@
         <a href="/admin/users" class="active" aria-current="page">👥 ผู้ใช้</a>
         <a href="/admin/warehouses">🏬 คลังสินค้า</a>
         <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics">🚚 จัดส่ง</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
     </nav>
@@ -176,7 +177,7 @@
         <span class="pill on">เปิดใช้งาน<b id="countOn">0</b></span>
         <span class="pill off">ปิดใช้งาน<b id="countOff">0</b></span>
       </div>
-      <p class="hint">สิทธิ์สินค้า: กดปุ่ม <b>แก้สินค้า/รูป</b> หรือ <b>ลบ/ปลดรหัสสินค้า</b> ของแต่ละคนเพื่อเปิด/ปิดได้ทันที (บันทึกอัตโนมัติ) · ค่าเริ่มต้น: พนักงานคลังและฝ่ายขายแก้สินค้า/รูปได้แต่ลบไม่ได้ · ผู้ดูข้อมูลทำไม่ได้ทั้งสองอย่าง · ผู้ดูแลระบบมีสิทธิ์เต็มเสมอ</p>
+      <p class="hint">สิทธิ์สินค้า: กดปุ่ม <b>แก้สินค้า/รูป</b> หรือ <b>ลบ/ปลดรหัสสินค้า</b> ของแต่ละคนเพื่อเปิด/ปิดได้ทันที (บันทึกอัตโนมัติ) · ค่าเริ่มต้น: พนักงานคลังและฝ่ายขายแก้สินค้า/รูปได้แต่ลบไม่ได้ · ผู้ดูข้อมูลทำไม่ได้ทั้งสองอย่าง · ผู้ดูแลระบบมีสิทธิ์เต็มเสมอ · <b>จัดการแพ็ก/จัดส่ง</b>: ค่าเริ่มต้นพนักงานคลังได้ ฝ่ายขายและผู้ดูข้อมูลไม่ได้ (เปิดให้ผู้แพ็ก/คนขับที่เป็นผู้ดูข้อมูลได้ โดยไม่เห็นราคาหรือแก้ไข/ลบสินค้า)</p>
       <div class="toolbar">
         <input id="searchBox" type="search" placeholder="ค้นหาชื่อผู้ใช้ / ชื่อ-สกุล / ตำแหน่ง" aria-label="ค้นหาผู้ใช้" />
         <button id="addBtn" type="button" class="btn primary">+ เพิ่มผู้ใช้ใหม่</button>
@@ -430,7 +431,7 @@
           box.appendChild(el("span", "perm-full", "สิทธิ์เต็ม (แอดมิน)"));
           return box;
         }
-        [["can_edit_products", "แก้สินค้า/รูป"], ["can_delete_products", "ลบ/ปลดรหัสสินค้า"]].forEach(function (pair) {
+        [["can_edit_products", "แก้สินค้า/รูป"], ["can_delete_products", "ลบ/ปลดรหัสสินค้า"], ["can_manage_logistics", "จัดการแพ็ก/จัดส่ง"]].forEach(function (pair) {
           var key = pair[0];
           var on = u[key] === true;
           var b = el("button", "perm-toggle " + (on ? "on" : "off"), pair[1] + ": " + (on ? "ได้ ✓" : "ไม่ได้ ✕"));
@@ -440,12 +441,13 @@
           b.addEventListener("click", function () { togglePerm(u, key, b); });
           box.appendChild(b);
         });
-        box.appendChild(el("span", "perm-note", u.productPermsOverridden ? "กำหนดเองโดยผู้ดูแล" : "ค่าเริ่มต้นตามตำแหน่ง"));
+        box.appendChild(el("span", "perm-note", (u.productPermsOverridden || u.logisticsPermOverridden) ? "กำหนดเองโดยผู้ดูแล" : "ค่าเริ่มต้นตามตำแหน่ง"));
         return box;
       }
 
       async function togglePerm(u, key, btn) {
-        var body = { can_edit_products: u.can_edit_products === true, can_delete_products: u.can_delete_products === true };
+        var body = { can_edit_products: u.can_edit_products === true, can_delete_products: u.can_delete_products === true,
+                     can_manage_logistics: u.can_manage_logistics === true };
         body[key] = !body[key];
         btn.disabled = true;
         try {
@@ -454,7 +456,8 @@
           u.can_edit_products = upd.can_edit_products === true;
           u.can_delete_products = upd.can_delete_products === true;
           u.productPermsOverridden = true;
-          var label = key === "can_edit_products" ? "แก้สินค้า/รูป" : "ลบ/ปลดรหัสสินค้า";
+          u.can_manage_logistics = upd.can_manage_logistics === true;
+          var label = key === "can_edit_products" ? "แก้สินค้า/รูป" : (key === "can_delete_products" ? "ลบ/ปลดรหัสสินค้า" : "จัดการแพ็ก/จัดส่ง");
           toast(u.username + ": " + label + " = " + (u[key] ? "ได้" : "ไม่ได้"), "ok");
           render();
         } catch (err) {

@@ -124,6 +124,11 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-19: logistics commands (checked before search).
+    _lg = _parse_logistics(cleaned, low)
+    if _lg is not None:
+        return _lg
+
     # UO-18: reservations / daily summary / spec share (checked before search and other prefixes).
     if low in SUMMARY_WORDS:
         return Command("summary")
@@ -560,3 +565,41 @@ def _parse_reservation(kind: str, rest: str) -> Command:
     if project and len(project) > 200:
         return Command(kind, error="ชื่อโครงการยาวเกิน 200 ตัวอักษร")
     return Command(kind, sku=sku, warehouse_code=warehouse_code, qty=qty, ref_no=ref_no, note=project)
+
+
+
+# ------------------------------------------------------------------ UO-19: logistics (packing / delivery tracking)
+LOGI_LIST_WORDS = {"แพ็ก", "แพ็ค", "รายการแพ็ก", "รายการแพ็ค", "จัดส่ง", "รายการส่ง", "รายการจัดส่ง", "logistics"}
+LOGI_CREATE_PREFIXES = ("สร้างส่ง", "สร้างจัดส่ง", "สร้างรายการส่ง")
+LOGI_STATUS_PREFIXES = ("สถานะส่ง", "สถานะจัดส่ง", "สถานะแพ็ก")
+LOGI_PHOTO_PACK_PREFIXES = ("แนบรูปแพ็ก", "แนบรูปแพ็ค", "แนบรูปการแพ็ก")
+LOGI_PHOTO_POD_PREFIXES = ("แนบรูปส่ง", "แนบรูปส่งของ", "แนบรูปจัดส่ง", "แนบpod")
+LOGI_CREATE_USAGE = "รูปแบบไม่ถูกต้อง พิมพ์เช่น: สร้างส่ง PO-001 โครงการบ้านคุณเอ"
+LOGI_STATUS_USAGE = "กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: สถานะส่ง PO-001 หรือ สถานะส่ง SHP-261224-AB12"
+
+
+def _parse_logistics(cleaned: str, low: str) -> Command | None:
+    if low in LOGI_LIST_WORDS:
+        return Command("logi_list")
+    rest = _starts_with_prefix(cleaned, LOGI_CREATE_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("logi_create", error=LOGI_CREATE_USAGE)
+        return Command("logi_create", ref_no=toks[0], note=" ".join(toks[1:]) or None)
+    rest = _starts_with_prefix(cleaned, LOGI_STATUS_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("logi_status", error=LOGI_STATUS_USAGE)
+        return Command("logi_status", query=toks[0])
+    for kind, prefixes in (("packing", LOGI_PHOTO_PACK_PREFIXES), ("pod", LOGI_PHOTO_POD_PREFIXES)):
+        rest = _starts_with_prefix(cleaned, prefixes)
+        if rest is not None:
+            toks = rest.split()
+            if not toks:
+                verb = "แนบรูปแพ็ก" if kind == "packing" else "แนบรูปส่ง"
+                return Command("logi_photo", error=f"กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: {verb} PO-001",
+                               query=kind)
+            return Command("logi_photo", query=kind, ref_no=toks[0])
+    return None

@@ -260,7 +260,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not user["is_active"]:
             raise _admin_error(403, "บัญชีนี้ถูกปิดใช้งาน")
         _login_perms = await db.get_product_permissions(int(user["id"]), user["role"])
-        if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"]):
+        _login_logi = await db.can_manage_logistics(user)
+        if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi):
             if user["role"] == "viewer":
                 raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
@@ -298,8 +299,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/me")
     async def admin_me(request: Request) -> JSONResponse:
-        user = await require_product_editor(request)
+        try:
+            user = await require_product_editor(request)
+        except HTTPException as exc:
+            if exc.status_code != 403:
+                raise
+            user, _adm = await _logistics_me(request)
+            if not user.get("canManageLogistics"):
+                raise
+            user = dict(user, **(await db.get_product_permissions(int(user["id"]), user["role"])))
         is_admin = user["role"] == "admin"
+        _can_logi = await db.can_manage_logistics(user)
         return JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
                                   "full_name": user["full_name"], "role": user["role"]},
@@ -307,6 +317,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "canManageProducts": bool(user.get("can_edit_products")),
              "canEditProducts": bool(user.get("can_edit_products")),
              "canDeleteProducts": bool(user.get("can_delete_products")),
+             "canManageLogistics": bool(_can_logi),
              "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
@@ -326,12 +337,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         me = await require_admin(request)
         rows = await db.list_users_with_warehouses()
         overrides = await db.list_product_permission_overrides()
+        logi_overrides = await db.list_logistics_permission_overrides()
         users_out = []
         for r in rows:
             item = _admin_user_summary(r)
             ov = overrides.get(int(r["id"]))
             item.update(db.effective_product_permissions(r["role"], ov))
             item["productPermsOverridden"] = bool(ov) and r["role"] != "admin"
+            lov = logi_overrides.get(int(r["id"]))
+            item["can_manage_logistics"] = True if r["role"] == "admin" else (
+                lov if isinstance(lov, bool) else db.default_logistics_permission(r["role"]))
+            item["logisticsPermOverridden"] = isinstance(lov, bool) and r["role"] != "admin"
             users_out.append(item)
         return JSONResponse(
             {"ok": True, "me": me["id"], "users": users_out},
@@ -348,9 +364,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(404, "ไม่พบผู้ใช้นี้")
         if target["role"] == "admin":
             raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดสิทธิ์")
-        await db.set_product_permissions(user_id, int(me["id"]), payload.can_edit_products, payload.can_delete_products)
+        fields_set = payload.model_fields_set
+        product_keys = {"can_edit_products", "can_delete_products"} & set(fields_set)
+        if product_keys or "can_manage_logistics" not in fields_set:
+            # legacy (UO-15) semantics: an omitted product flag defaults to False
+            await db.set_product_permissions(user_id, int(me["id"]), bool(payload.can_edit_products),
+                                             bool(payload.can_delete_products))
+        if payload.can_manage_logistics is not None:
+            await db.set_logistics_permission(user_id, int(me["id"]), bool(payload.can_manage_logistics))
         perms = await db.get_product_permissions(user_id, target["role"])
-        return JSONResponse({"ok": True, "user": dict(_admin_user_summary(target), **perms, productPermsOverridden=True)},
+        logi = await db.get_logistics_permission(user_id, target["role"])
+        return JSONResponse({"ok": True, "user": dict(_admin_user_summary(target), **perms, productPermsOverridden=True,
+                                                     can_manage_logistics=logi["can_manage_logistics"],
+                                                     logisticsPermOverridden=logi["logistics_overridden"])},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users")
@@ -1248,6 +1274,190 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              "total_available": avail}, headers={"Cache-Control": "no-store"})
 
 
+
+
+    # ---------------------------------------------------------- UO-19: logistics (packing / delivery tracking)
+    @app.get("/admin/logistics", response_class=HTMLResponse)
+    async def admin_logistics_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-logistics.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=LOGISTICS_PAGE_HEADERS)
+
+    @app.get("/api/admin/logistics/me")
+    async def admin_logistics_me(request: Request) -> JSONResponse:
+        user, is_admin = await _logistics_me(request)
+        product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        return JSONResponse({"ok": True, "user": {"id": user["id"], "username": user["username"],
+                                                  "full_name": user["full_name"], "role": user["role"]},
+                             "isAdmin": is_admin, "canManageLogistics": user["canManageLogistics"],
+                             "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
+                             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+                             "storageUploadEnabled": request.app.state.settings.storage_upload_enabled,
+                             "publicBaseUrl": request.app.state.settings.public_base_url or ""},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/logistics/shipments")
+    async def logistics_list(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+        await require_logistics(request)
+        s: Settings = request.app.state.settings
+        if status and status != "all" and status not in db.SHIPMENT_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        rows, counts = await db.list_shipments(status, (q or "")[:100])
+        return JSONResponse({"ok": True, "items": [_shipment_admin_item(r, s) for r in rows[:500]],
+                             "counts": counts, "statuses": db.SHIPMENT_STATUS_TH,
+                             "total": len(rows)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/logistics/lookup-ref")
+    async def logistics_lookup_ref(request: Request, ref_no: str = "") -> JSONResponse:
+        await require_logistics(request)
+        ref = (ref_no or "").strip()
+        if not ref:
+            raise _admin_error(400, "กรุณาระบุเลขที่เอกสาร")
+        if len(ref) > 64:
+            raise _admin_error(400, "เลขที่เอกสารยาวเกิน 64 ตัวอักษร")
+        data = await db.lookup_ref_for_shipment(ref)
+        return JSONResponse(dict({"ok": True}, **data), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/logistics/shipments")
+    async def logistics_create(payload: LogisticsCreateRequest, request: Request) -> JSONResponse:
+        user = await require_logistics(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        fields = _logistics_fields(payload.model_dump(), creating=True)
+        state, created = await db.create_shipment(fields, user, source="web")
+        return JSONResponse({"ok": True, "created": created, "shipment": _shipment_admin_item(state, s, detail=True)},
+                            status_code=201 if created else 200, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/logistics/shipments/{shipment_id}")
+    async def logistics_get(shipment_id: str, request: Request) -> JSONResponse:
+        await require_logistics(request)
+        s: Settings = request.app.state.settings
+        state = await db.get_shipment(shipment_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบรายการจัดส่งนี้")
+        return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/admin/logistics/shipments/{shipment_id}")
+    async def logistics_update(shipment_id: str, payload: LogisticsUpdateRequest, request: Request) -> JSONResponse:
+        user = await require_logistics(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        changes = _logistics_fields(payload.model_dump(exclude_unset=True), creating=False)
+        try:
+            state = await db.update_shipment(shipment_id, changes, user, source="web")
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/logistics/shipments/{shipment_id}/photos")
+    async def logistics_add_photo(shipment_id: str, payload: LogisticsPhotoRequest, request: Request) -> JSONResponse:
+        user = await require_logistics(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        kind = (payload.kind or "").strip().lower()
+        if kind not in ("packing", "pod"):
+            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing = รูปแพ็ก, pod = รูปส่งของ)")
+        state = await db.get_shipment(shipment_id)
+        if not state:
+            raise _admin_error(404, "ไม่พบรายการจัดส่งนี้")
+        sid = state["shipment_id"]
+        if payload.data_base64:
+            if not s.storage_upload_enabled:
+                raise _admin_error(503, "ยังไม่ได้ตั้งค่า Supabase Storage (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY) "
+                                        "จึงอัปโหลดรูปไม่ได้ — ใช้วิธีวางลิงก์รูป https:// แทนได้")
+            max_bytes = s.max_upload_bytes
+            if len(payload.data_base64) > (max_bytes * 4) // 3 + 1024:
+                raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+            data = _decode_base64_image(payload.data_base64)
+            if not data:
+                raise _admin_error(400, "ไม่พบข้อมูลรูป")
+            if len(data) > max_bytes:
+                raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+            if storage.detect_image_type(data) is None:
+                raise _admin_error(400, "ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+            try:
+                url, path = await storage.upload_logistics_image(s, sid, kind, data)
+            except storage.StorageError as exc:
+                raise _admin_error(502, exc.message) from exc
+        elif payload.image_url:
+            url, path = _validate_https_url(payload.image_url), None
+        else:
+            raise _admin_error(400, "กรุณาเลือกรูปหรือระบุลิงก์รูป")
+        try:
+            state = await db.add_shipment_photo(sid, kind, {"url": url, "path": path}, user, source="web")
+        except db.ShipmentError as exc:
+            if path:
+                await storage.delete_logistics_image(s, path)
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True), "url": url},
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/logistics/shipments/{shipment_id}/photos")
+    async def logistics_delete_photo(shipment_id: str, request: Request, kind: str = "",
+                                     index: int | None = None, path: str | None = None) -> JSONResponse:
+        user = await require_logistics(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        kind = (kind or "").strip().lower()
+        if kind not in ("packing", "pod"):
+            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+        if index is None and not path:
+            raise _admin_error(400, "กรุณาระบุรูปที่ต้องการลบ")
+        try:
+            state, removed = await db.delete_shipment_photo(shipment_id, kind, index, path, user, source="web")
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        if removed.get("path"):
+            await storage.delete_logistics_image(s, removed.get("path"))
+        return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/logistics/shipments/{shipment_id}/rotate-token")
+    async def logistics_rotate(shipment_id: str, request: Request) -> JSONResponse:
+        user = await require_logistics(request)
+        _check_admin_csrf(request)
+        s: Settings = request.app.state.settings
+        try:
+            state = await db.rotate_shipment_token(shipment_id, user, source="web")
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/shipments")
+    async def export_shipments(request: Request, format: str | None = "csv", status: str | None = None,
+                               q: str | None = None) -> Any:
+        await require_logistics(request)
+        rows, _counts = await db.list_shipments(status, (q or "")[:100])
+        headers = ["รหัสจัดส่ง", "เลขที่เอกสาร", "โครงการ", "ลูกค้า", "ผู้รับ", "สถานะ", "ผู้ขนส่ง/คนขับ",
+                   "ทะเบียน/เลขพัสดุ", "รายการสินค้า", "รูปแพ็ก", "รูปส่งของ", "แสดงรูปส่งของให้ลูกค้า",
+                   "หมายเหตุ", "สร้างเมื่อ (UTC+7)", "อัปเดตล่าสุด (UTC+7)"]
+        out = []
+        for r in rows:
+            out.append([r.get("shipment_id"), r.get("ref_no"), r.get("project_name"), r.get("customer_name"),
+                        r.get("recipient_name"), db.SHIPMENT_STATUS_TH.get(r.get("status"), r.get("status")),
+                        r.get("carrier_or_driver"), r.get("tracking_no"), r.get("items_summary"),
+                        len(r.get("packing_photos") or []), len(r.get("pod_photos") or []),
+                        "แสดง" if r.get("show_pod_public") else "ไม่แสดง", r.get("note"),
+                        _shp_time_display(r.get("created_at")), _shp_time_display(r.get("updated_at"))])
+        return _export_response(format, "shipments", "การจัดส่ง", headers, out)
+
+    # ---------------------------------------------------------- UO-19: public customer tracking (read-only)
+    @app.get("/track/{token}", response_class=HTMLResponse)
+    async def public_track_page(token: str) -> HTMLResponse:
+        html = (STATIC_DIR / "public-track.html").read_text(encoding="utf-8")
+        state = await db.find_shipment_by_track_token(token)
+        return HTMLResponse(html, status_code=200 if state else 404, headers=PUBLIC_TRACK_HEADERS)
+
+    @app.get("/api/public/track/{token}")
+    async def public_track_api(token: str) -> JSONResponse:
+        state = await db.find_shipment_by_track_token(token)
+        if not state:
+            return JSONResponse({"ok": False, "detail": PUBLIC_TRACK_NOT_FOUND}, status_code=404,
+                                headers=PUBLIC_TRACK_HEADERS)
+        return JSONResponse({"ok": True, "shipment": _shipment_public_item(state)}, headers=PUBLIC_TRACK_HEADERS)
+
     return app
 
 
@@ -1756,6 +1966,14 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
     if user is None:
         return [flex.login_prompt_card(s.liff_url)]
+    if line_user_id:
+        try:
+            logi_pending = await db.get_pending_logistics_photo(line_user_id, user["id"])
+        except Exception:
+            log.exception("pending logistics photo lookup failed")
+            logi_pending = None
+        if logi_pending:
+            return await handle_logistics_image(logi_pending, message, user, line_user_id, s, line)
     if not await _can_edit_products(user):
         await _log("[image]", user, line_user_id, None, "photo_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
@@ -2127,6 +2345,15 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "summary":
         return await summary_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "logi_list":
+        return await logistics_list_messages(text, user, line_user_id, s)
+    if cmd.kind == "logi_create":
+        return await logistics_create_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_status":
+        return await logistics_status_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_photo":
+        return await logistics_photo_request_messages(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "spec":
         if cmd.error:
             return [flex.text_message("⚠️ " + cmd.error)]
@@ -2171,6 +2398,16 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
             await db.clear_pending_stock(user["id"], line_user_id)
             await _log(text, user, line_user_id, stock_pending["product_id"], "stock_prompt_cancelled")
             return [flex.text_message("❌ ยกเลิกรายการแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+        logi_pending = None
+        if line_user_id:
+            try:
+                logi_pending = await db.get_pending_logistics_photo(line_user_id, user["id"])
+            except Exception:
+                log.exception("pending logistics photo lookup failed")
+        if logi_pending:
+            await db.clear_pending_logistics_photo(user["id"], line_user_id)
+            await _log(text, user, line_user_id, None, "logi_photo_cleared_cmd")
+            return [flex.text_message(f"✅ จบการแนบรูปสำหรับ {logi_pending['shipment_id']} แล้วครับ")]
         pending = await db.get_pending_photo(line_user_id, user["id"]) if line_user_id else None
         if pending:
             await db.clear_pending_photo(user["id"], line_user_id)
@@ -2287,6 +2524,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_transfer_postback(pact, params, user, line_user_id, s)
     if pact in RESERVE_ACTS:
         return await handle_reserve_postback(pact, params, user, line_user_id, s)
+    if pact in LOGI_ACTS:
+        return await handle_logistics_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -2389,8 +2628,9 @@ class AdminUpdateUserRequest(BaseModel):
 
 
 class AdminProductPermRequest(BaseModel):
-    can_edit_products: bool = False
-    can_delete_products: bool = False
+    can_edit_products: bool | None = None
+    can_delete_products: bool | None = None
+    can_manage_logistics: bool | None = None
 
 
 class AdminActiveRequest(BaseModel):
@@ -2885,7 +3125,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         cannot.append("ลบสินค้า/ปลดรหัส SKU (ผู้ดูแลระบบต้องเปิดสิทธิ์ให้)")
     can.append("สิทธิ์ของบัญชีนี้: แก้ไขสินค้า/รูป: " + ("ได้" if perms["can_edit_products"] else "ไม่ได้") +
-               " · ลบ/ปลดรหัสสินค้า: " + ("ได้" if perms["can_delete_products"] else "ไม่ได้"))
+               " · ลบ/ปลดรหัสสินค้า: " + ("ได้" if perms["can_delete_products"] else "ไม่ได้") +
+               " · จัดการแพ็ก/จัดส่ง: " + ("ได้" if await db.can_manage_logistics(user) else "ไม่ได้"))
     if cannot == [] or (role == "admin"):
         pass
     if role != "admin" and "ไม่มี — สิทธิ์เต็มทุกระบบ" in cannot:
@@ -2907,6 +3148,14 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     else:
         cannot.append("จอง/ปลดจองสต็อก และดูรายการจอง")
     can.append(spec_line)
+    # UO-19: logistics
+    _logi_ok = await db.can_manage_logistics(user)
+    can.append("ดูรายการแพ็ก/จัดส่ง: พิมพ์  แพ็ก  หรือ  รายการส่ง  · ดูสถานะ: พิมพ์  สถานะส่ง <เลขเอกสาร หรือ SHP-...>")
+    if _logi_ok:
+        can.append("จัดการแพ็ก/จัดส่ง: พิมพ์  สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]  · แนบรูป:  แนบรูปแพ็ก <เลขเอกสาร>  หรือ  แนบรูปส่ง <เลขเอกสาร>  แล้วส่งรูปตามมา  · หน้าเว็บ /admin/logistics")
+    else:
+        cannot.append("จัดการแพ็ก/จัดส่ง (สร้าง/เปลี่ยนสถานะ/แนบรูป) — ผู้ดูแลระบบต้องเปิดสิทธิ์ให้")
+
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
     if role == "admin" or (role == "warehouse" and assigned):
@@ -3879,6 +4128,9 @@ AUDIT_ACTION_LABELS = {
     "WAREHOUSE_EDIT": "🏬 แก้ไขคลัง",
     "PERMISSION_CHANGE": "🔐 เปลี่ยนสิทธิ์ผู้ใช้",
     "LOW_STOCK_ALERT": "⚠️ แจ้งเตือนสินค้าใกล้หมด",
+    "SHIPMENT_CREATE": "🚚 สร้างรายการจัดส่ง",
+    "SHIPMENT_STATUS": "🚚 อัปเดตสถานะจัดส่ง",
+    "SHIPMENT_PHOTO": "📸 รูปแพ็ก/ส่งของ",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -4069,6 +4321,44 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
                        f"ลบ/ปลดรหัสสินค้า: {yn(d.get('can_delete_products'))}")
             if tgt:
                 details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.LOGISTICS_PERM_EVENT:
+            action = "PERMISSION_CHANGE"
+            d = data or {}
+            tgt = users.get(int(d.get("target_user_id") or 0)) if str(d.get("target_user_id") or "").isdigit() else None
+            target = (tgt["username"] if tgt else f"user#{d.get('target_user_id')}")
+            sku = None
+            details = "จัดการแพ็ก/จัดส่ง: " + ("ได้" if d.get("can_manage_logistics") else "ไม่ได้")
+            if tgt:
+                details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.SHIPMENT_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "update"
+            hist = (d.get("history") or [{}])[-1] or {}
+            sid = str(d.get("shipment_id") or "-")
+            target = sid
+            sku = None
+            st_th = db.SHIPMENT_STATUS_TH.get(d.get("status"), d.get("status"))
+            ref_txt = f" · เอกสาร {d.get('ref_no')}" if d.get("ref_no") else ""
+            if ev == "create":
+                action = "SHIPMENT_CREATE"
+                details = f"สร้างรายการจัดส่ง {sid}{ref_txt} · สถานะ {st_th}"
+            elif ev in ("photo_add", "photo_del"):
+                action = "SHIPMENT_PHOTO"
+                kind_th = "รูปแพ็ก" if (d.get("last_photo_kind") or hist.get("kind")) == "packing" else "รูปส่งของ (POD)"
+                details = ("เพิ่ม" if ev == "photo_add" else "ลบ") + f"{kind_th} ของ {sid}{ref_txt}"
+            else:
+                action = "SHIPMENT_STATUS"
+                if ev == "status":
+                    details = (f"{sid}{ref_txt} · สถานะ {db.SHIPMENT_STATUS_TH.get(hist.get('from_status'), hist.get('from_status'))}"
+                               f" → {st_th}")
+                elif ev == "token_rotate":
+                    details = f"{sid}{ref_txt} · สร้างลิงก์ติดตามลูกค้าใหม่ (ลิงก์เดิมใช้ไม่ได้แล้ว)"
+                else:
+                    changed = ", ".join(LOGI_FIELD_TH.get(c, "แสดงรูปส่งของให้ลูกค้า" if c == "show_pod_public" else c)
+                                        for c in (hist.get("changed") or []))
+                    details = f"{sid}{ref_txt} · แก้ไขข้อมูล" + (f": {changed}" if changed else "")
+            if (hist.get("source") or d.get("source")) == "line":
+                details += " · ผ่าน LINE"
         elif rt == db.LOW_STOCK_ALERT_EVENT:
             action = "LOW_STOCK_ALERT"
             d = data or {}
@@ -4591,6 +4881,452 @@ class AdminReleaseRequest(BaseModel):
     reservation_id: Any = None
     note: str | None = Field(default=None, max_length=1000)
     idempotency_key: str | None = Field(default=None, max_length=200)
+
+
+# ------------------------------------------------------------------ UO-19: logistics helpers
+LOGISTICS_PAGE_HEADERS = {
+    **ADMIN_PAGE_HEADERS,
+    "Content-Security-Policy": (
+        "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' https: data: blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; "
+        "form-action 'self'"
+    ),
+}
+PUBLIC_TRACK_HEADERS = {
+    **LOGISTICS_PAGE_HEADERS,
+    "X-Robots-Tag": "noindex, nofollow",
+    "Referrer-Policy": "no-referrer",
+}
+PUBLIC_TRACK_NOT_FOUND = "ไม่พบลิงก์ติดตามพัสดุ หรือลิงก์หมดอายุแล้ว"
+LOGISTICS_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์จัดการแพ็ก/จัดส่ง (ติดต่อผู้ดูแลระบบเพื่อเปิดสิทธิ์)"
+LOGI_TEXT_LIMITS = {"ref_no": 64, "project_name": 200, "customer_name": 200, "recipient_name": 200,
+                    "recipient_phone": 50, "delivery_address": 500, "items_summary": 2000,
+                    "carrier_or_driver": 200, "tracking_no": 100, "note": 1000}
+LOGI_FIELD_TH = {"ref_no": "เลขที่เอกสาร", "project_name": "โครงการ", "customer_name": "ลูกค้า",
+                 "recipient_name": "ผู้รับ", "recipient_phone": "เบอร์ผู้รับ", "delivery_address": "ที่อยู่จัดส่ง",
+                 "items_summary": "รายการสินค้า", "carrier_or_driver": "ผู้ขนส่ง/คนขับ",
+                 "tracking_no": "ทะเบียน/เลขพัสดุ", "note": "หมายเหตุ"}
+LOGI_TTL_SECONDS = 600
+LOGI_ACTS = ("lgn", "lgp", "lgd", "lgv")
+
+
+def _shp_time_iso(v: Any) -> str | None:
+    from datetime import datetime
+
+    if v is None:
+        return None
+    if isinstance(v, str):
+        try:
+            v = datetime.fromisoformat(v)
+        except ValueError:
+            return v
+    return _bkk_iso(v)
+
+
+def _shp_time_display(v: Any) -> str:
+    from datetime import datetime
+
+    if v is None:
+        return "-"
+    if isinstance(v, str):
+        try:
+            v = datetime.fromisoformat(v)
+        except ValueError:
+            return v
+    return _bkk_display(v)
+
+
+def _track_url(s: Settings, state: dict[str, Any]) -> str | None:
+    token = state.get("track_token")
+    if not token:
+        return None
+    base = (s.public_base_url or "").rstrip("/")
+    return f"{base}/track/{token}" if base else f"/track/{token}"
+
+
+def _shipment_admin_item(state: dict[str, Any], s: Settings, detail: bool = False) -> dict[str, Any]:
+    """Authenticated logistics view (includes internal fields + tracking link; never the token hash)."""
+    status = state.get("status") or "pending_pack"
+    out: dict[str, Any] = {"shipment_id": state.get("shipment_id"), "status": status,
+                           "status_label": db.SHIPMENT_STATUS_TH.get(status, status),
+                           "next_status": db.SHIPMENT_NEXT_STATUS.get(status)}
+    if out["next_status"]:
+        out["next_status_label"] = db.SHIPMENT_STATUS_TH.get(out["next_status"])
+    for k in db.SHIPMENT_TEXT_FIELDS:
+        out[k] = state.get(k)
+    for k in ("packing_photos", "pod_photos"):
+        out[k] = [{"url": p.get("url"), "path": p.get("path"), "index": i,
+                   "uploaded_at": _shp_time_iso(p.get("uploaded_at")),
+                   "uploaded_at_display": _shp_time_display(p.get("uploaded_at")),
+                   "uploaded_by": p.get("uploaded_by")} for i, p in enumerate(state.get(k) or [])]
+    out["show_pod_public"] = bool(state.get("show_pod_public"))
+    out["track_token"] = state.get("track_token")
+    out["trackUrl"] = _track_url(s, state)
+    out["created_at"] = _shp_time_iso(state.get("created_at"))
+    out["updated_at"] = _shp_time_iso(state.get("updated_at"))
+    out["created_at_display"] = _shp_time_display(state.get("created_at"))
+    out["updated_at_display"] = _shp_time_display(state.get("updated_at"))
+    out["created_by"] = state.get("created_by")
+    if detail:
+        hist = []
+        for h in state.get("history") or []:
+            hist.append({"at": _shp_time_iso(h.get("at")), "at_display": _shp_time_display(h.get("at")),
+                         "event": h.get("event"), "status": h.get("status"),
+                         "status_label": db.SHIPMENT_STATUS_TH.get(h.get("status"), h.get("status")),
+                         "from_status": h.get("from_status"), "kind": h.get("kind"), "note": h.get("note"),
+                         "changed": h.get("changed") or [], "by": h.get("by"), "by_name": h.get("by_name"),
+                         "source": h.get("source")})
+        out["history"] = list(reversed(hist))
+    return out
+
+
+_PUBLIC_EVENT_TH = {"create": "สร้างรายการจัดส่ง", "photo_add": "แนบรูป", "photo_del": "ลบรูป",
+                    "token_rotate": "เปลี่ยนลิงก์ติดตาม"}
+
+
+def _shipment_public_item(state: dict[str, Any]) -> dict[str, Any]:
+    """Customer view: ONLY shipment id, ref, status, carrier/tracking, sanitized timeline, public POD photos."""
+    status = state.get("status") or "pending_pack"
+    steps = ["pending_pack", "packing", "ready_to_ship", "in_transit", "delivered"]
+    timeline = []
+    for h in state.get("history") or []:
+        ev = h.get("event")
+        if ev == "update" or ev == "token_rotate":
+            continue
+        if ev in ("photo_add", "photo_del"):
+            if h.get("kind") == "pod" and not state.get("show_pod_public"):
+                continue
+            label = ("แนบรูปแพ็กสินค้า" if h.get("kind") == "packing" else "แนบรูปหลักฐานการส่งของ") \
+                if ev == "photo_add" else "ปรับปรุงรูปประกอบ"
+        elif ev == "create":
+            label = "รับรายการจัดส่งแล้ว"
+        else:
+            label = db.SHIPMENT_STATUS_TH.get(h.get("status"), str(h.get("status")))
+        timeline.append({"at": _shp_time_iso(h.get("at")), "at_display": _shp_time_display(h.get("at")),
+                         "status": h.get("status"), "label": label})
+    timeline.reverse()
+    show_pod = bool(state.get("show_pod_public"))
+    return {
+        "shipment_id": state.get("shipment_id"),
+        "ref_no": state.get("ref_no"),
+        "status": status,
+        "status_label": db.SHIPMENT_STATUS_TH.get(status, status),
+        "steps": [{"status": x, "label": db.SHIPMENT_STATUS_TH[x]} for x in steps],
+        "step_index": steps.index(status) if status in steps else None,
+        "issue": status == "issue",
+        "carrier_or_driver": state.get("carrier_or_driver"),
+        "tracking_no": state.get("tracking_no"),
+        "timeline": timeline,
+        "show_pod_public": show_pod,
+        "pod_photos": [p.get("url") for p in (state.get("pod_photos") or []) if p.get("url")] if show_pod else [],
+        "updated_at_display": _shp_time_display(state.get("updated_at")),
+    }
+
+
+def _logistics_fields(data: dict[str, Any], creating: bool) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k, limit in LOGI_TEXT_LIMITS.items():
+        if k in data and (creating or data.get(k) is not None or k in data and not creating):
+            v = data.get(k)
+            if v is None:
+                if not creating:
+                    out[k] = None
+                continue
+            v = " ".join(str(v).split()) if k not in ("delivery_address", "items_summary", "note") else str(v).strip()
+            if len(v) > limit:
+                raise _admin_error(400, f"{LOGI_FIELD_TH[k]}ยาวเกิน {limit} ตัวอักษร")
+            out[k] = v or None
+    if "status" in data and data.get("status") is not None:
+        st = str(data["status"]).strip()
+        st = {v: k for k, v in db.SHIPMENT_STATUS_TH.items()}.get(st, st)
+        if st not in db.SHIPMENT_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        out["status"] = st
+    if "show_pod_public" in data and data.get("show_pod_public") is not None:
+        out["show_pod_public"] = bool(data["show_pod_public"])
+    if "status_note" in data and data.get("status_note"):
+        out["status_note"] = str(data["status_note"]).strip()[:500]
+    return out
+
+
+def _logi_sig(secret: str, *parts: Any) -> str:
+    msg = "uo19-logistics:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def logistics_postback(secret: str, act: str, user_id: int, shipment_id: str, from_status: str = "",
+                       to_status: str = "", now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + LOGI_TTL_SECONDS
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp, "i": shipment_id}
+    if act == "lgn":
+        fields["f"] = from_status
+        fields["t"] = to_status
+    fields["s"] = _logi_sig(secret, act, int(user_id), exp, shipment_id, fields.get("f", ""), fields.get("t", ""))
+    return urlencode(fields)
+
+
+class LogisticsCreateRequest(BaseModel):
+    ref_no: str | None = Field(default=None, max_length=200)
+    project_name: str | None = Field(default=None, max_length=400)
+    customer_name: str | None = Field(default=None, max_length=400)
+    recipient_name: str | None = Field(default=None, max_length=400)
+    recipient_phone: str | None = Field(default=None, max_length=100)
+    delivery_address: str | None = Field(default=None, max_length=1000)
+    items_summary: str | None = Field(default=None, max_length=4000)
+    carrier_or_driver: str | None = Field(default=None, max_length=400)
+    tracking_no: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=2000)
+
+
+class LogisticsUpdateRequest(LogisticsCreateRequest):
+    status: str | None = Field(default=None, max_length=40)
+    show_pod_public: bool | None = None
+    status_note: str | None = Field(default=None, max_length=1000)
+
+
+class LogisticsPhotoRequest(BaseModel):
+    kind: str | None = Field(default=None, max_length=20)
+    data_base64: str | None = None
+    image_url: str | None = Field(default=None, max_length=2000)
+
+
+# ---------------------------- UO-19 LINE handlers
+async def _logi_allowed(user: dict[str, Any] | None) -> bool:
+    return await db.can_manage_logistics(user)
+
+
+async def _logi_buttons(sh: dict[str, Any], user: dict[str, Any], line_user_id: str | None,
+                        s: Settings) -> list[dict[str, Any]]:
+    if not line_user_id or not await _logi_allowed(user):
+        return []
+    sid = str(sh.get("shipment_id"))
+    status = sh.get("status") or "pending_pack"
+    secret = s.action_signing_secret
+    btns: list[dict[str, Any]] = []
+    nxt = db.SHIPMENT_NEXT_STATUS.get(status)
+    if nxt and status != "delivered":
+        label = "▶️ กลับมาจัดส่งต่อ" if status == "issue" else flex.LOGI_NEXT_TH.get(nxt, "▶️ ขั้นถัดไป")
+        btns.append({"type": "button", "style": "primary", "color": "#06C755", "height": "sm",
+                     "action": {"type": "postback", "label": label[:20],
+                                "data": logistics_postback(secret, "lgn", user["id"], sid, status, nxt),
+                                "displayText": f"{label} {sid}"}})
+    if status not in ("delivered", "issue"):
+        btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "postback", "label": "⚠️ ติดปัญหา/เลื่อนส่ง",
+                                "data": logistics_postback(secret, "lgn", user["id"], sid, status, "issue"),
+                                "displayText": f"ติดปัญหา {sid}"}})
+    btns.append({"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "message", "label": "📸 แนบรูปแพ็ก", "text": f"แนบรูปแพ็ก {sid}"}})
+    btns.append({"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "message", "label": "📷 แนบรูปส่งของ", "text": f"แนบรูปส่ง {sid}"}})
+    return btns
+
+
+def _logi_track_for_line(s: Settings, sh: dict[str, Any], allowed: bool) -> str | None:
+    if not allowed:
+        return None
+    url = _track_url(s, sh)
+    return url if url and url.startswith("https://") else None
+
+
+async def _logi_resolve(key: str) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
+    rows = await db.find_shipments_by_ref(key)
+    if not rows:
+        return None, []
+    exact = [r for r in rows if str(r.get("shipment_id", "")).upper() == key.strip().upper()]
+    if exact:
+        return exact[0], exact
+    return rows[0], rows
+
+
+async def logistics_list_messages(raw: str, user: dict[str, Any], line_user_id: str | None,
+                                  s: Settings) -> list[dict[str, Any]]:
+    rows, counts = await db.list_shipments()
+    active = [r for r in rows if r.get("status") != "delivered"][:9]
+    allowed = await _logi_allowed(user)
+    extras = []
+    for sh in active:
+        extras.append((await _logi_buttons(sh, user, line_user_id, s), _logi_track_for_line(s, sh, allowed)))
+    await _log(raw, user, line_user_id, None, "logi_list_view")
+    msg = flex.logistics_list_carousel(active, counts, extras, allowed)
+    head = (f"🚚 รายการแพ็ก/จัดส่งที่กำลังดำเนินการ {len(active)} รายการ"
+            + ("" if allowed else "\n(บัญชีนี้ดูได้อย่างเดียว ไม่มีสิทธิ์จัดการแพ็ก/จัดส่ง)"))
+    return [flex.text_message(head), msg]
+
+
+async def logistics_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings) -> list[dict[str, Any]]:
+    if not await _logi_allowed(user):
+        await _log(raw, user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    ref = str(cmd.ref_no or "").strip()
+    if len(ref) > 64 or not re.fullmatch(r"[^\s]{1,64}", ref):
+        return [flex.text_message("⚠️ เลขที่เอกสารไม่ถูกต้อง")]
+    fields: dict[str, Any] = {"ref_no": ref}
+    label = (cmd.note or "").strip()
+    if label:
+        fields["project_name"] = label[:200]
+    try:
+        info = await db.lookup_ref_for_shipment(ref)
+    except Exception:
+        info = {}
+    if info.get("found"):
+        fields["project_name"] = fields.get("project_name") or info.get("project_name")
+        fields["customer_name"] = info.get("customer_name")
+        fields["items_summary"] = info.get("items_summary")
+    state, created = await db.create_shipment(fields, user, source="line", line_user_id=line_user_id, dedupe_ref=True)
+    await _log(raw, user, line_user_id, None, "logi_created" if created else "logi_create_duplicate")
+    head = (f"✅ สร้างรายการจัดส่ง {state['shipment_id']} (รอแพ็ก) แล้ว" if created
+            else f"ℹ️ เอกสาร {ref} มีรายการจัดส่ง {state['shipment_id']} อยู่แล้ว จึงไม่สร้างซ้ำ")
+    btns = await _logi_buttons(state, user, line_user_id, s)
+    return [flex.logistics_shipment_card(state, btns, _logi_track_for_line(s, state, True), headline=head)]
+
+
+async def logistics_status_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings) -> list[dict[str, Any]]:
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    key = str(cmd.query or "").strip()
+    sh, rows = await _logi_resolve(key)
+    if not sh:
+        await _log(raw, user, line_user_id, None, "logi_not_found")
+        hint = ""
+        if await _logi_allowed(user):
+            hint = f"\nสร้างรายการใหม่ได้ด้วย:  สร้างส่ง {key}"
+        return [flex.text_message(f"ไม่พบรายการจัดส่งของ \"{key}\" 🔍" + hint)]
+    allowed = await _logi_allowed(user)
+    await _log(raw, user, line_user_id, None, "logi_status_view")
+    msgs = [flex.logistics_shipment_card(sh, await _logi_buttons(sh, user, line_user_id, s),
+                                         _logi_track_for_line(s, sh, allowed))]
+    if len(rows) > 1:
+        msgs.insert(0, flex.text_message(f"พบ {len(rows)} รายการของเอกสาร {key} แสดงรายการล่าสุด "
+                                         + ", ".join(str(r.get("shipment_id")) for r in rows[:5])))
+    return msgs
+
+
+async def logistics_photo_request_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                           s: Settings) -> list[dict[str, Any]]:
+    if not await _logi_allowed(user):
+        await _log(raw, user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทกับบอทครับ")]
+    kind = cmd.query if cmd.query in ("packing", "pod") else "packing"
+    sh, _rows = await _logi_resolve(str(cmd.ref_no or ""))
+    if not sh:
+        return [flex.text_message(f"ไม่พบรายการจัดส่งของ \"{cmd.ref_no}\" 🔍")]
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage จึงแนบรูปผ่าน LINE ไม่ได้ "
+                                  "(เพิ่มรูปจากลิงก์ได้ที่หน้าเว็บ /admin/logistics)")]
+    await db.start_pending_logistics_photo(int(user["id"]), line_user_id, str(sh["shipment_id"]), kind)
+    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ (POD)"
+    await _log(raw, user, line_user_id, None, "logi_photo_pending")
+    return [flex.text_message(f"📸 พร้อมรับ{label}สำหรับ {sh['shipment_id']} แล้วครับ — ส่งรูปมาได้เลยภายใน 10 นาที "
+                              "(ส่งได้หลายรูปต่อเนื่อง พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ)")]
+
+
+async def handle_logistics_image(pending: dict[str, Any], message: dict[str, Any], user: dict[str, Any],
+                                 line_user_id: str | None, s: Settings, line: Any) -> list[dict[str, Any]]:
+    from app.line_client import LineApiError, LineContentTooLarge
+
+    sid, kind = str(pending["shipment_id"]), str(pending["kind"])
+    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ"
+    if not await _logi_allowed(user):
+        await db.clear_pending_logistics_photo(int(user["id"]), line_user_id or "")
+        await _log("[image]", user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage จึงแนบรูปผ่าน LINE ไม่ได้")]
+    if line is None:
+        return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+    try:
+        data, _ctype = await line.get_message_content(str(message.get("id") or ""), max_bytes=s.max_upload_bytes)
+    except LineContentTooLarge:
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {s.max_upload_mb} MB กรุณาส่งรูปที่เล็กลง (ระบบยังรอ{label}สำหรับ {sid} อยู่)")]
+    except LineApiError:
+        return [flex.text_message("⚠️ ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ กรุณาส่งรูปใหม่อีกครั้ง")]
+    if storage.detect_image_type(data) is None:
+        return [flex.text_message(f"⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP (ระบบยังรอ{label}สำหรับ {sid} อยู่)")]
+    try:
+        url, path = await storage.upload_logistics_image(s, sid, kind, data)
+    except storage.StorageError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    try:
+        state = await db.add_shipment_photo(sid, kind, {"url": url, "path": path}, user, source="line",
+                                            line_user_id=line_user_id)
+    except db.ShipmentError as exc:
+        await storage.delete_logistics_image(s, path)
+        return [flex.text_message("⚠️ " + exc.message)]
+    await db.start_pending_logistics_photo(int(user["id"]), line_user_id or "", sid, kind)
+    await _log("[image]", user, line_user_id, None, "logi_photo_uploaded")
+    return [flex.logistics_photo_added_card(state, kind, url, await _logi_buttons(state, user, line_user_id, s))]
+
+
+async def handle_logistics_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                    line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "ปุ่มนี้ไม่ถูกต้อง กรุณาพิมพ์  สถานะส่ง <เลขเอกสาร>  ใหม่"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sid = (params.get("i") or [""])[0]
+    frm = (params.get("f") or [""])[0]
+    to = (params.get("t") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not sid:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _logi_sig(s.action_signing_secret, act, uid, exp, sid, frm, to)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message(f"⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาพิมพ์  สถานะส่ง {sid}  ใหม่")]
+    if not await _logi_allowed(user):
+        await _log("[postback] logistics denied", user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if act != "lgn" or to not in db.SHIPMENT_STATUSES or frm not in db.SHIPMENT_STATUSES:
+        return [flex.text_message(invalid)]
+    try:
+        state = await db.update_shipment(sid, {"status": to}, user, source="line", line_user_id=line_user_id,
+                                         expected_status=frm)
+    except db.ShipmentError as exc:
+        sh = await db.get_shipment(sid)
+        msgs = [flex.text_message("⚠️ " + exc.message)]
+        if sh:
+            msgs.append(flex.logistics_shipment_card(sh, await _logi_buttons(sh, user, line_user_id, s),
+                                                     _logi_track_for_line(s, sh, True)))
+        return msgs
+    await _log(f"[postback] logistics {sid} {frm}->{to}", user, line_user_id, None, "logi_status_changed")
+    head = f"✅ อัปเดต {sid} เป็น \"{db.SHIPMENT_STATUS_TH.get(to, to)}\" แล้ว"
+    return [flex.logistics_shipment_card(state, await _logi_buttons(state, user, line_user_id, s),
+                                         _logi_track_for_line(s, state, True), headline=head)]
+
+
+async def _logistics_session_user(request: Request) -> dict[str, Any]:
+    token = request.cookies.get(ADMIN_COOKIE)
+    if not token or len(token) > 256:
+        raise _admin_error(401, "กรุณาเข้าสู่ระบบ")
+    user = await db.get_web_session_user(hash_token(token))
+    if user is None:
+        raise _admin_error(401, "เซสชันหมดอายุหรือถูกยกเลิก กรุณาเข้าสู่ระบบใหม่")
+    return dict(user)
+
+
+async def _logistics_me(request: Request) -> tuple[dict[str, Any], bool]:
+    user = await _logistics_session_user(request)
+    allowed = await db.can_manage_logistics(user)
+    user["canManageLogistics"] = allowed
+    return user, user["role"] == "admin"
+
+
+async def require_logistics(request: Request) -> dict[str, Any]:
+    user, _is_admin = await _logistics_me(request)
+    if not user["canManageLogistics"]:
+        raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
+    return user
 
 
 # UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined

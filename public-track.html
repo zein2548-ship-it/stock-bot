@@ -1,0 +1,138 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="robots" content="noindex, nofollow" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ติดตามสถานะการจัดส่ง</title>
+  <style>
+    :root { --green: #06c755; --green-dark: #05a847; --dark: #1f2937; --muted: #6b7280; --bg: #f3f4f6; --border: #e5e7eb; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); }
+    main { max-width: 560px; margin: 0 auto; padding: 16px; }
+    header.hero { background: var(--green); color: #fff; padding: 18px 16px; text-align: center; }
+    header.hero h1 { margin: 0; font-size: 20px; }
+    .card { background: #fff; border: 1px solid var(--border); border-radius: 16px; padding: 16px; margin-bottom: 12px; }
+    .sid { font-weight: 800; font-size: 17px; word-break: break-all; }
+    .muted { color: var(--muted); font-size: 13px; }
+    .badge { display: inline-block; padding: 6px 14px; border-radius: 999px; font-size: 15px; font-weight: 800; margin-top: 8px; }
+    .st-pending_pack { background: #f3f4f6; color: #374151; }
+    .st-packing { background: #fef3c7; color: #92400e; }
+    .st-ready_to_ship { background: #dbeafe; color: #1e40af; }
+    .st-in_transit { background: #ede9fe; color: #5b21b6; }
+    .st-delivered { background: #dcfce7; color: #166534; }
+    .st-issue { background: #fee2e2; color: #991b1b; }
+    .steps { display: flex; justify-content: space-between; margin: 18px 0 6px; position: relative; }
+    .steps::before { content: ""; position: absolute; top: 13px; left: 8%; right: 8%; height: 3px; background: var(--border); }
+    .step { flex: 1 1 0; text-align: center; position: relative; font-size: 11px; color: var(--muted); }
+    .dot { width: 28px; height: 28px; border-radius: 50%; background: #fff; border: 3px solid var(--border); margin: 0 auto 6px; display: flex; align-items: center; justify-content: center; font-size: 13px; font-weight: 800; color: #fff; }
+    .step.done .dot { background: var(--green); border-color: var(--green); }
+    .step.current .dot { border-color: var(--green-dark); background: #fff; color: var(--green-dark); }
+    .step.done, .step.current { color: var(--dark); font-weight: 700; }
+    .issue-box { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; border-radius: 12px; padding: 10px 12px; margin-top: 12px; font-weight: 700; font-size: 14px; }
+    .kv { font-size: 14px; margin-top: 6px; word-break: break-word; }
+    .kv .k { color: var(--muted); }
+    h2 { font-size: 16px; margin: 0 0 8px; }
+    ul.timeline { list-style: none; padding: 0; margin: 0; }
+    ul.timeline li { border-left: 3px solid #bbf7d0; padding: 2px 0 12px 12px; font-size: 14px; }
+    ul.timeline li .t { display: block; color: var(--muted); font-size: 12px; }
+    .photos { display: grid; grid-template-columns: repeat(auto-fill, minmax(120px, 1fr)); gap: 8px; }
+    .photos a img { width: 100%; height: 120px; object-fit: cover; border-radius: 10px; border: 1px solid var(--border); display: block; }
+    .notfound { text-align: center; padding: 40px 16px; }
+    .notfound .icon { font-size: 44px; }
+    footer { text-align: center; color: var(--muted); font-size: 12px; padding: 12px; }
+  </style>
+</head>
+<body>
+  <header class="hero"><h1>🚚 ติดตามสถานะการจัดส่ง</h1></header>
+  <main>
+    <div id="loading" class="card muted" style="text-align:center">กำลังโหลดข้อมูล...</div>
+
+    <section id="notFound" class="card notfound" hidden>
+      <div class="icon">🔍</div>
+      <h2>ไม่พบลิงก์ติดตามพัสดุ หรือลิงก์หมดอายุแล้ว</h2>
+      <p class="muted">กรุณาตรวจสอบลิงก์อีกครั้ง หรือติดต่อผู้ขาย/เจ้าหน้าที่ที่ส่งลิงก์ให้ท่าน</p>
+    </section>
+
+    <section id="detail" hidden>
+      <div class="card">
+        <div class="sid" id="sid"></div>
+        <div class="muted" id="ref"></div>
+        <div><span id="statusBadge" class="badge"></span></div>
+        <div id="steps" class="steps"></div>
+        <div id="issueBox" class="issue-box" hidden>⚠️ การจัดส่งติดปัญหาหรือมีการเลื่อนส่ง กรุณาติดต่อเจ้าหน้าที่</div>
+        <div id="carrier" class="kv"></div>
+        <div id="tracking" class="kv"></div>
+        <div class="muted" id="updated" style="margin-top:8px"></div>
+      </div>
+      <div class="card">
+        <h2>🕒 ประวัติสถานะ</h2>
+        <ul id="timeline" class="timeline"></ul>
+      </div>
+      <div class="card" id="podCard" hidden>
+        <h2>📬 รูปหลักฐานการส่งของ</h2>
+        <div id="podPhotos" class="photos"></div>
+      </div>
+    </section>
+  </main>
+  <footer>เวลาแสดงเป็นเวลาประเทศไทย (UTC+7)</footer>
+
+  <script>
+    (function () {
+      "use strict";
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function notFound() { $("loading").hidden = true; $("detail").hidden = true; $("notFound").hidden = false; }
+      function kv(id, k, v) { var d = $(id); while (d.firstChild) d.removeChild(d.firstChild); if (!v) { d.hidden = true; return; } d.hidden = false; d.appendChild(el("span", "k", k + ": ")); d.appendChild(document.createTextNode(v)); }
+
+      function render(sh) {
+        $("sid").textContent = "รหัสการจัดส่ง " + (sh.shipment_id || "-");
+        $("ref").textContent = sh.ref_no ? "เลขที่เอกสาร " + sh.ref_no : "";
+        var b = $("statusBadge"); b.textContent = sh.status_label || sh.status; b.className = "badge st-" + sh.status;
+        var steps = $("steps"); while (steps.firstChild) steps.removeChild(steps.firstChild);
+        var idx = typeof sh.step_index === "number" ? sh.step_index : -1;
+        (sh.steps || []).forEach(function (s, i) {
+          var cls = "step";
+          if (!sh.issue && idx >= 0) { if (i < idx || (i === idx && sh.status === "delivered")) cls += " done"; else if (i === idx) cls += " current"; }
+          var d = el("div", cls);
+          var dot = el("div", "dot", (!sh.issue && i < idx) || sh.status === "delivered" && i <= idx ? "✓" : String(i + 1));
+          d.appendChild(dot); d.appendChild(el("div", "", s.label));
+          steps.appendChild(d);
+        });
+        $("issueBox").hidden = !sh.issue;
+        kv("carrier", "ผู้ขนส่ง/คนขับ", sh.carrier_or_driver);
+        kv("tracking", "ทะเบียนรถ/เลขพัสดุ", sh.tracking_no);
+        $("updated").textContent = "อัปเดตล่าสุด " + (sh.updated_at_display || "-");
+        var ul = $("timeline"); while (ul.firstChild) ul.removeChild(ul.firstChild);
+        (sh.timeline || []).forEach(function (t) {
+          var li = el("li"); li.appendChild(el("strong", "", t.label || "")); li.appendChild(el("span", "t", t.at_display || "")); ul.appendChild(li);
+        });
+        var photos = sh.show_pod_public ? (sh.pod_photos || []) : [];
+        var box = $("podPhotos"); while (box.firstChild) box.removeChild(box.firstChild);
+        photos.forEach(function (u) {
+          if (!/^https:\/\//i.test(u)) return;
+          var a = el("a"); a.href = u; a.target = "_blank"; a.rel = "noopener noreferrer";
+          var img = el("img"); img.src = u; img.alt = "รูปหลักฐานการส่งของ"; img.loading = "lazy";
+          a.appendChild(img); box.appendChild(a);
+        });
+        $("podCard").hidden = !(sh.show_pod_public && box.childNodes.length);
+        $("loading").hidden = true; $("notFound").hidden = true; $("detail").hidden = false;
+      }
+
+      (async function boot() {
+        var m = /^\/track\/([^\/?#]+)/.exec(location.pathname);
+        if (!m) { notFound(); return; }
+        try {
+          var res = await fetch("/api/public/track/" + encodeURIComponent(decodeURIComponent(m[1])), { cache: "no-store", credentials: "omit" });
+          if (!res.ok) { notFound(); return; }
+          var d = await res.json();
+          if (!d || !d.ok || !d.shipment) { notFound(); return; }
+          render(d.shipment);
+        } catch (e) { notFound(); }
+      })();
+    })();
+  </script>
+</body>
+</html>

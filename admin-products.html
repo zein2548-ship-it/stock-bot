@@ -179,6 +179,7 @@
         <a href="/admin/users" id="navUsers" hidden>👥 ผู้ใช้</a>
         <a href="/admin/warehouses">🏬 คลังสินค้า</a>
         <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics">🚚 จัดส่ง</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
     </nav>
@@ -462,6 +463,7 @@
         if ($("navStock")) $("navStock").hidden = !isAdmin;
         if ($("navUsers")) $("navUsers").hidden = !isAdmin;
         document.querySelectorAll('a[href="/admin/warehouses"], a[href="/admin/audit"]').forEach(function (a) { a.hidden = !isAdmin; });
+        document.querySelectorAll('a[href="/admin/logistics"]').forEach(function (a) { a.hidden = state.canLogistics === false; });
       }
       function handleApiError(err, bannerId) {
         if (err.status === 401 && state.me) {
@@ -942,6 +944,8 @@
           var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
           var meData = await api("/api/admin/me");
           state.me = Object.assign({}, meData.user, { canEditProducts: meData.canEditProducts, canDeleteProducts: meData.canDeleteProducts });
+          state.canLogistics = meData.canManageLogistics !== false;
+          if (meData.canEditProducts === false && meData.canDeleteProducts === false && meData.canManageLogistics) { location.replace("/admin/logistics"); return; }
           state.storageEnabled = !!meData.storageUploadEnabled;
           $("loginPassword").value = "";
           showDash();
@@ -1065,7 +1069,12 @@
         try {
           var data = await api("/api/admin/me");
           state.me = Object.assign({}, data.user, { canEditProducts: data.canEditProducts, canDeleteProducts: data.canDeleteProducts });
+          state.canLogistics = data.canManageLogistics !== false;
           state.storageEnabled = !!data.storageUploadEnabled;
+          // UO-19: logistics-only accounts (no product permission) go to the logistics page
+          if (data.canEditProducts === false && data.canDeleteProducts === false) {
+            if (data.canManageLogistics) { location.replace("/admin/logistics"); return; }
+          }
           showDash();
           applyPerms();
           await loadCategories();
