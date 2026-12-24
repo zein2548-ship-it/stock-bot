@@ -413,7 +413,7 @@
 
       function warehouseText(u) {
         if (u.role === "admin") return "ทุกคลัง (อัตโนมัติ)";
-        if (u.role !== "warehouse") return "-";
+        if (u.role !== "warehouse" && u.role !== "sales") return "-";
         var codes = u.warehouse_codes || [];
         if (!codes.length) return "ยังไม่ได้กำหนดคลัง";
         return codes.map(function (c) {
@@ -600,11 +600,11 @@
 
       function syncRoleUi() {
         var role = $("fRole").value;
-        $("whField").hidden = role !== "warehouse";
+        $("whField").hidden = role !== "warehouse" && role !== "sales";
         var hints = {
           admin: "ผู้ดูแลระบบตัดสต็อกได้ครบทุกคลัง และเข้าหน้าจัดการผู้ใช้นี้ได้",
           warehouse: "พนักงานคลังตัดสต็อกได้เฉพาะคลังที่เลือกด้านล่าง",
-          sales: "ฝ่ายขายเช็กสต็อกได้อย่างเดียว ตัดสต็อกไม่ได้",
+          sales: "ฝ่ายขายเห็นสต็อก จอง/ปลดจอง และตัดสต็อกได้เฉพาะคลังที่เลือก (รับเข้า ปรับยอด และโอนคลังไม่ได้)",
           viewer: "ผู้ดูข้อมูลเช็กสต็อกได้อย่างเดียว ตัดสต็อกไม่ได้"
         };
         $("roleHint").textContent = hints[role] || "";
@@ -736,7 +736,7 @@
         var fullName = $("fFullName").value.trim();
         var email = $("fEmail").value.trim();
         var role = $("fRole").value;
-        var codes = role === "warehouse" ? selectedWarehouses() : [];
+        var codes = (role === "warehouse" || role === "sales") ? selectedWarehouses() : [];
         if (!fullName) { showBanner("userFormError", "กรุณากรอกชื่อ-สกุล"); return; }
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showBanner("userFormError", "รูปแบบอีเมลไม่ถูกต้อง"); return; }
         var body = { full_name: fullName, email: email || null, role: role, warehouse_codes: codes };

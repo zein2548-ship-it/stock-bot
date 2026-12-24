@@ -45,7 +45,16 @@ from app.security import (
 log = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).parent / "static"
 
-DEDUCT_ROLES = ("admin", "warehouse")
+DEDUCT_ROLES = ("admin", "warehouse", "sales")
+SALES_NO_WAREHOUSE_MSG = "ยังไม่ได้กำหนดคลังให้บัญชีนี้ กรุณาให้ผู้ดูแลระบบกำหนดคลังที่หน้า /admin/users"
+
+
+async def _sales_warehouse_scope(user: dict[str, Any]) -> tuple[set[int] | None, set[str] | None]:
+    """For role == 'sales', returns (allowed_ids, allowed_codes) from live DB; for other roles returns (None, None)."""
+    if user.get("role") != "sales":
+        return None, None
+    whs = await db.list_user_assigned_warehouses(int(user["id"]))
+    return {int(w["id"]) for w in whs}, {str(w["code"]).upper() for w in whs}
 
 
 # ------------------------------------------------------------------ simple login rate limit
@@ -568,7 +577,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  limit: int = 500) -> JSONResponse:
         s: Settings = request.app.state.settings
         _cat_user = await require_product_editor(request)
-        rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
+        _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
+        if _wh_ids is not None:
+            rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit,
+                                                warehouse_ids=sorted(_wh_ids))
+        else:
+            rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
         counts = await db.count_products_admin()
         items = [_catalog_item(p) for p in rows]
         _show_cost = await db.can_view_cost(_cat_user)
@@ -582,7 +596,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_catalog_get(product_id: int, request: Request) -> JSONResponse:
         _cat_user = await require_product_editor(request)
         request.state.uo22_user = _cat_user
-        product = await db.get_product_admin(product_id)
+        _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
+        if _wh_ids is not None:
+            product = await db.get_product_admin(product_id, warehouse_ids=sorted(_wh_ids))
+        else:
+            product = await db.get_product_admin(product_id)
         if not product:
             raise _admin_error(404, "ไม่พบสินค้านี้")
         if await db.can_view_cost(_cat_user):
@@ -906,7 +924,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def _scan_permissions(user: dict[str, Any]) -> dict[str, Any]:
         role = user.get("role")
         perms = await _product_perms(user)
-        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role == "warehouse" else {}
+        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role in ("warehouse", "sales") else {}
         warehouses = []
         for w in await db.list_warehouses():
             if role == "admin":
@@ -915,13 +933,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 wf = flags.get(w["code"], {})
                 f = {"can_receive": bool(wf.get("can_receive")), "can_deduct": bool(wf.get("can_deduct")),
                      "can_transfer": bool(wf.get("can_deduct") or wf.get("can_transfer"))}
+            elif role == "sales":
+                wf = flags.get(w["code"])
+                if not wf:
+                    continue
+                f = {"can_receive": False, "can_deduct": bool(wf.get("can_deduct")), "can_transfer": False}
             else:
                 f = {"can_receive": False, "can_deduct": False, "can_transfer": False}
             warehouses.append({"code": w["code"], "name": w["name"], **f})
         stock_role = role in ("admin", "warehouse")
         return {
             "canReceive": stock_role and any(w["can_receive"] for w in warehouses),
-            "canDeduct": stock_role and any(w["can_deduct"] for w in warehouses),
+            "canDeduct": role in ("admin", "warehouse", "sales") and any(w["can_deduct"] for w in warehouses),
             "canAdjust": role == "admin",
             "canTransfer": stock_role and any(w["can_transfer"] for w in warehouses),
             "canEditProducts": bool(perms["can_edit_products"]),
@@ -981,8 +1004,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                 status_code=404, headers={"Cache-Control": "no-store"})
         pid = int(product["id"])
         stock = await db.get_stock_by_warehouse(pid)
-        totals = await db.product_stock_totals(pid) or {}
-        total_available = int(totals.get("total_available") or 0)
+        wh_ids, _ = await _sales_warehouse_scope(user)
+        if wh_ids is not None:
+            stock = [r for r in stock if int(r["warehouse_id"]) in wh_ids]
+            total_available = sum(int(r["available_qty"]) for r in stock)
+        else:
+            totals = await db.product_stock_totals(pid) or {}
+            total_available = int(totals.get("total_available") or 0)
         total_on_hand = sum(int(r["on_hand_qty"]) for r in stock)
         total_reserved = sum(int(r["reserved_qty"]) for r in stock)
         min_level = int(product.get("min_stock_level") or 0)
@@ -1065,7 +1093,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "already_done": bool(result.get("already_done")), "idempotency_key": key}
         alerts = await low_stock_after_change(None, sku, push=not result.get("already_done"))
         body["lowStockAlerts"] = [_alert_public(a) for a in alerts]
-        return await _scan_attach_product(JSONResponse(body, headers={"Cache-Control": "no-store"}), sku)
+        return await _scan_attach_product(JSONResponse(body, headers={"Cache-Control": "no-store"}), sku, user=me)
 
     @app.post("/api/scan/stock/transfer")
     async def scan_stock_transfer(payload: ScanTransferRequest, request: Request,
@@ -1762,7 +1790,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/uo21/lookup")
     async def uo21_lookup(request: Request, code: str = "", warehouse: str = "") -> JSONResponse:
-        await _uo21_user(request)
+        user = await _uo21_user(request)
         q = (code or "").strip()
         if not q:
             raise _admin_error(400, "กรุณาระบุบาร์โค้ดหรือรหัสสินค้า (SKU)")
@@ -1775,6 +1803,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 {"sku": c["sku"], "name": c["name"]} for c in cands]}, status_code=404,
                 headers={"Cache-Control": "no-store"})
         stock = await db.get_stock_by_warehouse(int(product["id"]))
+        wh_ids, _ = await _sales_warehouse_scope(user)
+        if wh_ids is not None:
+            stock = [r for r in stock if int(r["warehouse_id"]) in wh_ids]
         wh = (warehouse or "").strip().upper()
         here = next((r for r in stock if str(r["code"]).upper() == wh), None) if wh else None
         return JSONResponse({"ok": True, "found": True, "matchedBy": matched_by, "product": {
@@ -2635,7 +2666,10 @@ async def _stock_menu_allowed(action: str, user: dict[str, Any], stock: list[dic
     role = user["role"]
     if action == "adjust":
         return list(stock) if role == "admin" else []
-    if role not in ("admin", "warehouse"):
+    if action == "in":
+        if role not in ("admin", "warehouse"):
+            return []
+    elif role not in ("admin", "warehouse", "sales"):
         return []
     if role == "admin":
         return list(stock)
@@ -2717,8 +2751,10 @@ async def handle_stock_menu_postback(act: str, params: dict[str, list[str]], use
         await _log("[postback] stock menu forbidden", user, line_user_id, pid, "stock_menu_forbidden")
         if action == "adjust":
             return [flex.text_message("การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")]
-        if user["role"] not in ("admin", "warehouse"):
+        if action == "in" and user["role"] not in ("admin", "warehouse"):
             return [flex.text_message(f"บัญชีของคุณไม่มีสิทธิ์{label} (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)")]
+        if action == "out" and user["role"] not in ("admin", "warehouse", "sales"):
+            return [flex.text_message(f"บัญชีของคุณไม่มีสิทธิ์{label} (สำหรับผู้ดูแลระบบ พนักงานคลัง และฝ่ายขายเท่านั้น)")]
         return [flex.text_message(f"คุณไม่มีสิทธิ์{label}ในคลังใดเลย")]
 
     if act == "sm":
@@ -3094,7 +3130,7 @@ async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_u
                                 s: Settings) -> list[dict[str, Any]]:
     if user["role"] not in DEDUCT_ROLES:
         await _log(raw, user, line_user_id, None, "deduct_forbidden")
-        return [flex.text_message("บัญชีของคุณไม่มีสิทธิ์ตัดสต็อก (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)")]
+        return [flex.text_message("บัญชีของคุณไม่มีสิทธิ์ตัดสต็อก (สำหรับผู้ดูแลระบบ พนักงานคลัง และฝ่ายขายเท่านั้น)")]
     if cmd.error:
         await _log(raw, user, line_user_id, None, "deduct_bad_format")
         return [flex.text_message("⚠️ " + cmd.error)]
@@ -3510,10 +3546,10 @@ async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, st
     role = user["role"]
     if role == "admin":
         return None, "ทุกคลัง", None
-    if role == "warehouse":
+    if role in ("warehouse", "sales"):
         whs = await db.list_user_assigned_warehouses(user["id"])
         if not whs:
-            return [], "", REPORT_NO_WAREHOUSE_MSG
+            return [], "", (SALES_NO_WAREHOUSE_MSG if role == "sales" else REPORT_NO_WAREHOUSE_MSG)
         return ([int(w["id"]) for w in whs],
                 ", ".join(str(w.get("name") or w.get("code")) for w in whs), None)
     return [], "", REPORT_DENIED_MSG
@@ -3522,10 +3558,17 @@ async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, st
 async def product_check_messages(product: dict[str, Any], user: dict[str, Any], line_user_id: str | None,
                                  s: Settings) -> list[dict[str, Any]]:
     """Stock-check card (with menu + history/menu buttons) followed by a photo carousel when >1 photo."""
+    wh_ids, wh_codes = await _sales_warehouse_scope(user)
+    if wh_ids is not None and not wh_ids:
+        return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
     stock = await db.get_stock_by_warehouse(product["id"])
+    if wh_ids is not None:
+        stock = [r for r in stock
+                 if (r.get("warehouse_id") is not None and int(r["warehouse_id"]) in wh_ids)
+                 or (wh_codes is not None and str(r.get("code") or "").upper() in wh_codes)]
     menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
     extra: list[tuple[str, Any]] = []
-    if line_user_id and user["role"] in ("admin", "warehouse"):
+    if line_user_id and user["role"] in ("admin", "warehouse", "sales"):
         extra.append(("📋 ประวัติเข้า-ออก",
                       report_postback(s.action_signing_secret, user["id"], int(product["id"]))))
     extra.append(("☰ เมนู", {"type": "message", "text": "เมนู"}))
@@ -3547,7 +3590,8 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
             manage.append(("🗑️ ลบสินค้า", product_action_postback(s.action_signing_secret, "pda", user["id"], int(product["id"]))))
     messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra,
                                         manage_buttons=manage,
-                                        incoming_note=await _incoming_note(int(product["id"]), stock))]
+                                        incoming_note=await _incoming_note(int(product["id"]), stock,
+                                                                           allowed_wh_ids=wh_ids))]
     carousel = flex.product_image_carousel(
         product, images, delete_actions=await _delete_actions(product, images, user, line_user_id, s))
     if carousel:
@@ -3656,7 +3700,7 @@ async def handle_report_postback(params: dict[str, list[str]], user: dict[str, A
 
 async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     role = user["role"]
-    assigned = await db.list_user_assigned_warehouses(user["id"]) if role == "warehouse" else []
+    assigned = await db.list_user_assigned_warehouses(user["id"]) if role in ("warehouse", "sales") else []
     can_recv = [w for w in assigned if w.get("can_receive")]
     can_ded = [w for w in assigned if w.get("can_deduct")]
 
@@ -3724,16 +3768,24 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             cannot.append("ดูรายงานเข้า-ออก (ยังไม่ได้รับมอบหมายคลัง)")
         cannot += ["จัดการผู้ใช้", "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
     elif role == "sales":
-        scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน"
+        scope = f"เฉพาะคลังที่ได้รับมอบหมาย: {names(assigned)}" if assigned else "ยังไม่ได้รับมอบหมายคลัง (แจ้งผู้ดูแลระบบกำหนดที่ /admin/users)"
+        if can_ded:
+            can.append(f"ตัดสต็อก ({names(can_ded)}): พิมพ์  ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]  หรือกดปุ่ม ✂️ ตัดสต็อก ในการ์ดสินค้า")
+        if assigned:
+            can.append("รายงานเข้า-ออก (เฉพาะคลังที่ได้รับมอบหมาย): พิมพ์  รายงาน  หรือ  รายงาน <SKU>")
+            can.append("สินค้าใกล้หมด (เฉพาะคลังที่ได้รับมอบหมาย): พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด)")
         can += [
-            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
             "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
-            "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
+            "หน้าเว็บ: /admin/products (สินค้า & รูป), /admin/quote (ใบเสนอราคา), /admin/ar (ลูกหนี้)",
         ]
-        cannot = ["รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ", "โอนย้ายระหว่างคลัง", "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
-                  "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
+        cannot = ["รับเข้าสต็อก", "ปรับยอดคงเหลือ", "โอนย้ายระหว่างคลัง"]
+        if assigned:
+            cannot.append("ดูสต็อกหรือทำรายการในคลังที่ไม่ได้รับมอบหมาย")
+        else:
+            cannot.append("เช็กสต็อก / ตัดสต็อก / ดูรายงาน (ยังไม่ได้รับมอบหมายคลัง)")
+        cannot += ["จัดการผู้ใช้", "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
     else:
         scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน (ดูอย่างเดียว)"
         can.append("สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)")
@@ -3780,7 +3832,7 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     spec_line = "แชร์สเปก/ใบเสนอราคาให้ลูกค้า: พิมพ์  สเปก <SKU>  หรือ  แชร์ <SKU>  (หรือกดปุ่ม 📤 แชร์สเปก ในการ์ดสินค้า)"
     if await _can_reserve_any(user):
         scope_note = ""
-        if role == "warehouse":
+        if role in ("warehouse", "sales"):
             scope_note = " (เฉพาะคลังที่ได้รับมอบหมาย)"
         can.append("จองสต็อกโครงการ" + scope_note + ": พิมพ์  จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]  หรือกดปุ่ม 📌 จองสต็อก ในการ์ดสินค้า")
         can.append("ปลดจองสต็อก" + scope_note + ": พิมพ์  ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT>  หรือกดปุ่ม 🔓 ปลดจอง")
@@ -3809,7 +3861,7 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
-    if role == "admin" or (role == "warehouse" and assigned):
+    if role == "admin" or (role in ("warehouse", "sales") and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
     if quote_caps(user)["canView"]:
@@ -4711,10 +4763,14 @@ async def handle_transfer_postback(act: str, params: dict[str, list[str]], user:
 
 
 async def low_stock_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
-    items = await db.list_low_stock(limit=100)
+    wh_ids, _ = await _sales_warehouse_scope(user)
+    if wh_ids is not None and not wh_ids:
+        return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
+    items = await db.list_low_stock(limit=100, warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
     if not items:
         return [flex.low_stock_carousel([])]
-    msgs = [flex.text_message(f"⚠️ พบสินค้าใกล้หมด {len(items)} รายการ (พร้อมขายรวมทุกคลัง ≤ จุดแจ้งเตือนสต็อกต่ำ)"
+    scope_txt = "พร้อมขายในคลังที่ได้รับมอบหมาย" if wh_ids is not None else "พร้อมขายรวมทุกคลัง"
+    msgs = [flex.text_message(f"⚠️ พบสินค้าใกล้หมด {len(items)} รายการ ({scope_txt} ≤ จุดแจ้งเตือนสต็อกต่ำ)"
                               + (" · แสดง 12 รายการแรก" if len(items) > 12 else ""))]
     msgs.append(flex.low_stock_carousel(items, total=len(items)))
     return msgs
@@ -5364,15 +5420,20 @@ def _scan_ref(prefix: str) -> str:
     return f"SCAN-{prefix}-" + now.strftime("%y%m%d-%H%M%S") + "-" + new_idempotency_key()[:4].upper()
 
 
-async def _scan_attach_product(resp: JSONResponse, sku: str) -> JSONResponse:
+async def _scan_attach_product(resp: JSONResponse, sku: str, user: dict[str, Any] | None = None) -> JSONResponse:
     """Add fresh per-warehouse balances to a successful scan mutation response (never fails the request)."""
     try:
         body = json.loads(resp.body)
         product = await db.get_product_by_sku(sku)
         if product:
             stock = await db.get_stock_by_warehouse(int(product["id"]))
-            totals = await db.product_stock_totals(int(product["id"])) or {}
-            total_available = int(totals.get("total_available") or 0)
+            wh_ids, _ = await _sales_warehouse_scope(user) if user else (None, None)
+            if wh_ids is not None:
+                stock = [r for r in stock if int(r["warehouse_id"]) in wh_ids]
+                total_available = sum(int(r["available_qty"]) for r in stock)
+            else:
+                totals = await db.product_stock_totals(int(product["id"])) or {}
+                total_available = int(totals.get("total_available") or 0)
             min_level = int(product.get("min_stock_level") or 0)
             body["stock"] = {
                 "total_on_hand": sum(int(r["on_hand_qty"]) for r in stock),
@@ -5628,6 +5689,9 @@ async def handle_reserve_postback(act: str, params: dict[str, list[str]], user: 
         it = next((x for x in items if int(x["id"]) == rid), None)
         if not it:
             return [flex.text_message(f"รายการจอง #{rid} ถูกปลดจอง/ปิดไปแล้ว")]
+        codes = await db.reservable_warehouse_codes(int(user["id"]), user["role"])
+        if codes is not None and it["warehouse_code"] not in codes:
+            return [flex.text_message(f"คุณไม่ได้รับมอบหมายให้ดูแล{it['warehouse_name']} ({it['warehouse_code']}) จึงจอง/ปลดจองสต็อกในคลังนี้ไม่ได้")]
         product = await db.get_product_by_id_active(int(it["product_id"])) or {
             "id": it["product_id"], "sku": it["sku"], "name": it["product_name"], "unit": it["unit"]}
         wh = {"code": it["warehouse_code"], "name": it["warehouse_name"]}
@@ -5695,7 +5759,10 @@ async def spec_messages(sku: str, raw: str, user: dict[str, Any], line_user_id: 
     if not product:
         await _log(raw, user, line_user_id, None, "spec_not_found")
         return [flex.text_message(f'ไม่พบรหัสสินค้า "{sku}"')]
-    totals = await db.product_stock_totals(int(product["id"])) or {}
+    wh_ids, _ = await _sales_warehouse_scope(user)
+    totals = await db.product_stock_totals(
+        int(product["id"]), warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None)
+    ) or {}
     avail = int(totals.get("total_available") or 0)
     await _log(raw, user, line_user_id, int(product["id"]), "spec_share")
     return [flex.spec_share_card(product, avail), flex.text_message(flex.spec_quote_text(product, avail))]
@@ -5717,11 +5784,12 @@ def _bkk_day_bounds(date_str: str | None) -> tuple[Any, Any, str]:
     return start, start + timedelta(days=1), d.isoformat()
 
 
-async def build_daily_summary(date_str: str | None = None) -> dict[str, Any]:
+async def build_daily_summary(date_str: str | None = None,
+                              warehouse_ids: list[int] | None = None) -> dict[str, Any]:
     from datetime import date
 
     start, end, iso = _bkk_day_bounds(date_str)
-    raw = await db.daily_summary_data(start, end)
+    raw = await db.daily_summary_data(start, end, warehouse_ids=warehouse_ids)
     t = raw["totals"]
     movements = {k: {"count": 0, "qty": 0} for k in ("IN", "OUT", "ADJUST", "TRANSFER", "RESERVE", "RELEASE")}
     for m in raw["moves"]:
@@ -5750,7 +5818,10 @@ async def summary_messages(raw: str, user: dict[str, Any], line_user_id: str | N
     if user["role"] == "viewer":
         await _log(raw, user, line_user_id, None, "summary_forbidden")
         return [flex.text_message("บัญชีผู้ดูข้อมูลไม่มีสิทธิ์ดูสรุปสต็อกประจำวัน")]
-    data = await build_daily_summary(None)
+    wh_ids, _ = await _sales_warehouse_scope(user)
+    if wh_ids is not None and not wh_ids:
+        return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
+    data = await build_daily_summary(None, warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
     url = (s.public_base_url or "").rstrip("/") + "/admin/stock"
     await _log(raw, user, line_user_id, None, "summary_view")
     return [flex.daily_summary_card(data, url if user["role"] == "admin" else None)]
@@ -7004,7 +7075,7 @@ async def rma_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_use
     wh = "WH-01"
     try:
         assigned = await db.list_user_assigned_warehouses(int(user["id"]))
-        if user.get("role") == "warehouse" and assigned:
+        if user.get("role") in ("warehouse", "sales") and assigned:
             wh = assigned[0]["code"]
     except Exception:
         pass
@@ -7359,10 +7430,13 @@ async def _attach_incoming_eta(items: list[dict[str, Any]]) -> None:
         it["incoming_eta_display"] = _fmt_eta_th(e) if e else None
 
 
-async def _incoming_note(product_id: int, stock: list[dict[str, Any]]) -> str | None:
+async def _incoming_note(product_id: int, stock: list[dict[str, Any]],
+                         allowed_wh_ids: set[int] | None = None) -> str | None:
     try:
         total_in = sum(int(r.get("incoming_qty") or 0) for r in stock)
         etas = await db.incoming_eta_for_product(product_id)
+        if allowed_wh_ids is not None:
+            etas = {wid: e for wid, e in etas.items() if int(wid) in allowed_wh_ids}
     except Exception:
         return None
     if total_in <= 0 and not etas:
@@ -7569,6 +7643,16 @@ def _register_uo22(app: FastAPI) -> None:
             raise _admin_error(400, "สถานะไม่ถูกต้อง")
         cc = await db.can_view_cost(user)
         rows, counts = await db.list_pos(status, (q or "")[:100])
+        _, wh_codes = await _sales_warehouse_scope(user)
+        if wh_codes is not None:
+            rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
+            counts = {k: 0 for k in counts}
+            for r in rows:
+                st_k = str(r.get("status") or "")
+                if st_k in counts:
+                    counts[st_k] += 1
+            if "all" in counts:
+                counts["all"] = len(rows)
         return JSONResponse({"ok": True, "items": [_po_item_out(r, cc, detail=False) for r in rows[:500]],
                              "counts": counts, "caps": po_caps(user, cc), "canViewCost": cc,
                              "statuses": db.PO_STATUS_TH}, headers={"Cache-Control": "no-store"})
@@ -7590,6 +7674,9 @@ def _register_uo22(app: FastAPI) -> None:
         user = await _uo22_session_user(request)
         cc = await db.can_view_cost(user)
         rows, _c = await db.list_pos(status, (q or "")[:100])
+        _, wh_codes = await _sales_warehouse_scope(user)
+        if wh_codes is not None:
+            rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
         headers = ["เลขที่ใบสั่งซื้อ", "สถานะ", "ซัพพลายเออร์", "คลัง", "วันที่คาดว่าจะได้รับ", "SKU", "ชื่อสินค้า",
                    "จำนวนสั่ง", "รับแล้ว", "คงเหลือรับ", "หน่วย"]
         if cc:
@@ -7698,12 +7785,17 @@ def _register_uo22(app: FastAPI) -> None:
 # ---------------------------- UO-22 LINE
 async def po_list_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                            s: Settings) -> list[dict[str, Any]]:
+    _, wh_codes = await _sales_warehouse_scope(user)
+    if wh_codes is not None and not wh_codes:
+        return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
     cc = await db.can_view_cost(user)
     if getattr(cmd, "query", ""):
         po = await db.get_po(cmd.query)
         rows = [po] if po else []
     else:
         rows, _c = await db.list_pos("incoming")
+    if wh_codes is not None:
+        rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
     await _log(raw, user, line_user_id, None, "po_list_view")
     if not rows:
         return [flex.text_message("🛒 ยังไม่มีใบสั่งซื้อที่สั่งซื้อแล้ว/รับบางส่วน (ของกำลังเข้า)\n"
@@ -8400,8 +8492,10 @@ def _register_uo24(app: FastAPI) -> None:
 
     @app.get("/api/admin/quote/catalog")
     async def quote_catalog(request: Request, search: str | None = None, limit: int = 30) -> JSONResponse:
-        await _quote_user(request)
-        items = await quotes.quote_catalog(search, limit)
+        user = await _quote_user(request)
+        wh_ids, _ = await _sales_warehouse_scope(user)
+        items = await quotes.quote_catalog(search, limit,
+                                           warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
         return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/quote/customers")

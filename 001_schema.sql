@@ -247,7 +247,7 @@ BEGIN
         RETURN QUERY SELECT FALSE, 'ไม่พบบัญชีผู้ใช้หรือบัญชีถูกระงับ'::TEXT, NULL::INT, NULL::INT, FALSE;
         RETURN;
     END IF;
-    IF v_role NOT IN ('admin', 'warehouse') THEN
+    IF v_role NOT IN ('admin', 'warehouse', 'sales') THEN
         RETURN QUERY SELECT FALSE, 'บัญชีนี้ไม่มีสิทธิ์ตัดสต็อก'::TEXT, NULL::INT, NULL::INT, FALSE;
         RETURN;
     END IF;

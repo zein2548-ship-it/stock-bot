@@ -564,23 +564,37 @@ async def list_quotes(status: str | None = None, q: str | None = None) -> list[d
     return rows
 
 
-async def quote_catalog(search: str | None, limit: int = 30) -> list[dict[str, Any]]:
+async def quote_catalog(search: str | None, limit: int = 30,
+                        warehouse_ids: list[int] | None = None) -> list[dict[str, Any]]:
     s = (search or "").strip()[:100]
     like = "%" + s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+    params: dict[str, Any] = {"q": s, "like": like, "limit": max(1, min(int(limit or 30), 100))}
+    if warehouse_ids is None:
+        avail_sql = (
+            "COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id "
+            "WHERE i.product_id = p.id AND w.is_active), 0) AS available_qty"
+        )
+    elif not warehouse_ids:
+        avail_sql = "0 AS available_qty"
+    else:
+        params["wh_ids"] = list(warehouse_ids)
+        avail_sql = (
+            "COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id "
+            "WHERE i.product_id = p.id AND w.is_active AND i.warehouse_id = ANY(%(wh_ids)s)), 0) AS available_qty"
+        )
     rows = await db.fetch_all(
-        """
+        f"""
         SELECT p.id, p.sku, p.name, p.brand, p.unit, p.sale_price,
                (SELECT COALESCE(pi.image_url, pi.thumbnail_url) FROM product_images pi WHERE pi.product_id = p.id
                 ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS image_url,
-               COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
-                         WHERE i.product_id = p.id AND w.is_active), 0) AS available_qty
+               {avail_sql}
         FROM products p
         WHERE p.is_active AND (%(q)s = '' OR p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\'
               OR COALESCE(p.brand, '') ILIKE %(like)s ESCAPE '\\' OR p.barcode = %(q)s
               OR COALESCE(p.search_keywords, '') ILIKE %(like)s ESCAPE '\\')
         ORDER BY p.sku ASC LIMIT %(limit)s
         """,
-        {"q": s, "like": like, "limit": max(1, min(int(limit or 30), 100))},
+        params,
     )
     return [{"id": r["id"], "sku": r["sku"], "name": r["name"], "brand": r.get("brand"),
              "unit": r.get("unit") or "ชิ้น", "sale_price": float(r.get("sale_price") or 0),

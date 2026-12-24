@@ -255,13 +255,119 @@ async def deduct_stock(
     note: str | None = None,
     idempotency_key: str | None = None,
 ) -> dict[str, Any]:
-    """Call the atomic PL/pgSQL function deduct_stock(...)."""
-    row = await fetch_one(
-        "SELECT * FROM deduct_stock(%s, %s, %s, %s, %s, %s, %s)",
-        (user_id, sku, warehouse_code, qty, ref_no, note, idempotency_key),
-    )
-    return row or {"success": False, "message": "ไม่สามารถตัดสต็อกได้", "on_hand_after": None,
-                   "available_after": None, "already_done": False}
+    """Atomically deduct stock (OUT) with row locking, idempotency, and per-warehouse can_deduct check.
+
+    Implemented in Python transaction so live databases do not require a PL/pgSQL migration when
+    enabling sales stock-out.
+    """
+    from psycopg.errors import UniqueViolation
+
+    def _fail(msg: str, on_hand: int | None = None, avail: int | None = None,
+              already_done: bool = False) -> dict[str, Any]:
+        return {"success": False, "message": msg, "on_hand_after": on_hand,
+                "available_after": avail, "already_done": already_done}
+
+    try:
+        qty_i = int(qty)
+    except (TypeError, ValueError):
+        return _fail("จำนวนต้องมากกว่า 0")
+    if qty_i <= 0:
+        return _fail("จำนวนต้องมากกว่า 0")
+
+    sku_clean = str(sku or "").strip()
+    wh_clean = str(warehouse_code or "").strip()
+    ref_clean = (str(ref_no).strip() if ref_no is not None else "") or None
+    note_clean = (str(note).strip() if note is not None else "") or None
+    key_clean = (str(idempotency_key).strip() if idempotency_key is not None else "") or None
+
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    "SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,)
+                )
+                u = await cur.fetchone()
+                if not u:
+                    return _fail("ไม่พบบัญชีผู้ใช้หรือบัญชีถูกระงับ")
+                role = u["role"]
+                if role not in ("admin", "warehouse", "sales"):
+                    return _fail("บัญชีนี้ไม่มีสิทธิ์ตัดสต็อก")
+
+                cur = await conn.execute(
+                    "SELECT id FROM products WHERE upper(sku) = upper(%s) AND is_active = TRUE",
+                    (sku_clean,),
+                )
+                prod = await cur.fetchone()
+                if not prod:
+                    return _fail(f"ไม่พบรหัสสินค้า {sku}")
+                product_id = int(prod["id"])
+
+                cur = await conn.execute(
+                    "SELECT id FROM warehouses WHERE upper(code) = upper(%s) AND is_active = TRUE",
+                    (wh_clean,),
+                )
+                wh = await cur.fetchone()
+                if not wh:
+                    return _fail(f"ไม่พบรหัสคลัง {warehouse_code}")
+                warehouse_id = int(wh["id"])
+
+                if role != "admin":
+                    cur = await conn.execute(
+                        "SELECT can_deduct FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
+                        (user_id, warehouse_id),
+                    )
+                    perm = await cur.fetchone()
+                    if not perm or not perm["can_deduct"]:
+                        return _fail(f"คุณไม่มีสิทธิ์ตัดสต็อกคลัง {warehouse_code}")
+
+                cur = await conn.execute(
+                    "SELECT on_hand_qty, reserved_qty FROM inventory "
+                    "WHERE product_id = %s AND warehouse_id = %s FOR UPDATE",
+                    (product_id, warehouse_id),
+                )
+                inv = await cur.fetchone()
+                if not inv:
+                    return _fail(f"ยังไม่มีรายการสต็อกสินค้านี้ในคลัง {warehouse_code}")
+                on_hand = int(inv["on_hand_qty"])
+                reserved = int(inv["reserved_qty"])
+
+                if key_clean:
+                    cur = await conn.execute(
+                        "SELECT product_id, warehouse_id FROM stock_movements WHERE idempotency_key = %s",
+                        (key_clean,),
+                    )
+                    prev = await cur.fetchone()
+                    if prev:
+                        if int(prev["product_id"]) == product_id and int(prev["warehouse_id"]) == warehouse_id:
+                            return {"success": True, "message": "รายการนี้ถูกตัดสต็อกไปแล้วก่อนหน้านี้",
+                                    "on_hand_after": on_hand, "available_after": on_hand - reserved,
+                                    "already_done": True}
+                        return _fail("รหัสกันซ้ำนี้ถูกใช้กับรายการอื่นแล้ว", already_done=True)
+
+                avail = on_hand - reserved
+                if avail < qty_i:
+                    return _fail(f"สต็อกพร้อมขายไม่พอ (เหลือ {avail})", on_hand=on_hand, avail=avail)
+
+                await conn.execute(
+                    "UPDATE inventory SET on_hand_qty = on_hand_qty - %s, updated_at = NOW() "
+                    "WHERE product_id = %s AND warehouse_id = %s",
+                    (qty_i, product_id, warehouse_id),
+                )
+                await conn.execute(
+                    """
+                    INSERT INTO stock_movements (
+                        product_id, warehouse_id, movement_type, qty_change,
+                        ref_no, note, created_by, idempotency_key
+                    ) VALUES (%s, %s, 'OUT', %s, %s, %s, %s, %s)
+                    """,
+                    (product_id, warehouse_id, -qty_i, ref_clean, note_clean, user_id, key_clean),
+                )
+                after = on_hand - qty_i
+                return {"success": True, "message": "ตัดสต็อกเรียบร้อย",
+                        "on_hand_after": after, "available_after": after - reserved,
+                        "already_done": False}
+    except UniqueViolation:
+        return _fail("รายการนี้กำลังถูกประมวลผลหรือถูกตัดไปแล้ว", already_done=True)
 
 
 # ------------------------------------------------------------------ logs
@@ -346,18 +452,20 @@ async def _warehouse_ids_for_codes(conn: Any, codes: list[str]) -> list[int]:
 
 
 async def _replace_user_warehouses(conn: Any, user_id: int, role: str, codes: list[str]) -> None:
-    """Warehouse rows apply only to the 'warehouse' role; other roles get all rows cleared."""
+    """Warehouse rows apply to 'warehouse' (deduct+receive) and 'sales' (deduct only); other roles get cleared."""
     await conn.execute("DELETE FROM user_warehouses WHERE user_id = %s", (user_id,))
-    if role != "warehouse":
+    if role not in ("warehouse", "sales"):
         return
+    can_receive = (role == "warehouse")
     for wid in await _warehouse_ids_for_codes(conn, codes):
         await conn.execute(
             """
-            INSERT INTO user_warehouses (user_id, warehouse_id, can_deduct, can_receive)
-            VALUES (%s, %s, TRUE, TRUE)
-            ON CONFLICT (user_id, warehouse_id) DO UPDATE SET can_deduct = TRUE, can_receive = TRUE
+            INSERT INTO user_warehouses (user_id, warehouse_id, can_deduct, can_receive, can_transfer)
+            VALUES (%s, %s, TRUE, %s, FALSE)
+            ON CONFLICT (user_id, warehouse_id)
+            DO UPDATE SET can_deduct = TRUE, can_receive = EXCLUDED.can_receive, can_transfer = FALSE
             """,
-            (user_id, wid),
+            (user_id, wid, can_receive),
         )
 
 
@@ -381,7 +489,7 @@ async def create_user(
 
     username = username.strip()
     email = (email or "").strip() or None
-    codes = _clean_codes(warehouse_codes) if role == "warehouse" else []
+    codes = _clean_codes(warehouse_codes) if role in ("warehouse", "sales") else []
     try:
         async with _get_pool().connection() as conn:
             async with conn.transaction():
@@ -396,7 +504,7 @@ async def create_user(
                     )
                     if await cur.fetchone():
                         raise AdminUserError("duplicate_email", "อีเมลนี้มีผู้ใช้อื่นใช้แล้ว")
-                if role == "warehouse":
+                if role in ("warehouse", "sales"):
                     await _warehouse_ids_for_codes(conn, codes)  # validate before insert
                 cur = await conn.execute(
                     """
@@ -425,7 +533,7 @@ async def update_user(
     from psycopg.errors import UniqueViolation
 
     email = (email or "").strip() or None
-    codes = _clean_codes(warehouse_codes) if role == "warehouse" else []
+    codes = _clean_codes(warehouse_codes) if role in ("warehouse", "sales") else []
     try:
         async with _get_pool().connection() as conn:
             async with conn.transaction():
@@ -438,7 +546,7 @@ async def update_user(
                     )
                     if await cur.fetchone():
                         raise AdminUserError("duplicate_email", "อีเมลนี้มีผู้ใช้อื่นใช้แล้ว")
-                if role == "warehouse":
+                if role in ("warehouse", "sales"):
                     await _warehouse_ids_for_codes(conn, codes)
                 await conn.execute(
                     "UPDATE users SET full_name = %s, email = %s, role = %s, updated_at = NOW() WHERE id = %s",
@@ -938,14 +1046,31 @@ LEFT JOIN categories c ON c.id = p.category_id
 """
 
 
+def _product_admin_select(warehouse_ids: list[int] | None = None) -> str:
+    if warehouse_ids is None:
+        return _PRODUCT_ADMIN_SELECT
+    if not warehouse_ids:
+        return _PRODUCT_ADMIN_SELECT.replace(
+            "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand",
+            "0 AS total_on_hand",
+        )
+    return _PRODUCT_ADMIN_SELECT.replace(
+        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand",
+        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id AND i.warehouse_id = ANY(%(wh_ids)s)), 0) AS total_on_hand",
+    )
+
+
 async def list_products_admin(
     search: str | None = None,
     category_id: int | None = None,
     missing_image: bool = False,
     include_inactive: bool = True,
     limit: int = 200,
+    warehouse_ids: list[int] | None = None,
 ) -> list[dict[str, Any]]:
     params: dict[str, Any] = {"limit": _clamp_limit(limit, default=200, maximum=2000)}
+    if warehouse_ids:
+        params["wh_ids"] = list(warehouse_ids)
     conds = ["TRUE"]
     if not include_inactive:
         conds.append("p.is_active")
@@ -962,7 +1087,7 @@ async def list_products_admin(
     if missing_image:
         conds.append("NOT EXISTS (SELECT 1 FROM product_images pi WHERE pi.product_id = p.id)")
     return await fetch_all(
-        _PRODUCT_ADMIN_SELECT + f" WHERE {' AND '.join(conds)} ORDER BY p.updated_at DESC, p.sku ASC LIMIT %(limit)s",
+        _product_admin_select(warehouse_ids) + f" WHERE {' AND '.join(conds)} ORDER BY p.updated_at DESC, p.sku ASC LIMIT %(limit)s",
         params,
     )
 
@@ -980,8 +1105,14 @@ async def count_products_admin() -> dict[str, int]:
     return {k: int(v or 0) for k, v in (row or {}).items()}
 
 
-async def get_product_admin(product_id: int) -> dict[str, Any] | None:
-    product = await fetch_one(_PRODUCT_ADMIN_SELECT + " WHERE p.id = %s", (product_id,))
+async def get_product_admin(product_id: int, warehouse_ids: list[int] | None = None) -> dict[str, Any] | None:
+    if warehouse_ids is None:
+        product = await fetch_one(_PRODUCT_ADMIN_SELECT + " WHERE p.id = %s", (product_id,))
+    else:
+        params: dict[str, Any] = {"pid": product_id}
+        if warehouse_ids:
+            params["wh_ids"] = list(warehouse_ids)
+        product = await fetch_one(_product_admin_select(warehouse_ids) + " WHERE p.id = %(pid)s", params)
     if not product:
         return None
     product["images"] = await fetch_all(
@@ -2142,7 +2273,26 @@ async def transfer_stock(
 
 
 # ------------------------------------------------------------------ low stock
-async def product_stock_totals(product_id: int) -> dict[str, Any] | None:
+async def product_stock_totals(product_id: int, warehouse_ids: list[int] | None = None) -> dict[str, Any] | None:
+    if warehouse_ids is not None and not warehouse_ids:
+        return await fetch_one(
+            "SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level, "
+            "0 AS total_available, 0 AS total_on_hand FROM products p WHERE p.id = %s",
+            (product_id,),
+        )
+    if warehouse_ids is not None:
+        wh_list = list(warehouse_ids)
+        return await fetch_one(
+            """
+            SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
+                   COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
+                             WHERE i.product_id = p.id AND w.is_active AND i.warehouse_id = ANY(%s)), 0) AS total_available,
+                   COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
+                             WHERE i.product_id = p.id AND w.is_active AND i.warehouse_id = ANY(%s)), 0) AS total_on_hand
+            FROM products p WHERE p.id = %s
+            """,
+            (wh_list, wh_list, product_id),
+        )
     row = await fetch_one(
         """
         SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
@@ -2157,25 +2307,32 @@ async def product_stock_totals(product_id: int) -> dict[str, Any] | None:
     return row
 
 
-async def list_low_stock(search: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
-    """Active products with min_stock_level > 0 whose total available (active warehouses) <= min_stock_level."""
+async def list_low_stock(search: str | None = None, limit: int = 200,
+                         warehouse_ids: list[int] | None = None) -> list[dict[str, Any]]:
+    """Active products with min_stock_level > 0 whose total available (in scope) <= min_stock_level."""
+    if warehouse_ids is not None and not warehouse_ids:
+        return []
     params: dict[str, Any] = {"limit": _clamp_limit(limit, default=200, maximum=1000)}
     cond = ""
     if search and search.strip():
         cond = " AND (p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\')"
         params["like"] = _like_pattern(search.strip())
+    wh_cond = "w.is_active"
+    if warehouse_ids is not None:
+        wh_cond = "w.is_active AND i.warehouse_id = ANY(%(wh_ids)s)"
+        params["wh_ids"] = list(warehouse_ids)
     rows = await fetch_all(
         f"""
         SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
-               COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0) AS total_available,
-               COALESCE(SUM(CASE WHEN w.is_active THEN i.on_hand_qty ELSE 0 END), 0) AS total_on_hand
+               COALESCE(SUM(CASE WHEN {wh_cond} THEN i.available_qty ELSE 0 END), 0) AS total_available,
+               COALESCE(SUM(CASE WHEN {wh_cond} THEN i.on_hand_qty ELSE 0 END), 0) AS total_on_hand
         FROM products p
         LEFT JOIN inventory i ON i.product_id = p.id
         LEFT JOIN warehouses w ON w.id = i.warehouse_id
         WHERE p.is_active AND p.min_stock_level > 0 {cond}
         GROUP BY p.id
-        HAVING COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0) <= p.min_stock_level
-        ORDER BY (COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0)::numeric
+        HAVING COALESCE(SUM(CASE WHEN {wh_cond} THEN i.available_qty ELSE 0 END), 0) <= p.min_stock_level
+        ORDER BY (COALESCE(SUM(CASE WHEN {wh_cond} THEN i.available_qty ELSE 0 END), 0)::numeric
                   / p.min_stock_level), p.sku
         LIMIT %(limit)s
         """,
@@ -2184,16 +2341,28 @@ async def list_low_stock(search: str | None = None, limit: int = 200) -> list[di
     if not rows:
         return []
     ids = [int(r["id"]) for r in rows]
-    br = await fetch_all(
-        """
-        SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
-               COALESCE(i.available_qty, 0) AS available_qty
-        FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
-        WHERE w.is_active AND i.product_id IS NOT NULL
-        ORDER BY w.code
-        """,
-        (ids,),
-    )
+    if warehouse_ids is not None:
+        br = await fetch_all(
+            """
+            SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
+                   COALESCE(i.available_qty, 0) AS available_qty
+            FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
+            WHERE w.is_active AND i.product_id IS NOT NULL AND w.id = ANY(%s)
+            ORDER BY w.code
+            """,
+            (ids, list(warehouse_ids)),
+        )
+    else:
+        br = await fetch_all(
+            """
+            SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
+                   COALESCE(i.available_qty, 0) AS available_qty
+            FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
+            WHERE w.is_active AND i.product_id IS NOT NULL
+            ORDER BY w.code
+            """,
+            (ids,),
+        )
     by_p: dict[int, list[dict[str, Any]]] = {}
     for b in br:
         by_p.setdefault(int(b["product_id"]), []).append(
@@ -2493,8 +2662,7 @@ def decode_reservation_label(label: Any, ref_no: Any = None) -> tuple[str, str]:
 
 
 async def _reserve_permission(conn: Any, user_id: int, warehouse_id: int, wh_label: str) -> str | None:
-    """admin: always. sales: always (all warehouses). warehouse: must be assigned to the warehouse
-    (can_deduct / can_transfer / can_receive). viewer: never."""
+    """admin: always. warehouse/sales: must be assigned to the warehouse. viewer: never."""
     cur = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,))
     u = await cur.fetchone()
     if not u:
@@ -2502,7 +2670,7 @@ async def _reserve_permission(conn: Any, user_id: int, warehouse_id: int, wh_lab
     role = u["role"]
     if role not in RESERVE_ROLES:
         return RESERVE_FORBIDDEN_MSG
-    if role == "warehouse":
+    if role in ("warehouse", "sales"):
         cur = await conn.execute(
             "SELECT can_deduct, can_receive, can_transfer FROM user_warehouses "
             "WHERE user_id = %s AND warehouse_id = %s", (user_id, warehouse_id))
@@ -2528,7 +2696,7 @@ async def reserve_permission_error(user_id: int, warehouse_code: str | None = No
             return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
         if u["role"] not in RESERVE_ROLES:
             return RESERVE_FORBIDDEN_MSG
-        if u["role"] == "warehouse":
+        if u["role"] in ("warehouse", "sales"):
             cur = await conn.execute("SELECT 1 FROM user_warehouses WHERE user_id = %s AND "
                                      "(can_deduct OR can_transfer OR can_receive) LIMIT 1", (user_id,))
             if not await cur.fetchone():
@@ -2538,9 +2706,9 @@ async def reserve_permission_error(user_id: int, warehouse_code: str | None = No
 
 async def reservable_warehouse_codes(user_id: int, role: str) -> list[str] | None:
     """None = all warehouses; otherwise the list of assigned warehouse codes."""
-    if role in ("admin", "sales"):
+    if role == "admin":
         return None
-    if role != "warehouse":
+    if role not in ("warehouse", "sales"):
         return []
     rows = await fetch_all(
         "SELECT w.code FROM user_warehouses uw JOIN warehouses w ON w.id = uw.warehouse_id "
@@ -3010,38 +3178,80 @@ async def export_movement_rows(date_from: Any = None, date_to: Any = None, sku: 
     )
 
 
-async def daily_summary_data(start: Any, end: Any) -> dict[str, Any]:
+async def daily_summary_data(start: Any, end: Any,
+                             warehouse_ids: list[int] | None = None) -> dict[str, Any]:
     """Raw figures for the daily summary between start (inclusive) and end (exclusive)."""
-    totals = await fetch_one(
-        """
-        SELECT (SELECT count(*) FROM products WHERE is_active) AS total_skus,
-               COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
-               COALESCE(SUM(i.available_qty), 0) AS available
-        FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
-        JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
-        """
-    ) or {}
-    moves = await fetch_all(
-        """
-        SELECT m.movement_type, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
-        FROM stock_movements m WHERE m.created_at >= %s AND m.created_at < %s
-        GROUP BY m.movement_type
-        """,
-        (start, end),
-    )
-    top = await fetch_all(
-        """
-        SELECT p.sku, p.name, p.unit, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
-        FROM stock_movements m JOIN products p ON p.id = m.product_id
-        WHERE m.created_at >= %s AND m.created_at < %s
-        GROUP BY p.id, p.sku, p.name, p.unit
-        ORDER BY qty DESC, n DESC, p.sku LIMIT 5
-        """,
-        (start, end),
-    )
-    low = await list_low_stock(limit=1000)
-    active = await fetch_one(
-        "SELECT count(*) AS n, COALESCE(SUM(qty), 0) AS qty FROM reservations WHERE status = 'ACTIVE'") or {}
+    if warehouse_ids is not None and not warehouse_ids:
+        return {"totals": {"total_skus": 0, "on_hand": 0, "reserved": 0, "available": 0},
+                "moves": [], "top": [], "low": [], "active_reservations": {"n": 0, "qty": 0}}
+    if warehouse_ids is None:
+        totals = await fetch_one(
+            """
+            SELECT (SELECT count(*) FROM products WHERE is_active) AS total_skus,
+                   COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
+                   COALESCE(SUM(i.available_qty), 0) AS available
+            FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
+            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
+            """
+        ) or {}
+        moves = await fetch_all(
+            """
+            SELECT m.movement_type, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+            FROM stock_movements m WHERE m.created_at >= %s AND m.created_at < %s
+            GROUP BY m.movement_type
+            """,
+            (start, end),
+        )
+        top = await fetch_all(
+            """
+            SELECT p.sku, p.name, p.unit, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+            FROM stock_movements m JOIN products p ON p.id = m.product_id
+            WHERE m.created_at >= %s AND m.created_at < %s
+            GROUP BY p.id, p.sku, p.name, p.unit
+            ORDER BY qty DESC, n DESC, p.sku LIMIT 5
+            """,
+            (start, end),
+        )
+        low = await list_low_stock(limit=1000)
+        active = await fetch_one(
+            "SELECT count(*) AS n, COALESCE(SUM(qty), 0) AS qty FROM reservations WHERE status = 'ACTIVE'") or {}
+    else:
+        wh_list = list(warehouse_ids)
+        totals = await fetch_one(
+            """
+            SELECT (SELECT count(*) FROM products WHERE is_active) AS total_skus,
+                   COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
+                   COALESCE(SUM(i.available_qty), 0) AS available
+            FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
+            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
+            WHERE i.warehouse_id = ANY(%s)
+            """,
+            (wh_list,),
+        ) or {}
+        moves = await fetch_all(
+            """
+            SELECT m.movement_type, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+            FROM stock_movements m WHERE m.created_at >= %s AND m.created_at < %s AND m.warehouse_id = ANY(%s)
+            GROUP BY m.movement_type
+            """,
+            (start, end, wh_list),
+        )
+        top = await fetch_all(
+            """
+            SELECT p.sku, p.name, p.unit, count(*) AS n, COALESCE(SUM(abs(m.qty_change)), 0) AS qty
+            FROM stock_movements m JOIN products p ON p.id = m.product_id
+            WHERE m.created_at >= %s AND m.created_at < %s AND m.warehouse_id = ANY(%s)
+            GROUP BY p.id, p.sku, p.name, p.unit
+            ORDER BY qty DESC, n DESC, p.sku LIMIT 5
+            """,
+            (start, end, wh_list),
+        )
+        low = await list_low_stock(limit=1000, warehouse_ids=wh_list)
+        active = await fetch_one(
+            "SELECT count(*) AS n, COALESCE(SUM(qty), 0) AS qty FROM reservations "
+            "WHERE status = 'ACTIVE' AND warehouse_id = ANY(%s)",
+            (wh_list,),
+        ) or {}
     return {"totals": totals, "moves": moves, "top": top, "low": low, "active_reservations": active}
 
 
