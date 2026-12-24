@@ -142,6 +142,11 @@ def parse_message(text: str | None) -> Command:
     if _u21 is not None:
         return _u21
 
+    # UO-26: Personal expense reimbursement & Special Menu (checked before OCR/search).
+    _u26 = _parse_uo26(cleaned, low)
+    if _u26 is not None:
+        return _u26
+
     # UO-20: OCR / accounting / guide commands (checked before search).
     _oc = _parse_ocr(cleaned, low)
     if _oc is not None:
@@ -755,3 +760,94 @@ def _parse_uo22(cleaned: str, low: str) -> Command | None:
 # ------------------------------------------------------------------ UO-23: AR aging
 QUOTE_WORDS = {"ใบเสนอราคา", "เสนอราคา", "quote", "quotes", "quotation", "ใบเสนอราคาล่าสุด"}
 AR_WORDS = {"บิลค้างชำระ", "ลูกหนี้", "ar", "บิลเกินกำหนด", "อายุหนี้", "บิลค้าง", "ar aging"}
+
+
+# ------------------------------------------------------------------ UO-26: Personal expense reimbursement & Special Menu
+EXPENSE_MENU_WORDS = {
+    "เมนูพิเศษ", "เมนูค่าใช้จ่าย", "เมนูส่วนตัว", "เมนูเบิก", "ค่าใช้จ่ายส่วนตัว", "special menu",
+}
+EXPENSE_START_WORDS = {
+    "เบิกค่าใช้จ่าย", "เบิก", "สแกนเบิก", "ส่งใบเสร็จเบิก", "เบิกค่าน้ำมัน",
+    "สแกนใบเสร็จเบิก", "บันทึกค่าใช้จ่าย", "เบิกเงิน",
+}
+EXPENSE_LIST_WORDS = {
+    "รายการเบิก", "เบิกของฉัน", "ประวัติเบิก", "ค่าใช้จ่ายของฉัน", "รายการค่าใช้จ่าย",
+}
+EXPENSE_ADMIN_PREFIXES = ("สรุปเบิกรายคน", "สรุปเบิกทั้งหมด", "สรุปเบิกทุกคน")
+EXPENSE_CAT_PREFIXES = (
+    "สรุปเบิกแยกหมวด", "สรุปแยกหมวด", "แยกหมวด", "ค่าใช้จ่ายแยกหมวด",
+)
+EXPENSE_SUMMARY_PREFIXES = (
+    "สรุปเบิก", "เบิกวันนี้", "เบิกเดือนนี้", "เบิกปีนี้",
+    "ค่าใช้จ่ายวันนี้", "ค่าใช้จ่ายเดือนนี้", "ค่าใช้จ่ายปีนี้",
+)
+
+
+def _norm_be_year(y: int) -> int:
+    return y - 543 if y >= 2400 else y
+
+
+def _parse_expense_period(rest: str) -> str:
+    """Parse period specifier into 'today' | 'month' | 'year' | 'month:YYYY-MM' | 'year:YYYY'."""
+    s = re.sub(r"\s+", " ", (rest or "").strip().lower())
+    if not s:
+        return "month"
+    if "วันนี้" in s or s == "today":
+        return "today"
+    if "เดือนนี้" in s or s == "month":
+        return "month"
+    if "ปีนี้" in s or s == "year":
+        return "year"
+    # YYYY-MM or YYYY/MM (with BE support e.g. 2569-12)
+    m = re.fullmatch(r"(\d{4})[-/](\d{1,2})", s)
+    if m:
+        y, mo = _norm_be_year(int(m.group(1))), int(m.group(2))
+        if 1 <= mo <= 12 and 2000 <= y <= 2100:
+            return f"month:{y:04d}-{mo:02d}"
+    # MM/YYYY or MM-YYYY (with BE support e.g. 12/2569)
+    m = re.fullmatch(r"(\d{1,2})[-/](\d{4})", s)
+    if m:
+        mo, y = int(m.group(1)), _norm_be_year(int(m.group(2)))
+        if 1 <= mo <= 12 and 2000 <= y <= 2100:
+            return f"month:{y:04d}-{mo:02d}"
+    # YYYY (with BE support e.g. 2569 -> 2026)
+    m = re.fullmatch(r"(\d{4})", s)
+    if m:
+        y = _norm_be_year(int(m.group(1)))
+        if 2000 <= y <= 2100:
+            return f"year:{y:04d}"
+    return "month"
+
+
+def _parse_uo26(cleaned: str, low: str) -> Command | None:
+    compact = re.sub(r"\s+", " ", low).strip()
+    if compact in EXPENSE_MENU_WORDS:
+        return Command("expense_menu")
+    if compact in EXPENSE_START_WORDS:
+        return Command("expense_start")
+    if compact in EXPENSE_LIST_WORDS:
+        return Command("expense_list")
+
+    # Admin per-user summaries: สรุปเบิกรายคน [วันนี้|เดือนนี้|ปีนี้|MM/YYYY|YYYY-MM|YYYY]
+    for pref in EXPENSE_ADMIN_PREFIXES:
+        if compact == pref or compact.startswith(pref):
+            rest = compact[len(pref):].strip()
+            return Command("expense_admin_summary", query=_parse_expense_period(rest))
+
+    # Category-focused personal summaries: สรุปเบิกแยกหมวด / สรุปแยกหมวด / แยกหมวด
+    for pref in EXPENSE_CAT_PREFIXES:
+        if compact == pref or compact.startswith(pref):
+            rest = compact[len(pref):].strip()
+            return Command("expense_summary", query="cat|" + _parse_expense_period(rest))
+
+    # Personal summaries: สรุปเบิกวันนี้ / สรุปเบิกเดือนนี้ / สรุปเบิกปีนี้ / สรุปเบิก 12/2569 / สรุปเบิก 2569
+    if compact in ("เบิกวันนี้", "ค่าใช้จ่ายวันนี้"):
+        return Command("expense_summary", query="today")
+    if compact in ("เบิกเดือนนี้", "ค่าใช้จ่ายเดือนนี้"):
+        return Command("expense_summary", query="month")
+    if compact in ("เบิกปีนี้", "ค่าใช้จ่ายปีนี้"):
+        return Command("expense_summary", query="year")
+    if compact == "สรุปเบิก" or compact.startswith("สรุปเบิก"):
+        rest = compact[len("สรุปเบิก"):].strip()
+        return Command("expense_summary", query=_parse_expense_period(rest))
+    return None

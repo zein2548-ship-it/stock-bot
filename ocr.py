@@ -6,6 +6,7 @@ reach a real external API. API keys are only sent in request headers and are nev
 """
 from __future__ import annotations
 
+import asyncio
 import base64
 import json
 import logging
@@ -378,12 +379,130 @@ def _openai_text(body: dict[str, Any]) -> str | None:
         return None
 
 
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+OCR_RETRY_STATUSES = (503, 429)
+OCR_RETRY_DELAYS = (0.8, 1.6)
+
+
+async def _sleep(seconds: float) -> None:
+    await asyncio.sleep(seconds)
+
+
+# ------------------------------------------------------------------ UO-26: deterministic expense category classifier
+EXPENSE_CATEGORIES = ("fuel", "toll", "parking", "food", "lodging", "travel", "supplies", "other")
+EXPENSE_CATEGORY_TH = {
+    "fuel": "ค่าน้ำมัน",
+    "toll": "ค่าทางด่วน",
+    "parking": "ค่าจอดรถ",
+    "food": "ค่าอาหารและเครื่องดื่ม",
+    "lodging": "ค่าที่พัก",
+    "travel": "ค่าเดินทางอื่น ๆ",
+    "supplies": "ค่าอุปกรณ์/สำนักงาน",
+    "other": "ค่าใช้จ่ายอื่น ๆ",
+}
+EXPENSE_CATEGORY_EMOJI = {
+    "fuel": "⛽",
+    "toll": "🛣️",
+    "parking": "🅿️",
+    "food": "🍜",
+    "lodging": "🏨",
+    "travel": "🚕",
+    "supplies": "📎",
+    "other": "📦",
+}
+
+_EXPENSE_CATEGORY_RULES: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("fuel", (
+        "ptt", "ปตท", "bangchak", "บางจาก", "shell", "เชลล์", "esso", "เอสโซ่",
+        "caltex", "คาลเท็กซ์", "ptg", "susco", "ซัสโก้", "ดีเซล", "เบนซิน",
+        "แก๊สโซฮอล์", "แก๊สโซฮอล", "gasohol", "diesel", "e20", "e85", "fuel",
+        "petrol", "น้ำมัน", "ปั๊ม", "or station", "bcp",
+    )),
+    ("toll", (
+        "ทางด่วน", "easy pass", "easypass", "m-flow", "mflow", "exat",
+        "การทางพิเศษ", "tollway", "toll", "มอเตอร์เวย์", "motorway", "ด่านเก็บเงิน", "ด่าน",
+    )),
+    ("parking", (
+        "จอดรถ", "parking", "ค่าจอด", "ที่จอดรถ",
+    )),
+    ("lodging", (
+        "โรงแรม", "hotel", "resort", "รีสอร์ท", "ที่พัก", "ห้องพัก",
+        "booking.com", "booking", "agoda", "airbnb", "hostel",
+    )),
+    ("food", (
+        "อาหารและเครื่องดื่ม", "อาหาร", "เครื่องดื่ม", "ร้านอาหาร", "กาแฟ", "coffee",
+        "cafe", "คาเฟ่", "restaurant", "7-eleven", "เซเว่น", "amazon", "อเมซอน",
+        "starbucks", "สตาร์บัคส์", "kfc", "mcdonald", "bakery", "เบเกอรี่",
+        "ก๋วยเตี๋ยว", "ชาไข่มุก", "อาหารกลางวัน", "อาหารเย็น",
+    )),
+    ("travel", (
+        "taxi", "แท็กซี่", "grab", "แกร็บ", "bolt", "bts", "mrt",
+        "ตั๋วเครื่องบิน", "flight", "airline", "การบิน", "airasia", "nokair",
+        "รถไฟ", "ค่าเดินทาง", "ค่าโดยสาร",
+    )),
+    ("supplies", (
+        "อุปกรณ์", "เครื่องเขียน", "กระดาษ", "หมึก", "officemate", "ออฟฟิศเมท",
+        "homepro", "โฮมโปร", "ไทวัสดุ", "thaiwatsadu", "ไบร์ท", "stationery",
+        "office", "สำนักงาน", "printer", "ปริ้นเตอร์", "ปากกา", "แฟ้ม",
+    )),
+)
+
+
+def _kw_in_text(hay: str, kw: str) -> bool:
+    if kw.isascii() and kw.isalnum() and len(kw) <= 4:
+        return re.search(rf"(?<![a-z0-9]){re.escape(kw)}(?![a-z0-9])", hay) is not None
+    return kw in hay
+
+
+def classify_expense_category(extracted: dict[str, Any] | None) -> str:
+    """Deterministically map OCR extracted receipt fields to an expense category."""
+    if not isinstance(extracted, dict):
+        return "other"
+    parts: list[str] = [
+        str(extracted.get("party_name") or ""),
+        str(extracted.get("merchant") or ""),
+        str(extracted.get("description") or ""),
+        str(extracted.get("note") or ""),
+        str(extracted.get("ref_no") or ""),
+    ]
+    for it in (extracted.get("line_items") or []):
+        if isinstance(it, dict):
+            parts.append(str(it.get("description") or ""))
+            parts.append(str(it.get("raw_code") or ""))
+    hay = " ".join(p for p in parts if p).lower()
+    if not hay.strip():
+        return "other"
+    for cat, keywords in _EXPENSE_CATEGORY_RULES:
+        for kw in keywords:
+            if _kw_in_text(hay, kw):
+                return cat
+    return "other"
+
+
+def summarize_expense_items(extracted: dict[str, Any] | None) -> str:
+    """Build a short human-readable description of what the receipt expense is."""
+    if not isinstance(extracted, dict):
+        return ""
+    descs: list[str] = []
+    for it in (extracted.get("line_items") or []):
+        if not isinstance(it, dict):
+            continue
+        d = _txt(it.get("description") or it.get("raw_code"), 80)
+        if d and d not in descs:
+            descs.append(d)
+        if len(descs) >= 3:
+            break
+    if descs:
+        return _txt(", ".join(descs), 200) or ""
+    return _txt(extracted.get("note") or extracted.get("party_name"), 200) or ""
+
+
 async def call_provider(settings: Any, provider: str, data: bytes, mime: str,
                         client: httpx.AsyncClient | None = None) -> tuple[str | None, str | None]:
-    """Return (text, error_th). Never raises; never includes keys in errors."""
+    """Return (text, error_th). Retries briefly on transient 503/429. Never raises; never includes keys in errors."""
     b64 = base64.b64encode(data).decode("ascii")
     if provider == "gemini":
-        model = re.sub(r"[^A-Za-z0-9._-]", "", settings.gemini_model or "gemini-2.5-flash") or "gemini-2.5-flash"
+        model = re.sub(r"[^A-Za-z0-9._-]", "", settings.gemini_model or DEFAULT_GEMINI_MODEL) or DEFAULT_GEMINI_MODEL
         url = GEMINI_URL.format(model=model)
         headers = {"x-goog-api-key": settings.gemini_api_key.strip(), "Content-Type": "application/json"}
         payload = {
@@ -404,19 +523,32 @@ async def call_provider(settings: Any, provider: str, data: bytes, mime: str,
         }
     own = client is None
     c = client or httpx.AsyncClient(timeout=OCR_TIMEOUT_SECONDS)
+    resp: httpx.Response | None = None
+    max_attempts = len(OCR_RETRY_DELAYS) + 1
     try:
-        resp = await c.post(url, json=payload, headers=headers, timeout=OCR_TIMEOUT_SECONDS)
-    except httpx.TimeoutException:
-        return None, "AI ใช้เวลาตอบนานเกินไป กรุณาลองใหม่ หรือกรอกข้อมูลเอง"
-    except httpx.HTTPError:
-        return None, "เชื่อมต่อบริการ AI ไม่สำเร็จ กรุณาลองใหม่ หรือกรอกข้อมูลเอง"
+        for attempt in range(max_attempts):
+            try:
+                resp = await c.post(url, json=payload, headers=headers, timeout=OCR_TIMEOUT_SECONDS)
+            except httpx.TimeoutException:
+                return None, "AI ใช้เวลาตอบนานเกินไป กรุณาลองใหม่ หรือกรอกข้อมูลเอง"
+            except httpx.HTTPError:
+                return None, "เชื่อมต่อบริการ AI ไม่สำเร็จ กรุณาลองใหม่ หรือกรอกข้อมูลเอง"
+            if resp.status_code in OCR_RETRY_STATUSES and attempt < len(OCR_RETRY_DELAYS):
+                log.warning("ocr provider %s transient status=%s (attempt %d/%d), retrying",
+                            provider, resp.status_code, attempt + 1, max_attempts)
+                await _sleep(OCR_RETRY_DELAYS[attempt])
+                continue
+            break
     finally:
         if own:
             await c.aclose()
+    assert resp is not None
     if resp.status_code in (401, 403):
         return None, "บริการ AI ปฏิเสธ API Key กรุณาตรวจสอบ GEMINI_API_KEY / OPENAI_API_KEY บน Render"
     if resp.status_code == 429:
-        return None, "บริการ AI ถูกเรียกใช้เกินโควตาชั่วคราว กรุณารอสักครู่แล้วลองใหม่ หรือกรอกข้อมูลเอง"
+        return None, "บริการ AI ถูกเรียกใช้เกินโควตาชั่วคราว (รหัส 429) หลังลองซ้ำอัตโนมัติแล้ว กรุณารอสักครู่แล้วลองใหม่ หรือกรอกข้อมูลเอง"
+    if resp.status_code == 503:
+        return None, "บริการ AI ไม่ว่างชั่วคราว (รหัส 503) หลังลองซ้ำอัตโนมัติแล้ว กรุณารอสักครู่แล้วลองใหม่ หรือกรอกข้อมูลเอง"
     if resp.status_code == 404:
         return None, "ไม่พบโมเดล AI ที่ตั้งค่าไว้ กรุณาตรวจสอบ GEMINI_MODEL / OPENAI_MODEL บน Render"
     if not (200 <= resp.status_code < 300):

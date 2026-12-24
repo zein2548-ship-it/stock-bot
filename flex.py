@@ -1680,6 +1680,8 @@ def ocr_review_card(scan: dict[str, Any], buttons: list[dict[str, Any]] | None =
         for w in warns[:5]:
             body.append(_txt("• " + _short_text(w, 160), size="xs", margin="xs", color=DANGER))
     confs = scan.get("confirmations") or {}
+    if scan.get("expense_claim_id"):
+        body.append(_txt(f"🧾 ส่งเบิกค่าใช้จ่ายส่วนตัวแล้ว: {scan.get('expense_claim_id')}", size="xs", color=BRAND, margin="sm", weight="bold"))
     if confs:
         body.append({"type": "separator", "margin": "md"})
         body.append(_txt("บันทึกแล้ว: " + ", ".join(OCR_ACTION_TH.get(k, k) for k in confs), size="xs",
@@ -1695,7 +1697,7 @@ def ocr_review_card(scan: dict[str, Any], buttons: list[dict[str, Any]] | None =
         bubble["hero"] = {"type": "image", "url": url, "size": "full", "aspectRatio": "4:3", "aspectMode": "cover"}
     btns = [b for b in (buttons or []) if b]
     if btns:
-        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": btns[:6]}
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": btns[:8]}
     return _flex(f"ผลอ่านเอกสาร {scan.get('scan_id')} ({OCR_STATUS_TH.get(status, status)})", bubble)
 
 
@@ -2191,3 +2193,415 @@ def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_u
                    "action": {"type": "message", "label": "☰ เมนู", "text": "เมนู"}})
     bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     return _flex(f"📄 ใบเสนอราคา {total} ฉบับ", bubble)
+
+
+# ------------------------------------------------------------------ UO-26: Personal Expense & Special Menu Flex cards
+EXPENSE_CAT_TH = {
+    "fuel": "ค่าน้ำมัน",
+    "toll": "ค่าทางด่วน",
+    "parking": "ค่าจอดรถ",
+    "food": "ค่าอาหารและเครื่องดื่ม",
+    "lodging": "ค่าที่พัก",
+    "travel": "ค่าเดินทางอื่น ๆ",
+    "supplies": "ค่าอุปกรณ์/สำนักงาน",
+    "other": "ค่าใช้จ่ายอื่น ๆ",
+}
+EXPENSE_CAT_EMOJI = {
+    "fuel": "⛽",
+    "toll": "🛣️",
+    "parking": "🅿️",
+    "food": "🍜",
+    "lodging": "🏨",
+    "travel": "🚕",
+    "supplies": "📎",
+    "other": "📦",
+}
+EXPENSE_STATUS_TH = {
+    "pending": "รออนุมัติ",
+    "approved": "อนุมัติแล้ว",
+    "reimbursed": "จ่ายคืนแล้ว",
+    "rejected": "ไม่อนุมัติ",
+    "cancelled": "ยกเลิก",
+}
+EXPENSE_STATUS_COLOR = {
+    "pending": "#D97706",
+    "approved": "#0284C7",
+    "reimbursed": BRAND,
+    "rejected": DANGER,
+    "cancelled": MUTED,
+}
+
+
+def special_expense_menu_card(user: dict[str, Any], start_date_th: str,
+                              web_url: str | None = None) -> dict[str, Any]:
+    """Dedicated Special Menu (เมนูพิเศษ) for personal expenses — strictly separate from company accounting."""
+    name = str(user.get("full_name") or user.get("username") or "ผู้ใช้")
+    is_admin = user.get("role") == "admin"
+    body: list[dict[str, Any]] = [
+        _txt("⭐ เมนูพิเศษ · ค่าใช้จ่ายส่วนตัว", weight="bold", size="lg", color=BRAND),
+        _txt(f"บัญชี: {name} · แยกจากบัญชีบริษัทและสต็อก", size="xs", color=MUTED, margin="xs"),
+        _txt(f"📅 เริ่มเก็บยอดตั้งแต่ {start_date_th}", size="xs", color="#0284C7", weight="bold", margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _txt("สแกนใบเสร็จด้วย AI แยกหมวดหมู่ให้ทันที (น้ำมัน, ทางด่วน, อาหาร, ที่พัก, เดินทาง, อุปกรณ์ ฯลฯ) และดูสรุปรายวัน/รายเดือน/รายปีได้ตลอดเวลา",
+             size="xs", color=DARK, margin="md"),
+    ]
+    footer: list[dict[str, Any]] = [
+        {"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+         "action": {"type": "message", "label": "🧾 สแกนใบเสร็จ / เบิก", "text": "เบิกค่าใช้จ่าย"}},
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📅 สรุปรายวัน", "text": "สรุปเบิกวันนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗓️ สรุปรายเดือน", "text": "สรุปเบิกเดือนนี้"}},
+        ]},
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📊 สรุปรายปี", "text": "สรุปเบิกปีนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗂️ แยกตามหมวด", "text": "สรุปเบิกแยกหมวดเดือนนี้"}},
+        ]},
+        {"type": "button", "style": "secondary", "height": "sm",
+         "action": {"type": "message", "label": "📋 รายการของฉัน", "text": "รายการเบิก"}},
+    ]
+    if is_admin:
+        footer.append({"type": "button", "style": "secondary", "height": "sm",
+                       "action": {"type": "message", "label": "👥 สรุปรายคน (แอดมิน)", "text": "สรุปเบิกรายคนเดือนนี้"}})
+    if web_url and web_url.startswith("https://"):
+        lbl = "🌐 จัดการเบิก (เว็บแอดมิน)" if is_admin else "🌐 ดู/ส่งออกรายการของฉัน"
+        footer.append({"type": "button", "style": "link", "height": "sm",
+                       "action": {"type": "uri", "label": lbl[:20], "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex("⭐ เมนูพิเศษ ค่าใช้จ่ายส่วนตัว", bubble)
+
+
+def expense_confirm_card(
+    scan: dict[str, Any],
+    category: str,
+    description: str,
+    confirm_data: str,
+    cat_buttons: list[tuple[str, str]],
+    cancel_data: str,
+    *,
+    start_date: str | None = None,
+    start_date_th: str | None = None,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Confirmation card before saving a personal expense claim from an OCR scan."""
+    ex = scan.get("extracted") or {}
+    cat_th = EXPENSE_CAT_TH.get(category, category)
+    cat_ico = EXPENSE_CAT_EMOJI.get(category, "📦")
+    doc_date = str(ex.get("doc_date") or "")[:10]
+    total = ex.get("total")
+    body: list[dict[str, Any]] = [
+        _txt("🧾 ตรวจสอบก่อนบันทึกเบิกค่าใช้จ่าย", weight="bold", size="md", color=BRAND),
+        _txt(f"รหัสสแกน: {scan.get('scan_id')} · ยังไม่ได้บันทึกจนกว่าจะกดยืนยัน", size="xxs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _kv_row("หมวดหมู่ (AI แยกให้)", f"{cat_ico} {cat_th}", bold=True, color=BRAND),
+        _kv_row("ร้านค้า/ผู้รับเงิน", _short_text(ex.get("party_name") or "-", 60)),
+        _kv_row("รายละเอียด", _short_text(description or "-", 80)),
+        _kv_row("วันที่ใบเสร็จ", doc_date or "วันนี้ (เวลาไทย)"),
+        _kv_row("เลขที่เอกสาร", _short_text(ex.get("ref_no") or "-", 40)),
+        _kv_row("ยอดรวม", f"{_money(total)} บาท" if total is not None else "ไม่พบยอดรวม", bold=True, color=DARK),
+    ]
+    if start_date and doc_date and doc_date < start_date:
+        body.append({
+            "type": "box", "layout": "vertical", "margin": "md", "paddingAll": "8px",
+            "backgroundColor": "#FEF3C7", "cornerRadius": "8px",
+            "contents": [
+                _txt(f"⚠️ วันที่ใบเสร็จ ({doc_date}) อยู่ก่อนวันที่เริ่มเก็บยอด ({start_date_th or start_date}) "
+                     "หากบันทึกจะไม่ถูกนับในสรุปยอดปกติ (ต้องขยายช่วงวันที่บนหน้าเว็บ)",
+                     size="xxs", color="#92400E"),
+            ],
+        })
+    if total is None or float(total or 0) <= 0:
+        body.append(_txt("⚠️ AI อ่านยอดรวมไม่ได้ กรุณาแก้ไขบนหน้าเว็บหรือส่งรูปที่ชัดขึ้น", size="xs", color=DANGER, margin="sm"))
+    else:
+        body.append(_txt("กดยืนยันด้านล่าง หรือแตะเปลี่ยนหมวดหมู่ก่อนบันทึกได้เลย", size="xxs", color=MUTED, margin="md"))
+
+    footer: list[dict[str, Any]] = []
+    if total is not None and float(total or 0) > 0:
+        footer.append({
+            "type": "button", "style": "primary", "color": BRAND, "height": "sm",
+            "action": {"type": "postback", "label": f"✅ ยืนยันเบิก ({cat_th})"[:20], "data": confirm_data},
+        })
+    # Pair category buttons 2 per row to keep bubble compact and easy to tap on phone
+    for i in range(0, len(cat_buttons), 2):
+        row = cat_buttons[i:i + 2]
+        footer.append({
+            "type": "box", "layout": "horizontal", "spacing": "xs",
+            "contents": [
+                {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+                 "action": {"type": "postback", "label": lbl[:20], "data": pdata}}
+                for lbl, pdata in row
+            ],
+        })
+    footer.append({
+        "type": "button", "style": "secondary", "height": "sm",
+        "action": {"type": "postback", "label": "❌ ยกเลิก", "data": cancel_data},
+    })
+    if web_url and web_url.startswith("https://"):
+        footer.append({
+            "type": "button", "style": "link", "height": "sm",
+            "action": {"type": "uri", "label": "✏️ แก้ไขบนเว็บ", "uri": web_url},
+        })
+
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": footer},
+    }
+    url = safe_https(scan.get("image_url"))
+    if url:
+        bubble["hero"] = {"type": "image", "url": url, "size": "full", "aspectRatio": "4:3", "aspectMode": "cover"}
+    return _flex(f"ยืนยันเบิกค่าใช้จ่าย {scan.get('scan_id')}", bubble)
+
+
+def expense_claim_card(claim: dict[str, Any], *, headline: str = "✅ บันทึกเบิกค่าใช้จ่ายแล้ว",
+                       cancel_data: str | None = None,
+                       start_date: str | None = None,
+                       start_date_th: str | None = None) -> dict[str, Any]:
+    """Receipt card for a saved personal expense claim."""
+    cat = str(claim.get("category") or "other")
+    st = str(claim.get("status") or "pending")
+    body: list[dict[str, Any]] = [
+        _txt(headline, weight="bold", size="md", color=BRAND),
+        _txt(f"{claim.get('claim_id')} · {EXPENSE_STATUS_TH.get(st, st)}", size="xs",
+             color=EXPENSE_STATUS_COLOR.get(st, MUTED), weight="bold", margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _kv_row("หมวดหมู่", f"{EXPENSE_CAT_EMOJI.get(cat, '📦')} {EXPENSE_CAT_TH.get(cat, cat)}", bold=True),
+        _kv_row("ร้านค้า", _short_text(claim.get("merchant") or "-", 60)),
+        _kv_row("รายละเอียด", _short_text(claim.get("description") or claim.get("note") or "-", 80)),
+        _kv_row("วันที่", str(claim.get("expense_date") or "-")),
+        _kv_row("ยอดรวม", f"{_money(claim.get('total'))} บาท", bold=True, color=BRAND),
+    ]
+    ed = str(claim.get("expense_date") or "")[:10]
+    if start_date and ed and ed < start_date:
+        body.append(_txt(f"⚠️ ใบเสร็จลงวันที่ก่อน {start_date_th or start_date} จึงไม่รวมในสรุปยอดเริ่มต้น",
+                         size="xxs", color="#92400E", margin="sm"))
+    footer: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📅 สรุปวันนี้", "text": "สรุปเบิกวันนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗓️ สรุปเดือนนี้", "text": "สรุปเบิกเดือนนี้"}},
+        ]},
+        {"type": "button", "style": "secondary", "height": "sm",
+         "action": {"type": "message", "label": "⭐ เมนูพิเศษ", "text": "เมนูพิเศษ"}},
+    ]
+    if cancel_data and st == "pending":
+        footer.append({"type": "button", "style": "link", "height": "sm", "color": DANGER,
+                       "action": {"type": "postback", "label": "❌ ยกเลิกรายการนี้", "data": cancel_data}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"{headline} {claim.get('claim_id')}", bubble)
+
+
+def expense_summary_card(
+    summary: dict[str, Any],
+    *,
+    title: str,
+    period_label: str,
+    owner_name: str,
+    start_date_th: str,
+    focus_category: bool = False,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Personal expense summary card (daily / monthly / yearly / category-focused) with full category + item breakdown."""
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="md", color=BRAND),
+        _txt(f"{owner_name} · {period_label}", size="xs", color=DARK, margin="xs"),
+        _txt(f"📅 เริ่มเก็บยอดตั้งแต่ {start_date_th}", size="xxs", color="#0284C7", margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _kv_row("ยอดเบิกรวม (ใช้งาน)", f"{_money(summary.get('total_active'))} บาท", bold=True, color=BRAND),
+        _kv_row("จำนวนรายการ", f"{int(summary.get('claim_count') or 0)} รายการ"),
+        _kv_row("รออนุมัติ / อนุมัติ / จ่ายคืน",
+                f"{_money(summary.get('pending_total'))} / {_money(summary.get('approved_total'))} / {_money(summary.get('reimbursed_total'))}"),
+    ]
+    rej_c = int(summary.get("rejected_count") or 0)
+    can_c = int(summary.get("cancelled_count") or 0)
+    if rej_c or can_c:
+        body.append(_txt(f"(ไม่รวม ไม่อนุมัติ {rej_c} รายการ · ยกเลิก {can_c} รายการ)", size="xxs", color=MUTED, margin="xs"))
+
+    cats = summary.get("by_category") or []
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_txt("🗂️ แยกตามหมวดหมู่ค่าใช้จ่าย", weight="bold", size="sm", margin="md", color=DARK))
+    if not cats:
+        body.append(_txt("ยังไม่มีรายการค่าใช้จ่ายในช่วงเวลานี้", size="xs", color=MUTED, margin="sm"))
+    else:
+        max_cats = 8 if focus_category else 6
+        max_items_per_cat = 3 if focus_category else 2
+        for cm in cats[:max_cats]:
+            ck = cm.get("category") or "other"
+            ico = EXPENSE_CAT_EMOJI.get(ck, "📦")
+            body.append(_kv_row(
+                f"{ico} {cm.get('label')} ({cm.get('count')})",
+                f"{_money(cm.get('total'))} บ.",
+                bold=True,
+                color=DARK,
+            ))
+            for it in (cm.get("items") or [])[:max_items_per_cat]:
+                what = it.get("merchant") or ""
+                desc = it.get("description") or ""
+                label = f"{what} · {desc}" if (what and desc and desc.lower() != what.lower()) else (what or desc or "-")
+                body.append(_txt(
+                    f"  • {it.get('expense_date', '')[5:]} {_short_text(label, 38)} ({_money(it.get('total'))})",
+                    size="xxs", color=MUTED,
+                ))
+            extra = len(cm.get("items") or []) - max_items_per_cat
+            if extra > 0:
+                body.append(_txt(f"  … และอีก {extra} รายการในหมวดนี้", size="xxs", color=MUTED))
+
+    # Show compact time breakdown when viewing monthly or yearly
+    by_month = summary.get("by_month") or []
+    by_day = summary.get("by_day") or []
+    if not focus_category and len(by_month) > 1:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("📆 ยอดรายเดือน", weight="bold", size="xs", margin="sm", color=DARK))
+        for m in by_month[:6]:
+            body.append(_kv_row(m["month"], f"{_money(m['total'])} บ. ({m['count']})"))
+    elif not focus_category and len(by_day) > 1 and len(by_month) <= 1:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("📅 ยอดรายวันล่าสุด", weight="bold", size="xs", margin="sm", color=DARK))
+        for d in by_day[:5]:
+            body.append(_kv_row(d["date"], f"{_money(d['total'])} บ. ({d['count']})"))
+
+    footer: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "primary", "color": BRAND, "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🧾 สแกนเบิก", "text": "เบิกค่าใช้จ่าย"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗂️ แยกหมวด", "text": "สรุปเบิกแยกหมวดเดือนนี้"}},
+        ]},
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📅 วันนี้", "text": "สรุปเบิกวันนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗓️ เดือนนี้", "text": "สรุปเบิกเดือนนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📊 ปีนี้", "text": "สรุปเบิกปีนี้"}},
+        ]},
+    ]
+    if web_url and web_url.startswith("https://"):
+        footer.append({"type": "button", "style": "link", "height": "sm",
+                       "action": {"type": "uri", "label": "🌐 ดูรายละเอียดบนเว็บ", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"{title} ({period_label}): {_money(summary.get('total_active'))} บาท", bubble)
+
+
+def expense_list_card(claims: list[dict[str, Any]], cancel_buttons: list[tuple[str, str]],
+                      *, start_date_th: str, web_url: str | None = None) -> dict[str, Any]:
+    """List of the user's own recent personal expense claims with cancel buttons for pending items."""
+    body: list[dict[str, Any]] = [
+        _txt("📋 รายการเบิกค่าใช้จ่ายของฉัน", weight="bold", size="md", color=BRAND),
+        _txt(f"แสดงล่าสุด {min(len(claims), 8)} รายการ · เริ่มเก็บยอด {start_date_th}", size="xxs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    if not claims:
+        body.append(_txt("ยังไม่มีรายการเบิกค่าใช้จ่าย พิมพ์  เบิกค่าใช้จ่าย  แล้วส่งรูปใบเสร็จได้เลยครับ",
+                         size="xs", color=MUTED, margin="md"))
+    else:
+        for c in claims[:8]:
+            cat = str(c.get("category") or "other")
+            st = str(c.get("status") or "pending")
+            ico = EXPENSE_CAT_EMOJI.get(cat, "📦")
+            what = c.get("merchant") or c.get("description") or "-"
+            body.append({
+                "type": "box", "layout": "vertical", "margin": "sm", "contents": [
+                    _txt(f"{ico} {c.get('claim_id')} · {_money(c.get('total'))} บ. ({EXPENSE_STATUS_TH.get(st, st)})",
+                         size="xs", weight="bold", color=EXPENSE_STATUS_COLOR.get(st, DARK)),
+                    _txt(f"{c.get('expense_date')} · {EXPENSE_CAT_TH.get(cat, cat)} · {_short_text(what, 40)}",
+                         size="xxs", color=MUTED),
+                ],
+            })
+    footer: list[dict[str, Any]] = []
+    for lbl, pdata in cancel_buttons[:3]:
+        footer.append({"type": "button", "style": "secondary", "height": "sm",
+                       "action": {"type": "postback", "label": lbl[:20], "data": pdata}})
+    footer.append({"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+        {"type": "button", "style": "primary", "color": BRAND, "height": "sm", "flex": 1,
+         "action": {"type": "message", "label": "🧾 สแกนเบิก", "text": "เบิกค่าใช้จ่าย"}},
+        {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+         "action": {"type": "message", "label": "⭐ เมนูพิเศษ", "text": "เมนูพิเศษ"}},
+    ]})
+    if web_url and web_url.startswith("https://"):
+        footer.append({"type": "button", "style": "link", "height": "sm",
+                       "action": {"type": "uri", "label": "🌐 ดู/แก้ไขบนเว็บ", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"📋 รายการเบิกของฉัน ({len(claims)} รายการ)", bubble)
+
+
+def expense_admin_summary_card(
+    summary: dict[str, Any],
+    *,
+    period_label: str,
+    start_date_th: str,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Admin-only per-user + category summary card."""
+    body: list[dict[str, Any]] = [
+        _txt("👥 สรุปเบิกค่าใช้จ่ายรายคน (แอดมิน)", weight="bold", size="md", color=BRAND),
+        _txt(f"{period_label} · เริ่มเก็บยอดตั้งแต่ {start_date_th}", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _kv_row("ยอดเบิกรวมทุกคน", f"{_money(summary.get('total_active'))} บาท", bold=True, color=BRAND),
+        _kv_row("รออนุมัติ", f"{int(summary.get('pending_count') or 0)} รายการ ({_money(summary.get('pending_total'))} บ.)",
+                bold=True, color="#D97706"),
+        _kv_row("อนุมัติแล้ว / จ่ายคืนแล้ว",
+                f"{_money(summary.get('approved_total'))} / {_money(summary.get('reimbursed_total'))} บ."),
+        {"type": "separator", "margin": "md"},
+        _txt("👤 แยกรายบุคคล", weight="bold", size="sm", margin="md"),
+    ]
+    users = summary.get("by_user") or []
+    if not users:
+        body.append(_txt("ยังไม่มีรายการเบิกในช่วงเวลานี้", size="xs", color=MUTED, margin="sm"))
+    else:
+        for u in users[:8]:
+            cat_str = ", ".join(f"{EXPENSE_CAT_EMOJI.get(c['category'], '📦')}{_money(c['total'])}"
+                                for c in (u.get("categories") or [])[:3])
+            body.append(_kv_row(
+                f"{_short_text(u.get('full_name') or u.get('username'), 22)} ({u.get('count')})",
+                f"{_money(u.get('total'))} บ.", bold=True,
+            ))
+            if cat_str:
+                body.append(_txt(f"  {cat_str} · รออนุมัติ {u.get('pending_count') or 0}", size="xxs", color=MUTED))
+    cats = summary.get("by_category") or []
+    if cats:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("🗂️ รวมตามหมวดหมู่", weight="bold", size="xs", margin="sm"))
+        for cm in cats[:6]:
+            ico = EXPENSE_CAT_EMOJI.get(cm.get("category") or "other", "📦")
+            body.append(_kv_row(f"{ico} {cm.get('label')} ({cm.get('count')})", f"{_money(cm.get('total'))} บ."))
+
+    footer: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📅 วันนี้", "text": "สรุปเบิกรายคนวันนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "🗓️ เดือนนี้", "text": "สรุปเบิกรายคนเดือนนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
+             "action": {"type": "message", "label": "📊 ปีนี้", "text": "สรุปเบิกรายคนปีนี้"}},
+        ]},
+    ]
+    if web_url and web_url.startswith("https://"):
+        footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                       "action": {"type": "uri", "label": "🌐 อนุมัติ/ส่งออกบนเว็บ", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"👥 สรุปเบิกรายคน ({period_label}): {_money(summary.get('total_active'))} บาท", bubble)

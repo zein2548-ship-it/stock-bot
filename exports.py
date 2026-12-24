@@ -185,3 +185,29 @@ def export_accounting_entries(entries: Iterable[dict[str, Any]], doc_type_th: di
             _bkk_iso_text(e.get("confirmed_at")),
         ])
     return list(ACCOUNTING_HEADERS), rows
+
+
+EXPENSE_HEADERS = [
+    "รหัสเบิก", "วันที่ใบเสร็จ", "ผู้เบิก", "ชื่อผู้ใช้", "หมวดหมู่", "ร้านค้า/ผู้รับเงิน",
+    "รายละเอียดรายการ", "เลขที่เอกสาร", "ก่อน VAT", "VAT", "ยอดรวม (บาท)", "อ้างอิงการจ่าย",
+    "หมายเหตุ", "สถานะ", "รหัสสแกน", "ผู้ตรวจสอบ", "เวลาตรวจ", "เหตุผลไม่อนุมัติ",
+    "อ้างอิงจ่ายคืน", "เวลาจ่ายคืน", "วันที่บันทึก", "รูปใบเสร็จ",
+]
+
+
+def export_expense_claims(claims: Iterable[dict[str, Any]], category_th: dict[str, str],
+                          status_th: dict[str, str]) -> tuple[list[str], list[list[Any]]]:
+    """Rows for CSV / XLSX export of personal expense claims (neutralised by to_csv / to_xlsx)."""
+    rows: list[list[Any]] = []
+    for c in claims:
+        rows.append([
+            c.get("claim_id"), c.get("expense_date"), c.get("full_name") or c.get("username"),
+            c.get("username"), category_th.get(c.get("category"), c.get("category")),
+            c.get("merchant"), c.get("description"), c.get("ref_no"),
+            c.get("subtotal"), c.get("vat"), c.get("total"), c.get("payment_ref"),
+            c.get("note"), status_th.get(c.get("status"), c.get("status")),
+            c.get("scan_id"), c.get("reviewed_by_name"), _bkk_iso_text(c.get("reviewed_at")),
+            c.get("reject_reason"), c.get("reimbursement_ref"), _bkk_iso_text(c.get("reimbursed_at")),
+            _bkk_iso_text(c.get("created_at")), c.get("image_url"),
+        ])
+    return list(EXPENSE_HEADERS), rows

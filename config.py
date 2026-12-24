@@ -50,10 +50,12 @@ class Settings(BaseSettings):
 
     # Optional (UO-20): AI Vision / OCR for receipt & document scanning. App starts fine if unset.
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
-    gemini_model: str = Field(default="gemini-2.5-flash", alias="GEMINI_MODEL")
+    gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
     ocr_provider: str = Field(default="auto", alias="OCR_PROVIDER")
+    # Optional (UO-26): Effective start date for personal expense summaries (YYYY-MM-DD, Bangkok TZ).
+    expense_start_date: str = Field(default="2026-12-24", alias="EXPENSE_START_DATE")
 
     @field_validator("public_base_url")
     @classmethod
@@ -91,6 +93,18 @@ class Settings(BaseSettings):
     @classmethod
     def _strip_ocr_quotes(cls, v: str) -> str:
         return _clean_env_value(v)
+
+    @field_validator("expense_start_date")
+    @classmethod
+    def _validate_expense_start_date(cls, v: str) -> str:
+        from datetime import date as _date
+        cleaned = _clean_env_value(v)
+        if not cleaned:
+            return "2026-12-24"
+        try:
+            return _date.fromisoformat(cleaned).isoformat()
+        except ValueError:
+            return "2026-12-24"
 
     @field_validator("supabase_service_role_key", "supabase_storage_bucket")
     @classmethod

@@ -1,0 +1,725 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>เบิกค่าใช้จ่ายส่วนตัว — Stock Bot</title>
+  <style>
+    :root {
+      --bg: #f4f6f8; --card: #fff; --text: #1f2937; --muted: #6b7280; --border: #e5e7eb;
+      --green: #06c755; --green-dark: #05a847; --red: #dc2626; --amber: #d97706; --blue: #0284c7;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", "Segoe UI", sans-serif;
+           background: var(--bg); color: var(--text); line-height: 1.5; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+    .topbar-inner { max-width: 1240px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .start-pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+                  background: #e0f2fe; color: #0369a1; font-size: 12px; font-weight: 700; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1240px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted);
+                  text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    .page { max-width: 1240px; margin: 0 auto; padding: 16px; }
+    .card-center { max-width: 420px; margin: 48px auto; background: #fff; border: 1px solid var(--border);
+                   border-radius: var(--radius); padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; }
+    .panel h2 { margin: 0 0 10px; font-size: 16px; }
+    .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 14px; background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+    .banner.ok { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+    .banner.warn { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 14px; border-radius: 8px;
+           border: 1px solid var(--border); background: #fff; color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn:hover { background: #f9fafb; }
+    .btn.primary { background: var(--green); border-color: var(--green); color: #fff; }
+    .btn.primary:hover { background: var(--green-dark); }
+    .btn.blue { background: var(--blue); border-color: var(--blue); color: #fff; }
+    .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+    .btn.amber { background: var(--amber); border-color: var(--amber); color: #fff; }
+    .btn.sm { padding: 5px 10px; font-size: 12px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 8px 0 4px; color: var(--text); }
+    input, select, textarea { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; font-family: inherit; }
+    textarea { min-height: 64px; resize: vertical; }
+    .kpis { display: grid; grid-template-columns: repeat(5, 1fr); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: #fff; border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+    .kpi .lbl { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .kpi .val { font-size: 20px; font-weight: 800; margin-top: 4px; }
+    .kpi.green .val { color: var(--green-dark); }
+    .kpi.amber .val { color: var(--amber); }
+    .kpi.blue .val { color: var(--blue); }
+    .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: end; }
+    .quick-ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .quick-ranges .btn.active { background: #dcfce7; border-color: var(--green); color: var(--green-dark); }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tab { padding: 7px 12px; border-radius: 8px; border: 1px solid var(--border); background: #fff; font-size: 13px; font-weight: 700; cursor: pointer; color: var(--muted); }
+    .tab.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: #f9fafb; font-weight: 700; color: var(--muted); white-space: nowrap; }
+    .num { text-align: right; font-variant-numeric: tabular-nums; white-space: nowrap; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .st-pending { background: #fef3c7; color: #92400e; }
+    .st-approved { background: #e0f2fe; color: #075985; }
+    .st-reimbursed { background: #dcfce7; color: #166534; }
+    .st-rejected { background: #fee2e2; color: #991b1b; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .cat-badge { background: #f3f4f6; color: #374151; }
+    .cat-items { margin: 4px 0 0; padding-left: 16px; color: var(--muted); font-size: 12px; }
+    .cat-items li { margin: 2px 0; }
+    .row-actions { display: flex; gap: 4px; flex-wrap: wrap; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,.45); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 50; }
+    .modal-backdrop[hidden] { display: none; }
+    .modal { background: #fff; border-radius: var(--radius); max-width: 520px; width: 100%; max-height: 90vh; overflow-y: auto; padding: 20px; }
+    .modal h3 { margin: 0 0 12px; font-size: 17px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); margin-top: 10px; cursor: pointer; }
+    .check-inline input { width: auto; }
+    .muted { color: var(--muted); font-size: 12px; }
+    @media (max-width: 820px) {
+      .kpis { grid-template-columns: repeat(2, 1fr); }
+      .grid2 { grid-template-columns: 1fr; }
+    }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="card-center" hidden>
+    <h1 style="margin-top:0;font-size:20px">🧾 เบิกค่าใช้จ่ายส่วนตัว</h1>
+    <p class="muted" id="loginSub">เข้าสู่ระบบเพื่อดูและจัดการรายการเบิกค่าใช้จ่าย</p>
+    <div id="loginError" class="banner" role="alert" hidden></div>
+    <form id="loginForm" novalidate>
+      <label for="loginUsername">ชื่อผู้ใช้</label>
+      <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+      <label for="loginPassword">รหัสผ่าน</label>
+      <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+      <div style="margin-top:14px">
+        <button type="submit" class="btn primary" style="width:100%">เข้าสู่ระบบ</button>
+      </div>
+    </form>
+  </section>
+
+  <section id="forbiddenView" class="card-center" hidden>
+    <h1 style="margin-top:0;font-size:20px">⛔ ไม่มีสิทธิ์เข้าถึงหน้านี้</h1>
+    <p class="muted" id="forbiddenText">หน้านี้สำหรับผู้ดูแลระบบ (admin) เท่านั้น</p>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;margin-top:14px">
+      <a href="/my/expenses" class="btn primary">ไปหน้าค่าใช้จ่ายส่วนตัวของฉัน</a>
+      <button type="button" class="btn" id="forbiddenLogoutBtn">ออกจากระบบ</button>
+    </div>
+  </section>
+
+  <div id="appView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1 id="pageTitle">🧾 จัดการเบิกค่าใช้จ่ายส่วนตัว</h1>
+        <span class="start-pill" id="startDateBadge">📅 เริ่มเก็บยอดตั้งแต่ 24 ธ.ค. 2569</span>
+        <span class="muted" id="userBadge"></span>
+        <button type="button" class="btn primary sm" id="addBtn">➕ เพิ่มรายการเบิก</button>
+        <button type="button" class="btn sm" id="exportCsvBtn">📥 CSV</button>
+        <button type="button" class="btn sm" id="exportXlsxBtn">📊 XLSX</button>
+        <button type="button" class="btn sm" id="refreshBtn">🔄 รีเฟรช</button>
+        <button type="button" class="btn sm" id="logoutBtn">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" id="adminNav">
+      <div class="adminnav-inner">
+        <a href="/admin/stock">📦 สต็อก</a>
+        <a href="/admin/products">🏷️ สินค้า</a>
+        <a href="/admin/users">👥 ผู้ใช้</a>
+        <a href="/admin/logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/expenses" class="active">💳 เบิกค่าใช้จ่าย</a>
+        <a href="/admin/rma">♻️ รับคืน</a>
+        <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/po">🛒 สั่งซื้อ</a>
+        <a href="/admin/ar">💰 ลูกหนี้</a>
+        <a href="/admin/quote">📄 ใบเสนอราคา</a>
+        <a href="/admin/audit">📜 ประวัติ</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+      </div>
+    </nav>
+
+    <main class="page">
+      <div id="pageBanner" class="banner" role="alert" hidden></div>
+
+      <section class="panel">
+        <div class="quick-ranges" id="quickRanges">
+          <button type="button" class="btn sm" data-range="today">📅 วันนี้</button>
+          <button type="button" class="btn sm active" data-range="month">🗓️ เดือนนี้</button>
+          <button type="button" class="btn sm" data-range="year">📊 ปีนี้</button>
+          <button type="button" class="btn sm" data-range="all">🌐 ทั้งหมด</button>
+          <button type="button" class="btn sm" data-range="custom">⚙️ กำหนดเอง</button>
+        </div>
+        <div class="filters">
+          <div>
+            <label for="fDateFrom">ตั้งแต่วันที่</label>
+            <input id="fDateFrom" type="date" />
+          </div>
+          <div>
+            <label for="fDateTo">ถึงวันที่</label>
+            <input id="fDateTo" type="date" />
+          </div>
+          <div id="userFilterWrap">
+            <label for="fUser">ผู้เบิก</label>
+            <select id="fUser"><option value="">ทุกคน</option></select>
+          </div>
+          <div>
+            <label for="fCategory">หมวดหมู่</label>
+            <select id="fCategory"><option value="">ทุกหมวด</option></select>
+          </div>
+          <div>
+            <label for="fStatus">สถานะ</label>
+            <select id="fStatus"><option value="">ทุกสถานะ</option></select>
+          </div>
+          <div>
+            <label for="fSearch">ค้นหา</label>
+            <input id="fSearch" type="text" placeholder="ร้านค้า / รายละเอียด / เลขที่" />
+          </div>
+          <div>
+            <button type="button" class="btn primary" id="applyFilterBtn" style="width:100%">🔍 ค้นหา</button>
+          </div>
+        </div>
+        <label class="check-inline">
+          <input type="checkbox" id="fIncludeBeforeStart" />
+          <span id="beforeStartLabel">รวมรายการที่วันที่ใบเสร็จอยู่ก่อนวันที่เริ่มเก็บยอด (24 ธ.ค. 2569)</span>
+        </label>
+      </section>
+
+      <section class="kpis">
+        <div class="kpi green"><div class="lbl">ยอดเบิกรวม (ใช้งาน)</div><div class="val" id="kTotal">0.00 ฿</div><div class="muted" id="kCount">0 รายการ</div></div>
+        <div class="kpi amber"><div class="lbl">รออนุมัติ</div><div class="val" id="kPending">0.00 ฿</div><div class="muted" id="kPendingC">0 รายการ</div></div>
+        <div class="kpi blue"><div class="lbl">อนุมัติแล้ว</div><div class="val" id="kApproved">0.00 ฿</div><div class="muted" id="kApprovedC">0 รายการ</div></div>
+        <div class="kpi green"><div class="lbl">จ่ายคืนแล้ว</div><div class="val" id="kReimbursed">0.00 ฿</div><div class="muted" id="kReimbursedC">0 รายการ</div></div>
+        <div class="kpi"><div class="lbl">ไม่อนุมัติ / ยกเลิก</div><div class="val" id="kExcluded">0 / 0</div><div class="muted">ไม่นับรวมในยอดเบิก</div></div>
+      </section>
+
+      <section class="panel">
+        <div class="tabs" id="summaryTabs">
+          <button type="button" class="tab active" data-tab="cat">🗂️ สรุปตามหมวดหมู่</button>
+          <button type="button" class="tab" data-tab="user" id="tabUserBtn">👥 สรุปรายคน</button>
+          <button type="button" class="tab" data-tab="day">📅 สรุปรายวัน</button>
+          <button type="button" class="tab" data-tab="month">🗓️ สรุปรายเดือน</button>
+          <button type="button" class="tab" data-tab="year">📊 สรุปรายปี</button>
+        </div>
+        <div class="table-wrap" id="summaryTableWrap"></div>
+      </section>
+
+      <section class="panel">
+        <h2>📋 รายการใบเสร็จค่าใช้จ่าย (<span id="listCount">0</span>)</h2>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>รหัส / วันที่</th>
+                <th id="colUserHead">ผู้เบิก</th>
+                <th>หมวดหมู่</th>
+                <th>ร้านค้า &amp; รายละเอียด</th>
+                <th class="num">ยอดรวม (฿)</th>
+                <th>สถานะ</th>
+                <th>จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="claimsTbody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <!-- Create / Edit Modal -->
+  <div class="modal-backdrop" id="formModal" hidden>
+    <div class="modal">
+      <h3 id="modalTitle">➕ เพิ่มรายการเบิกค่าใช้จ่าย</h3>
+      <div id="modalError" class="banner" hidden></div>
+      <form id="claimForm">
+        <input type="hidden" id="mClaimId" />
+        <div id="mUserWrap">
+          <label for="mUserId">ผู้เบิก</label>
+          <select id="mUserId"></select>
+        </div>
+        <div class="grid2">
+          <div>
+            <label for="mDate">วันที่ใบเสร็จ</label>
+            <input id="mDate" type="date" required />
+          </div>
+          <div>
+            <label for="mCategory">หมวดหมู่</label>
+            <select id="mCategory" required></select>
+          </div>
+        </div>
+        <label for="mMerchant">ร้านค้า / ผู้รับเงิน</label>
+        <input id="mMerchant" type="text" placeholder="เช่น ปตท. พระราม 9 / ร้านอาหาร..." />
+        <label for="mDescription">รายละเอียดค่าใช้จ่าย (ซื้อ/จ่ายอะไร)</label>
+        <input id="mDescription" type="text" placeholder="เช่น ดีเซล B7 40 ลิตร / อาหารและเครื่องดื่ม" />
+        <div class="grid2">
+          <div>
+            <label for="mTotal">ยอดรวม (บาท) *</label>
+            <input id="mTotal" type="number" step="0.01" min="0.01" required />
+          </div>
+          <div>
+            <label for="mRefNo">เลขที่ใบเสร็จ/เอกสาร</label>
+            <input id="mRefNo" type="text" />
+          </div>
+        </div>
+        <div class="grid2">
+          <div>
+            <label for="mSubtotal">ยอดก่อน VAT</label>
+            <input id="mSubtotal" type="number" step="0.01" min="0" />
+          </div>
+          <div>
+            <label for="mVat">VAT</label>
+            <input id="mVat" type="number" step="0.01" min="0" />
+          </div>
+        </div>
+        <label for="mPaymentRef">อ้างอิงการจ่าย (ถ้ามี)</label>
+        <input id="mPaymentRef" type="text" placeholder="เช่น โอนกสิกร / บัตรเครดิต" />
+        <label for="mNote">หมายเหตุ</label>
+        <textarea id="mNote"></textarea>
+        <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+          <button type="button" class="btn" id="modalCloseBtn">ปิด</button>
+          <button type="submit" class="btn primary">💾 บันทึก</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Image Preview Modal -->
+  <div class="modal-backdrop" id="imgModal" hidden>
+    <div class="modal" style="max-width:680px">
+      <h3>🖼️ รูปใบเสร็จ</h3>
+      <img id="imgPreview" alt="receipt" style="width:100%;border-radius:8px;border:1px solid var(--border)" />
+      <div style="display:flex;justify-content:flex-end;margin-top:12px">
+        <button type="button" class="btn" id="imgCloseBtn">ปิด</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    (function () {
+      var IS_SELF = window.location.pathname.indexOf("/my/expenses") === 0;
+      var API_BASE = IS_SELF ? "/api/my/expenses" : "/api/admin/expenses";
+      var STATE = {
+        mode: IS_SELF ? "self" : "admin",
+        today: "",
+        startDate: "2026-12-24",
+        startDateTh: "24 ธ.ค. 2569",
+        categories: {},
+        statuses: {},
+        users: [],
+        items: [],
+        summary: null,
+        activeRange: "month",
+        activeTab: "cat",
+      };
+      var CAT_EMOJI = {
+        fuel: "⛽", toll: "🛣️", parking: "🅿️", food: "🍜",
+        lodging: "🏨", travel: "🚕", supplies: "📎", other: "📦",
+      };
+
+      function $(id) { return document.getElementById(id); }
+      function esc(s) {
+        return String(s == null ? "" : s)
+          .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+          .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+      }
+      function money(v) {
+        var n = Number(v || 0);
+        return isFinite(n) ? n.toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }) : "0.00";
+      }
+      function showBanner(id, msg, kind) {
+        var el = $(id);
+        if (!msg) { el.hidden = true; return; }
+        el.className = "banner" + (kind ? " " + kind : "");
+        el.textContent = msg;
+        el.hidden = false;
+      }
+      async function api(url, opts) {
+        opts = opts || {};
+        var headers = { "X-Requested-With": "stockbot-admin" };
+        if (opts.body) headers["Content-Type"] = "application/json";
+        var res = await fetch(url, {
+          method: opts.method || "GET",
+          credentials: "same-origin",
+          headers: headers,
+          body: opts.body ? JSON.stringify(opts.body) : undefined,
+        });
+        var data = {};
+        try { data = await res.json(); } catch (e) {}
+        if (!res.ok) {
+          var err = new Error(data.detail || data.message || ("HTTP " + res.status));
+          err.status = res.status;
+          throw err;
+        }
+        return data;
+      }
+
+      function showView(name, msg) {
+        $("loginView").hidden = name !== "login";
+        $("forbiddenView").hidden = name !== "forbidden";
+        $("appView").hidden = name !== "app";
+        if (name === "login") showBanner("loginError", msg || "");
+      }
+
+      function buildQueryParams() {
+        var p = new URLSearchParams();
+        if ($("fDateFrom").value) p.set("date_from", $("fDateFrom").value);
+        if ($("fDateTo").value) p.set("date_to", $("fDateTo").value);
+        if (!IS_SELF && $("fUser").value) p.set("user_id", $("fUser").value);
+        if ($("fCategory").value) p.set("category", $("fCategory").value);
+        if ($("fStatus").value) p.set("status", $("fStatus").value);
+        if ($("fSearch").value.trim()) p.set("search", $("fSearch").value.trim());
+        if ($("fIncludeBeforeStart").checked) p.set("include_before_start", "true");
+        return p.toString();
+      }
+
+      function applyQuickRange(range) {
+        STATE.activeRange = range;
+        document.querySelectorAll("#quickRanges [data-range]").forEach(function (b) {
+          b.classList.toggle("active", b.dataset.range === range);
+        });
+        var today = STATE.today || new Date().toISOString().slice(0, 10);
+        if (range === "today") {
+          $("fDateFrom").value = today;
+          $("fDateTo").value = today;
+        } else if (range === "month") {
+          $("fDateFrom").value = today.slice(0, 7) + "-01";
+          $("fDateTo").value = today;
+        } else if (range === "year") {
+          $("fDateFrom").value = today.slice(0, 4) + "-01-01";
+          $("fDateTo").value = today;
+        } else if (range === "all") {
+          $("fDateFrom").value = "";
+          $("fDateTo").value = "";
+        }
+      }
+
+      function renderSummaryTable() {
+        var s = STATE.summary || {};
+        var wrap = $("summaryTableWrap");
+        var tab = STATE.activeTab;
+        if (tab === "cat") {
+          var cats = s.by_category || [];
+          if (!cats.length) { wrap.innerHTML = '<p class="muted">ยังไม่มีรายการในช่วงเวลานี้</p>'; return; }
+          var rows = cats.map(function (c) {
+            var ico = CAT_EMOJI[c.category] || "📦";
+            var itemsHtml = (c.items || []).slice(0, 6).map(function (it) {
+              var what = it.merchant || "";
+              var desc = it.description || "";
+              var lbl = (what && desc && what !== desc) ? (what + " · " + desc) : (what || desc || "-");
+              return "<li>" + esc(it.expense_date) + " — " + esc(lbl) + " (<b>" + money(it.total) + " ฿</b>)</li>";
+            }).join("");
+            if ((c.items || []).length > 6) {
+              itemsHtml += "<li>… และอีก " + ((c.items || []).length - 6) + " รายการ</li>";
+            }
+            return "<tr><td><b>" + ico + " " + esc(c.label) + "</b><ul class='cat-items'>" + itemsHtml + "</ul></td>" +
+                   "<td class='num'>" + Number(c.count || 0) + "</td>" +
+                   "<td class='num'><b>" + money(c.total) + "</b></td></tr>";
+          }).join("");
+          wrap.innerHTML = "<table><thead><tr><th>หมวดหมู่ &amp; รายละเอียดรายการ</th><th class='num'>จำนวน</th><th class='num'>ยอดรวม (฿)</th></tr></thead><tbody>" + rows + "</tbody></table>";
+          return;
+        }
+        if (tab === "user" && !IS_SELF) {
+          var us = s.by_user || [];
+          if (!us.length) { wrap.innerHTML = '<p class="muted">ยังไม่มีรายการในช่วงเวลานี้</p>'; return; }
+          var urows = us.map(function (u) {
+            var ctags = (u.categories || []).map(function (c) {
+              return (CAT_EMOJI[c.category] || "📦") + " " + esc(c.label) + ": " + money(c.total);
+            }).join(" · ");
+            return "<tr><td><b>" + esc(u.full_name) + "</b> <span class='muted'>@" + esc(u.username) + "</span>" +
+                   (ctags ? "<div class='muted'>" + ctags + "</div>" : "") + "</td>" +
+                   "<td class='num'>" + Number(u.count || 0) + "</td>" +
+                   "<td class='num'>" + money(u.pending_total) + "</td>" +
+                   "<td class='num'>" + money(u.approved_total) + "</td>" +
+                   "<td class='num'>" + money(u.reimbursed_total) + "</td>" +
+                   "<td class='num'><b>" + money(u.total) + "</b></td></tr>";
+          }).join("");
+          wrap.innerHTML = "<table><thead><tr><th>ผู้เบิก</th><th class='num'>รายการ</th><th class='num'>รออนุมัติ</th><th class='num'>อนุมัติแล้ว</th><th class='num'>จ่ายคืนแล้ว</th><th class='num'>รวม (฿)</th></tr></thead><tbody>" + urows + "</tbody></table>";
+          return;
+        }
+        var key = tab === "day" ? "by_day" : (tab === "month" ? "by_month" : "by_year");
+        var col = tab === "day" ? "date" : (tab === "month" ? "month" : "year");
+        var head = tab === "day" ? "วันที่" : (tab === "month" ? "เดือน" : "ปี");
+        var list = s[key] || [];
+        if (!list.length) { wrap.innerHTML = '<p class="muted">ยังไม่มีรายการในช่วงเวลานี้</p>'; return; }
+        var trows = list.map(function (r) {
+          return "<tr><td><b>" + esc(r[col]) + "</b></td><td class='num'>" + Number(r.count || 0) +
+                 "</td><td class='num'><b>" + money(r.total) + "</b></td></tr>";
+        }).join("");
+        wrap.innerHTML = "<table><thead><tr><th>" + head + "</th><th class='num'>จำนวนรายการ</th><th class='num'>ยอดรวม (฿)</th></tr></thead><tbody>" + trows + "</tbody></table>";
+      }
+
+      function renderClaims() {
+        var items = STATE.items || [];
+        $("listCount").textContent = String(items.length);
+        var tb = $("claimsTbody");
+        if (!items.length) {
+          tb.innerHTML = "<tr><td colspan='7' class='muted' style='text-align:center;padding:24px'>ไม่พบรายการเบิกค่าใช้จ่ายตามตัวกรองที่เลือก</td></tr>";
+          return;
+        }
+        tb.innerHTML = items.map(function (c) {
+          var ico = CAT_EMOJI[c.category] || "📦";
+          var catLbl = STATE.categories[c.category] || c.category;
+          var stLbl = STATE.statuses[c.status] || c.status;
+          var imgBtn = c.image_url ? ' <button type="button" class="btn sm" data-img="' + esc(c.image_url) + '">🖼️ รูป</button>' : "";
+          var acts = "";
+          if (!IS_SELF) {
+            if (c.status === "pending") {
+              acts += '<button type="button" class="btn primary sm" data-act="approve" data-id="' + esc(c.claim_id) + '">✅ อนุมัติ</button>';
+              acts += '<button type="button" class="btn danger sm" data-act="reject" data-id="' + esc(c.claim_id) + '">❌ ไม่อนุมัติ</button>';
+            }
+            if (c.status === "pending" || c.status === "approved") {
+              acts += '<button type="button" class="btn blue sm" data-act="reimburse" data-id="' + esc(c.claim_id) + '">💸 จ่ายคืนแล้ว</button>';
+            }
+            if (c.status !== "cancelled") {
+              acts += '<button type="button" class="btn sm" data-act="edit" data-id="' + esc(c.claim_id) + '">✏️</button>';
+            }
+            if (c.status !== "cancelled" && c.status !== "reimbursed") {
+              acts += '<button type="button" class="btn sm" data-act="cancel" data-id="' + esc(c.claim_id) + '">ยกเลิก</button>';
+            }
+          } else if (c.status === "pending") {
+            acts += '<button type="button" class="btn sm" data-act="edit" data-id="' + esc(c.claim_id) + '">✏️ แก้ไข</button>';
+            acts += '<button type="button" class="btn sm" data-act="cancel" data-id="' + esc(c.claim_id) + '">❌ ยกเลิก</button>';
+          }
+          var extra = [];
+          if (c.ref_no) extra.push("เลขที่ " + c.ref_no);
+          if (c.note) extra.push(c.note);
+          if (c.reject_reason) extra.push("เหตุผล: " + c.reject_reason);
+          if (c.reimbursement_ref) extra.push("อ้างอิงจ่ายคืน: " + c.reimbursement_ref);
+          var userCell = IS_SELF ? "" : ("<td><b>" + esc(c.full_name || c.username) + "</b><div class='muted'>@" + esc(c.username) + "</div></td>");
+          return "<tr>" +
+            "<td><b>" + esc(c.claim_id) + "</b><div class='muted'>" + esc(c.expense_date) + "</div>" + imgBtn + "</td>" +
+            userCell +
+            "<td><span class='badge cat-badge'>" + ico + " " + esc(catLbl) + "</span></td>" +
+            "<td><b>" + esc(c.merchant || "-") + "</b>" +
+              (c.description ? "<div>" + esc(c.description) + "</div>" : "") +
+              (extra.length ? "<div class='muted'>" + esc(extra.join(" · ")) + "</div>" : "") + "</td>" +
+            "<td class='num'><b>" + money(c.total) + "</b></td>" +
+            "<td><span class='badge st-" + esc(c.status) + "'>" + esc(stLbl) + "</span></td>" +
+            "<td><div class='row-actions'>" + acts + "</div></td>" +
+          "</tr>";
+        }).join("");
+      }
+
+      function renderKpis() {
+        var s = STATE.summary || {};
+        $("kTotal").textContent = money(s.total_active) + " ฿";
+        $("kCount").textContent = Number(s.claim_count || 0) + " รายการ";
+        $("kPending").textContent = money(s.pending_total) + " ฿";
+        $("kPendingC").textContent = Number(s.pending_count || 0) + " รายการ";
+        $("kApproved").textContent = money(s.approved_total) + " ฿";
+        $("kApprovedC").textContent = Number(s.approved_count || 0) + " รายการ";
+        $("kReimbursed").textContent = money(s.reimbursed_total) + " ฿";
+        $("kReimbursedC").textContent = Number(s.reimbursed_count || 0) + " รายการ";
+        $("kExcluded").textContent = Number(s.rejected_count || 0) + " / " + Number(s.cancelled_count || 0);
+      }
+
+      async function loadData() {
+        showBanner("pageBanner", "");
+        var qs = buildQueryParams();
+        var data = await api(API_BASE + (qs ? "?" + qs : ""));
+        STATE.items = data.items || [];
+        STATE.summary = data.summary || {};
+        renderKpis();
+        renderSummaryTable();
+        renderClaims();
+      }
+
+      function fillSelect(sel, mapObj, firstLabel) {
+        var html = firstLabel ? '<option value="">' + esc(firstLabel) + "</option>" : "";
+        Object.keys(mapObj || {}).forEach(function (k) {
+          html += '<option value="' + esc(k) + '">' + esc((CAT_EMOJI[k] ? CAT_EMOJI[k] + " " : "") + mapObj[k]) + "</option>";
+        });
+        sel.innerHTML = html;
+      }
+
+      async function boot() {
+        try {
+          var meta = await api(API_BASE + "/summary");
+          STATE.today = meta.today || "";
+          STATE.startDate = meta.start_date || "2026-12-24";
+          STATE.startDateTh = meta.start_date_th || "24 ธ.ค. 2569";
+          STATE.categories = meta.categories || {};
+          STATE.statuses = meta.statuses || {};
+          STATE.users = meta.users || [];
+
+          $("startDateBadge").textContent = "📅 เริ่มเก็บยอดตั้งแต่ " + STATE.startDateTh;
+          $("beforeStartLabel").textContent = "รวมรายการที่วันที่ใบเสร็จอยู่ก่อนวันที่เริ่มเก็บยอด (" + STATE.startDateTh + ")";
+          $("userBadge").textContent = (meta.user && (meta.user.full_name || meta.user.username)) || "";
+
+          if (IS_SELF) {
+            $("pageTitle").textContent = "🧾 ค่าใช้จ่ายส่วนตัวของฉัน";
+            $("adminNav").hidden = true;
+            $("userFilterWrap").hidden = true;
+            $("tabUserBtn").hidden = true;
+            $("colUserHead").hidden = true;
+            $("mUserWrap").hidden = true;
+          } else {
+            var uOpts = '<option value="">ทุกคน</option>' + STATE.users.map(function (u) {
+              return '<option value="' + u.id + '">' + esc(u.full_name) + " (@" + esc(u.username) + ")</option>";
+            }).join("");
+            $("fUser").innerHTML = uOpts;
+            $("mUserId").innerHTML = STATE.users.map(function (u) {
+              var sel = (meta.user && u.id === meta.user.id) ? " selected" : "";
+              return '<option value="' + u.id + '"' + sel + ">" + esc(u.full_name) + " (@" + esc(u.username) + ")</option>";
+            }).join("");
+          }
+
+          fillSelect($("fCategory"), STATE.categories, "ทุกหมวด");
+          fillSelect($("mCategory"), STATE.categories, "");
+          fillSelect($("fStatus"), STATE.statuses, "ทุกสถานะ");
+          applyQuickRange("month");
+          showView("app");
+          await loadData();
+        } catch (err) {
+          if (err.status === 401) showView("login", "");
+          else if (err.status === 403) showView("forbidden");
+          else showView("login", err.message);
+        }
+      }
+
+      function openFormModal(claim) {
+        showBanner("modalError", "");
+        $("mClaimId").value = claim ? claim.claim_id : "";
+        $("modalTitle").textContent = claim ? ("✏️ แก้ไขรายการ " + claim.claim_id) : "➕ เพิ่มรายการเบิกค่าใช้จ่าย";
+        $("mUserWrap").hidden = IS_SELF || Boolean(claim);
+        $("mDate").value = (claim && claim.expense_date) || STATE.today;
+        $("mCategory").value = (claim && claim.category) || "fuel";
+        $("mMerchant").value = (claim && claim.merchant) || "";
+        $("mDescription").value = (claim && claim.description) || "";
+        $("mTotal").value = claim && claim.total != null ? claim.total : "";
+        $("mRefNo").value = (claim && claim.ref_no) || "";
+        $("mSubtotal").value = claim && claim.subtotal != null ? claim.subtotal : "";
+        $("mVat").value = claim && claim.vat != null ? claim.vat : "";
+        $("mPaymentRef").value = (claim && claim.payment_ref) || "";
+        $("mNote").value = (claim && claim.note) || "";
+        $("formModal").hidden = false;
+      }
+
+      $("loginForm").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        try {
+          await api("/api/admin/login", {
+            method: "POST",
+            body: { username: $("loginUsername").value.trim(), password: $("loginPassword").value },
+          });
+          await boot();
+        } catch (err) { showBanner("loginError", err.message); }
+      });
+
+      async function doLogout() {
+        try { await api("/api/admin/logout", { method: "POST" }); } catch (e) {}
+        showView("login", "");
+      }
+      $("logoutBtn").addEventListener("click", doLogout);
+      $("forbiddenLogoutBtn").addEventListener("click", doLogout);
+      $("refreshBtn").addEventListener("click", function () { loadData().catch(function (e) { showBanner("pageBanner", e.message); }); });
+      $("applyFilterBtn").addEventListener("click", function () { loadData().catch(function (e) { showBanner("pageBanner", e.message); }); });
+      $("fIncludeBeforeStart").addEventListener("change", function () { loadData().catch(function (e) { showBanner("pageBanner", e.message); }); });
+
+      document.querySelectorAll("#quickRanges [data-range]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          applyQuickRange(b.dataset.range);
+          if (b.dataset.range !== "custom") loadData().catch(function (e) { showBanner("pageBanner", e.message); });
+        });
+      });
+
+      document.querySelectorAll("#summaryTabs [data-tab]").forEach(function (b) {
+        b.addEventListener("click", function () {
+          STATE.activeTab = b.dataset.tab;
+          document.querySelectorAll("#summaryTabs [data-tab]").forEach(function (x) {
+            x.classList.toggle("active", x.dataset.tab === STATE.activeTab);
+          });
+          renderSummaryTable();
+        });
+      });
+
+      $("addBtn").addEventListener("click", function () { openFormModal(null); });
+      $("modalCloseBtn").addEventListener("click", function () { $("formModal").hidden = true; });
+      $("imgCloseBtn").addEventListener("click", function () { $("imgModal").hidden = true; });
+
+      $("exportCsvBtn").addEventListener("click", function () {
+        var qs = buildQueryParams();
+        window.location.href = API_BASE + "/export?format=csv" + (qs ? "&" + qs : "");
+      });
+      $("exportXlsxBtn").addEventListener("click", function () {
+        var qs = buildQueryParams();
+        window.location.href = API_BASE + "/export?format=xlsx" + (qs ? "&" + qs : "");
+      });
+
+      $("claimForm").addEventListener("submit", async function (e) {
+        e.preventDefault();
+        showBanner("modalError", "");
+        var cid = $("mClaimId").value;
+        var payload = {
+          expense_date: $("mDate").value,
+          category: $("mCategory").value,
+          merchant: $("mMerchant").value.trim() || null,
+          description: $("mDescription").value.trim() || null,
+          total: $("mTotal").value,
+          ref_no: $("mRefNo").value.trim() || null,
+          subtotal: $("mSubtotal").value || null,
+          vat: $("mVat").value || null,
+          payment_ref: $("mPaymentRef").value.trim() || null,
+          note: $("mNote").value.trim() || null,
+        };
+        if (!cid && !IS_SELF && $("mUserId").value) {
+          payload.user_id = Number($("mUserId").value);
+        }
+        try {
+          var res = cid
+            ? await api(API_BASE + "/" + encodeURIComponent(cid), { method: "PATCH", body: payload })
+            : await api(API_BASE, { method: "POST", body: payload });
+          $("formModal").hidden = true;
+          await loadData();
+          if (res.warning) showBanner("pageBanner", "⚠️ " + res.warning, "warn");
+          else showBanner("pageBanner", "✅ บันทึกรายการ " + (res.claim && res.claim.claim_id) + " เรียบร้อยแล้ว", "ok");
+        } catch (err) {
+          showBanner("modalError", err.message);
+        }
+      });
+
+      $("claimsTbody").addEventListener("click", async function (e) {
+        var btn = e.target.closest("button");
+        if (!btn) return;
+        if (btn.dataset.img) {
+          $("imgPreview").src = btn.dataset.img;
+          $("imgModal").hidden = false;
+          return;
+        }
+        var act = btn.dataset.act;
+        var cid = btn.dataset.id;
+        if (!act || !cid) return;
+        try {
+          if (act === "edit") {
+            var found = (STATE.items || []).find(function (x) { return x.claim_id === cid; });
+            if (found) openFormModal(found);
+            return;
+          }
+          if (act === "approve") {
+            await api(API_BASE + "/" + encodeURIComponent(cid) + "/approve", { method: "POST" });
+          } else if (act === "reject") {
+            var reason = window.prompt("ระบุเหตุผลที่ไม่อนุมัติ (ไม่บังคับ):", "");
+            if (reason === null) return;
+            await api(API_BASE + "/" + encodeURIComponent(cid) + "/reject", { method: "POST", body: { reason: reason } });
+          } else if (act === "reimburse") {
+            var ref = window.prompt("อ้างอิงการโอนจ่ายคืน (ไม่บังคับ):", "");
+            if (ref === null) return;
+            await api(API_BASE + "/" + encodeURIComponent(cid) + "/reimburse", { method: "POST", body: { reimbursement_ref: ref } });
+          } else if (act === "cancel") {
+            if (!window.confirm("ยืนยันยกเลิกรายการ " + cid + " ?")) return;
+            await api(API_BASE + "/" + encodeURIComponent(cid) + "/cancel", { method: "POST" });
+          }
+          await loadData();
+          showBanner("pageBanner", "✅ อัปเดตรายการ " + cid + " แล้ว", "ok");
+        } catch (err) {
+          showBanner("pageBanner", err.message);
+        }
+      });
+
+      boot();
+    })();
+  </script>
+</body>
+</html>

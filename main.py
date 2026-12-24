@@ -2053,6 +2053,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _register_uo22(app)
     _register_uo23(app)
     _register_uo24(app)
+    _register_uo26(app)
     return app
 
 
@@ -2961,6 +2962,16 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "guide":
         return await guide_messages(text, user, line_user_id, s)
+    if cmd.kind == "expense_menu":
+        return await expense_menu_messages(text, user, line_user_id, s)
+    if cmd.kind == "expense_start":
+        return await expense_start_messages(text, user, line_user_id, s)
+    if cmd.kind == "expense_list":
+        return await expense_list_messages(text, user, line_user_id, s)
+    if cmd.kind == "expense_summary":
+        return await expense_summary_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "expense_admin_summary":
+        return await expense_admin_summary_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "ocr_start":
         return await ocr_start_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "accounting_summary":
@@ -3195,6 +3206,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_reserve_postback(pact, params, user, line_user_id, s)
     if pact in LOGI_ACTS:
         return await handle_logistics_postback(pact, params, user, line_user_id, s)
+    if pact in EXPENSE_ACTS:
+        return await handle_expense_postback(pact, params, user, line_user_id, s)
     if pact in OCR_ACTS:
         return await handle_ocr_postback(pact, params, user, line_user_id, s)
     if pact in RMA_ACTS:
@@ -3858,11 +3871,14 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     can.append("นับสต็อก: พิมพ์  นับสต็อก" + ("  · เปิดนับ <WH-01>  · นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  · ส่งอนุมัติ <ST-...>" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/stocktake")
     can.append("ใบสั่งซื้อ/ของกำลังเข้า: พิมพ์  ของกำลังเข้า  หรือ  po  หรือ  ใบสั่งซื้อ" + ("  · รับสินค้าเข้าคลัง:  รับpo <PO-...> [SKU] [จำนวน]  แล้วกดยืนยัน" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + ("  · หน้าเว็บ /admin/po" if user.get("role") == "admin" else ""))
     can.append("ดูต้นทุน/กำไรขั้นต้น: " + ("ได้" if await db.can_view_cost(user) else "ไม่ได้ (ผู้ดูแลระบบต้องเปิดสิทธิ์ ดูต้นทุน/กำไร ให้)"))
+    can.append("ค่าใช้จ่ายส่วนตัว/เบิกค่าใช้จ่าย: พิมพ์  เมนูพิเศษ")
     can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
     if role == "admin" or (role in ("warehouse", "sales") and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
+    if _expense_can_use(user):
+        buttons.append(("⭐ เมนูพิเศษ", "เมนูพิเศษ"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
     if quote_caps(user)["canView"]:
         buttons.append(("📄 ใบเสนอราคา", "ใบเสนอราคา"))
@@ -6688,6 +6704,8 @@ async def ocr_review_messages(scan: dict[str, Any], user: dict[str, Any], s: Set
     buttons: list[dict[str, Any] | None] = []
     status = scan.get("status")
     confs = scan.get("confirmations") or {}
+    existing_exp = await db.find_active_expense_by_scan(sid)
+    card_scan = dict(scan, expense_claim_id=existing_exp["claim_id"]) if existing_exp else scan
     if status != "cancelled" and await db.can_manage_ocr(user):
         if "accounting" not in confs:
             buttons.append(flex._ocr_btn("💰 บันทึกรายรับ-รายจ่าย", data=ocr_postback(secret, "oca", user["id"], sid),
@@ -6699,8 +6717,11 @@ async def ocr_review_messages(scan: dict[str, Any], user: dict[str, Any], s: Set
             buttons.append(flex._ocr_btn("🚚 สร้างงานจัดส่ง", data=ocr_postback(secret, "ocs", user["id"], sid)))
         if not confs:
             buttons.append(flex._ocr_btn("❌ ยกเลิก", data=ocr_postback(secret, "ocx", user["id"], sid)))
-    buttons.append(flex._ocr_btn("✏️ แก้ไขบนเว็บ", uri=_web_url(s, "/admin/ocr")))
-    return [flex.ocr_review_card(scan, [b for b in buttons if b], headline)]
+    if status != "cancelled" and not existing_exp and user.get("role") in ("admin", "sales", "warehouse"):
+        buttons.append(flex._ocr_btn("🧾 ส่งเบิกค่าใช้จ่าย", data=expense_postback(secret, "exo", user["id"], sid)))
+    if await db.can_manage_ocr(user):
+        buttons.append(flex._ocr_btn("✏️ แก้ไขบนเว็บ", uri=_web_url(s, "/admin/ocr")))
+    return [flex.ocr_review_card(card_scan, [b for b in buttons if b], headline)]
 
 
 BRAND_GREEN = "#06C755"
@@ -6731,7 +6752,13 @@ async def ocr_start_messages(cmd: Any, text: str, user: dict[str, Any], line_use
 
 async def handle_ocr_image(pending: dict[str, Any], message: dict[str, Any], user: dict[str, Any],
                            line_user_id: str | None, s: Settings, line: Any) -> list[dict[str, Any]]:
-    if not await db.can_manage_ocr(user):
+    is_expense_mode = pending.get("doc_type_hint") == "expense_claim"
+    if is_expense_mode:
+        if user.get("role") not in ("admin", "sales", "warehouse") or not user.get("is_active", True):
+            await db.clear_pending_ocr(int(user["id"]), line_user_id or "")
+            await _log("[image]", user, line_user_id, None, "expense_forbidden")
+            return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ส่งเบิกค่าใช้จ่าย")]
+    elif not await db.can_manage_ocr(user):
         await db.clear_pending_ocr(int(user["id"]), line_user_id or "")
         await _log("[image]", user, line_user_id, None, "ocr_forbidden")
         return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
@@ -6747,11 +6774,15 @@ async def handle_ocr_image(pending: dict[str, Any], message: dict[str, Any], use
         await _log("[image]", user, line_user_id, None, "ocr_bad_format")
         return [flex.text_message("⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP กรุณาส่งรูปเอกสารใหม่ (ระบบยังรอรูปเอกสารอยู่)")]
     try:
-        scan = await process_ocr_image(s, data, user, "line", pending.get("doc_type_hint"), line_user_id)
+        hint = "receipt" if is_expense_mode else pending.get("doc_type_hint")
+        scan = await process_ocr_image(s, data, user, "line", hint, line_user_id)
     except ocr.OcrError as exc:
         return [flex.text_message("⚠️ " + exc.message)]
     await db.clear_pending_ocr(int(user["id"]), line_user_id or "")
-    await _log("[image] ocr " + scan["scan_id"], user, line_user_id, None, "ocr_scanned")
+    await _log("[image] ocr " + scan["scan_id"], user, line_user_id, None,
+               "expense_scanned" if is_expense_mode else "ocr_scanned")
+    if is_expense_mode:
+        return await expense_confirm_messages(scan, user, s)
     return await ocr_review_messages(scan, user, s)
 
 
@@ -8664,6 +8695,659 @@ async def quote_line_messages(text: str, user: dict[str, Any], line_user_id: str
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     await _log(text, user, line_user_id, None, "quote_view")
     return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"))]
+
+
+
+# ================================================================== UO-26: Per-user personal expense reimbursement
+EXPENSE_ACTS = ("exo", "exf", "exc", "exx", "exd")
+EXPENSE_TTL_SECONDS = 900
+EXPENSE_ADMIN_FORBIDDEN = "หน้านี้สำหรับผู้ดูแลระบบ (admin) เท่านั้น"
+EXPENSE_USER_FORBIDDEN = "บัญชีนี้ไม่มีสิทธิ์ใช้งานระบบเบิกค่าใช้จ่ายส่วนตัว"
+
+
+def _expense_can_use(user: dict[str, Any] | None) -> bool:
+    return bool(user) and bool(user.get("is_active", True)) and user.get("role") in ("admin", "sales", "warehouse")
+
+
+def _exp_sig(secret: str, *parts: Any) -> str:
+    msg = "uo26-exp:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def expense_postback(secret: str, act: str, user_id: int, target_id: str, extra: str = "",
+                     now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + EXPENSE_TTL_SECONDS
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp, "i": target_id}
+    if extra:
+        fields["c"] = extra
+    fields["s"] = _exp_sig(secret, act, int(user_id), exp, target_id, extra)
+    return urlencode(fields)
+
+
+def _verify_expense_pb(secret: str, act: str, params: dict[str, list[str]], user: dict[str, Any]) -> tuple[str | None, str, str | None]:
+    """Return (target_id, extra, error_msg)."""
+    uid = (params.get("u") or [""])[0]
+    exp_s = (params.get("e") or [""])[0]
+    tid = (params.get("i") or [""])[0]
+    extra = (params.get("c") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if not uid.isdigit() or not exp_s.isdigit() or not tid or not sig:
+        return None, "", "ลิงก์ยืนยันไม่ถูกต้อง"
+    if int(uid) != int(user["id"]):
+        return None, "", "ปุ่มนี้ไม่ใช่ของบัญชีคุณ"
+    if int(exp_s) < int(time.time()):
+        return None, "", "⌛ ปุ่มนี้หมดอายุแล้ว กรุณาสั่งใหม่อีกครั้ง"
+    expected = _exp_sig(secret, act, int(uid), int(exp_s), tid, extra)
+    if not hmac.compare_digest(sig, expected):
+        return None, "", "ลายเซ็นปุ่มไม่ถูกต้อง"
+    return tid, extra, None
+
+
+def _resolve_expense_period(spec: str) -> tuple[dict[str, Any], str]:
+    """Convert parser period string into filter kwargs + Thai display label."""
+    today = db._bkk_today()
+    s = (spec or "month").strip()
+    if s == "today":
+        iso = today.isoformat()
+        return {"date_from": iso, "date_to": iso}, f"วันนี้ ({db.format_thai_date(iso)})"
+    if s == "month":
+        ym = today.strftime("%Y-%m")
+        return {"month": ym}, f"เดือน {today.month:02d}/{today.year + 543}"
+    if s == "year":
+        return {"year": today.year}, f"ปี {today.year + 543}"
+    if s.startswith("month:"):
+        ym = s.split(":", 1)[1]
+        parts = ym.split("-")
+        if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+            return {"month": ym}, f"เดือน {int(parts[1]):02d}/{int(parts[0]) + 543}"
+    if s.startswith("year:"):
+        yr = s.split(":", 1)[1]
+        if yr.isdigit():
+            return {"year": int(yr)}, f"ปี {int(yr) + 543}"
+    ym = today.strftime("%Y-%m")
+    return {"month": ym}, f"เดือน {today.month:02d}/{today.year + 543}"
+
+
+async def expense_menu_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                                s: Settings) -> list[dict[str, Any]]:
+    if not _expense_can_use(user):
+        await _log(text, user, line_user_id, None, "expense_forbidden")
+        return [flex.text_message("⛔ " + EXPENSE_USER_FORBIDDEN)]
+    start_th = db.format_thai_date(s.expense_start_date)
+    web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
+    await _log(text, user, line_user_id, None, "expense_menu_view")
+    return [flex.special_expense_menu_card(user, start_th, _web_url(s, web_path))]
+
+
+async def expense_start_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                                 s: Settings) -> list[dict[str, Any]]:
+    if not _expense_can_use(user):
+        await _log(text, user, line_user_id, None, "expense_forbidden")
+        return [flex.text_message("⛔ " + EXPENSE_USER_FORBIDDEN)]
+    if not line_user_id:
+        return [flex.text_message("กรุณาใช้คำสั่งนี้ในแชตส่วนตัวกับบอท")]
+    await db.start_pending_ocr(int(user["id"]), line_user_id, "expense_claim")
+    try:
+        if await db.get_pending_logistics_photo(line_user_id, user["id"]):
+            await db.clear_pending_logistics_photo(int(user["id"]), line_user_id)
+    except Exception:
+        log.exception("clearing logistics photo pending before expense scan failed")
+    await _log(text, user, line_user_id, None, "expense_pending_started")
+    start_th = db.format_thai_date(s.expense_start_date)
+    msg = (
+        "🧾 พร้อมสแกนใบเสร็จเบิกค่าใช้จ่ายส่วนตัวแล้วครับ\n"
+        "กรุณาส่งรูป ใบเสร็จ / บิลน้ำมัน / ทางด่วน / อาหาร / ที่พัก / อุปกรณ์ (JPEG, PNG หรือ WebP) ภายใน 10 นาที\n"
+        "AI จะอ่านข้อมูลและจัดหมวดหมู่ให้อัตโนมัติ พร้อมส่งการ์ดให้ตรวจสอบก่อนบันทึก "
+        f"(แยกจากบัญชีบริษัท · เริ่มเก็บยอดตั้งแต่ {start_th})\n"
+        "พิมพ์  ยกเลิก  หรือ  เสร็จ  เพื่อออกจากโหมดนี้"
+    )
+    if not s.effective_ocr_provider:
+        msg += "\n\n" + ocr.UNCONFIGURED_MSG
+    return [flex.text_message(msg)]
+
+
+async def expense_confirm_messages(scan: dict[str, Any], user: dict[str, Any], s: Settings,
+                                   *, category: str | None = None) -> list[dict[str, Any]]:
+    sid = scan["scan_id"]
+    ex = scan.get("extracted") or {}
+    cat = category if category in db.EXPENSE_CATEGORIES else ocr.classify_expense_category(ex)
+    desc = ocr.summarize_expense_items(ex)
+    secret = s.action_signing_secret
+    confirm_data = expense_postback(secret, "exf", user["id"], sid, cat)
+    cancel_data = expense_postback(secret, "exx", user["id"], sid)
+    quick_cats = [
+        ("⛽ ค่าน้ำมัน", "fuel"),
+        ("🛣️ ทางด่วน", "toll"),
+        ("🍜 อาหาร", "food"),
+        ("🏨 ที่พัก", "lodging"),
+        ("📎 อุปกรณ์", "supplies"),
+        ("📦 อื่น ๆ", "other"),
+    ]
+    cat_buttons = [
+        (lbl, expense_postback(secret, "exc", user["id"], sid, ck))
+        for lbl, ck in quick_cats if ck != cat
+    ][:6]
+    web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
+    return [flex.expense_confirm_card(
+        scan, cat, desc, confirm_data, cat_buttons, cancel_data,
+        start_date=s.expense_start_date,
+        start_date_th=db.format_thai_date(s.expense_start_date),
+        web_url=_web_url(s, web_path),
+    )]
+
+
+async def expense_summary_messages(cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None,
+                                   s: Settings) -> list[dict[str, Any]]:
+    if not _expense_can_use(user):
+        await _log(text, user, line_user_id, None, "expense_forbidden")
+        return [flex.text_message("⛔ " + EXPENSE_USER_FORBIDDEN)]
+    raw_q = str(cmd.query or "month")
+    focus_cat = raw_q.startswith("cat|")
+    period_spec = raw_q[4:] if focus_cat else raw_q
+    filt, label = _resolve_expense_period(period_spec)
+    all_claims = await db.list_expense_claims(user_id=int(user["id"]))
+    summary = db.summarize_expenses(all_claims, user_id=int(user["id"]), min_date=s.expense_start_date, **filt)
+    title = "🗂️ สรุปค่าใช้จ่ายแยกหมวด" if focus_cat else "🧾 สรุปค่าใช้จ่ายส่วนตัว"
+    owner_name = str(user.get("full_name") or user.get("username") or "ผู้ใช้")
+    web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
+    await _log(text, user, line_user_id, None, "expense_summary_view")
+    return [flex.expense_summary_card(
+        summary,
+        title=title,
+        period_label=label,
+        owner_name=owner_name,
+        start_date_th=db.format_thai_date(s.expense_start_date),
+        focus_category=focus_cat,
+        web_url=_web_url(s, web_path),
+    )]
+
+
+async def expense_list_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                                s: Settings) -> list[dict[str, Any]]:
+    if not _expense_can_use(user):
+        await _log(text, user, line_user_id, None, "expense_forbidden")
+        return [flex.text_message("⛔ " + EXPENSE_USER_FORBIDDEN)]
+    claims = await db.list_expense_claims(user_id=int(user["id"]))
+    cancel_btns = [
+        (f"❌ ยกเลิก {c['claim_id'][-4:]}", expense_postback(s.action_signing_secret, "exd", user["id"], c["claim_id"]))
+        for c in claims[:8] if c.get("status") == "pending"
+    ]
+    web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
+    await _log(text, user, line_user_id, None, "expense_list_view")
+    return [flex.expense_list_card(
+        claims, cancel_btns,
+        start_date_th=db.format_thai_date(s.expense_start_date),
+        web_url=_web_url(s, web_path),
+    )]
+
+
+async def expense_admin_summary_messages(cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None,
+                                         s: Settings) -> list[dict[str, Any]]:
+    if user.get("role") != "admin" or not user.get("is_active", True):
+        await _log(text, user, line_user_id, None, "expense_admin_forbidden")
+        return [flex.text_message("⛔ " + EXPENSE_ADMIN_FORBIDDEN)]
+    filt, label = _resolve_expense_period(str(cmd.query or "month"))
+    all_claims = await db.list_expense_claims()
+    summary = db.summarize_expenses(all_claims, min_date=s.expense_start_date, **filt)
+    await _log(text, user, line_user_id, None, "expense_admin_summary_view")
+    return [flex.expense_admin_summary_card(
+        summary,
+        period_label=label,
+        start_date_th=db.format_thai_date(s.expense_start_date),
+        web_url=_web_url(s, "/admin/expenses"),
+    )]
+
+
+async def handle_expense_postback(pact: str, params: dict[str, list[str]], user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not _expense_can_use(user):
+        return [flex.text_message("⛔ " + EXPENSE_USER_FORBIDDEN)]
+    tid, extra, err = _verify_expense_pb(s.action_signing_secret, pact, params, user)
+    if err or not tid:
+        return [flex.text_message("⚠️ " + (err or "คำสั่งไม่ถูกต้อง"))]
+
+    if pact == "exx":
+        await _log(f"[postback] expense cancel prompt {tid}", user, line_user_id, None, "expense_prompt_cancelled")
+        return [flex.text_message("ยกเลิกการส่งเบิกค่าใช้จ่ายแล้ว (ยังไม่มีการบันทึก)")]
+
+    if pact == "exd":
+        try:
+            claim, changed = await db.cancel_expense_claim(tid, user, line_user_id=line_user_id)
+        except db.ExpenseClaimError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] expense cancel {tid}", user, line_user_id, None, "expense_cancelled")
+        msg = f"✅ ยกเลิกรายการเบิก {claim['claim_id']} แล้ว" if changed else f"ℹ️ รายการ {claim['claim_id']} ถูกยกเลิกไว้แล้ว"
+        return [flex.text_message(msg)]
+
+    # Scan-based actions: exo (open), exc (change category), exf (finalize)
+    scan = await db.get_ocr_scan(tid)
+    if not scan:
+        return [flex.text_message(f"⚠️ ไม่พบเอกสารสแกน {tid}")]
+    # Non-admin can only submit their own scanned receipts
+    if user.get("role") != "admin" and scan.get("created_by_id") is not None and int(scan["created_by_id"]) != int(user["id"]):
+        return [flex.text_message("⛔ คุณไม่มีสิทธิ์ใช้เอกสารสแกนของผู้อื่น")]
+    if scan.get("status") == "cancelled":
+        return [flex.text_message(f"⚠️ เอกสารสแกน {tid} ถูกยกเลิกไปแล้ว")]
+
+    existing = await db.find_active_expense_by_scan(tid)
+    if existing:
+        return [flex.text_message(f"ℹ️ ใบเสร็จ {tid} ถูกส่งเบิกไปแล้วในรายการ {existing['claim_id']}")]
+
+    if pact in ("exo", "exc"):
+        cat = extra if (pact == "exc" and extra in db.EXPENSE_CATEGORIES) else None
+        return await expense_confirm_messages(scan, user, s, category=cat)
+
+    if pact == "exf":
+        ex = scan.get("extracted") or {}
+        cat = extra if extra in db.EXPENSE_CATEGORIES else ocr.classify_expense_category(ex)
+        desc = ocr.summarize_expense_items(ex)
+        try:
+            claim = await db.create_expense_claim(
+                {
+                    "scan_id": tid,
+                    "image_url": scan.get("image_url"),
+                    "expense_date": ex.get("doc_date"),
+                    "category": cat,
+                    "merchant": ex.get("party_name"),
+                    "description": desc,
+                    "ref_no": ex.get("ref_no"),
+                    "subtotal": ex.get("subtotal"),
+                    "vat": ex.get("vat"),
+                    "total": ex.get("total"),
+                    "payment_ref": ex.get("bank_ref"),
+                    "note": ex.get("note"),
+                },
+                user,
+                line_user_id=line_user_id,
+            )
+        except db.ExpenseClaimError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] expense created {claim['claim_id']} from {tid}", user, line_user_id, None, "expense_created")
+        cancel_data = expense_postback(s.action_signing_secret, "exd", user["id"], claim["claim_id"])
+        return [flex.expense_claim_card(
+            claim,
+            cancel_data=cancel_data,
+            start_date=s.expense_start_date,
+            start_date_th=db.format_thai_date(s.expense_start_date),
+        )]
+
+    return []
+
+
+class ExpenseCreateRequest(BaseModel):
+    user_id: int | None = None
+    expense_date: str | None = Field(default=None, max_length=20)
+    category: str = Field(default="other", max_length=30)
+    merchant: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=240)
+    ref_no: str | None = Field(default=None, max_length=100)
+    subtotal: Any = None
+    vat: Any = None
+    total: Any = None
+    payment_ref: str | None = Field(default=None, max_length=120)
+    note: str | None = Field(default=None, max_length=400)
+    scan_id: str | None = Field(default=None, max_length=64)
+    image_url: str | None = Field(default=None, max_length=600)
+
+
+class ExpenseUpdateRequest(BaseModel):
+    expense_date: str | None = Field(default=None, max_length=20)
+    category: str | None = Field(default=None, max_length=30)
+    merchant: str | None = Field(default=None, max_length=200)
+    description: str | None = Field(default=None, max_length=240)
+    ref_no: str | None = Field(default=None, max_length=100)
+    subtotal: Any = None
+    vat: Any = None
+    total: Any = None
+    payment_ref: str | None = Field(default=None, max_length=120)
+    note: str | None = Field(default=None, max_length=400)
+
+
+class ExpenseReviewRequest(BaseModel):
+    reason: str | None = Field(default=None, max_length=300)
+    reimbursement_ref: str | None = Field(default=None, max_length=120)
+
+
+def _register_uo26(app: FastAPI) -> None:
+    page_headers = LOGISTICS_PAGE_HEADERS
+
+    async def _exp_admin_user(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        if user.get("role") != "admin":
+            raise _admin_error(403, EXPENSE_ADMIN_FORBIDDEN)
+        return user
+
+    async def _exp_self_user(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        if not _expense_can_use(user):
+            raise _admin_error(403, EXPENSE_USER_FORBIDDEN)
+        return user
+
+    def _parse_filter_params(
+        s: Settings,
+        date_from: str | None,
+        date_to: str | None,
+        year: str | None,
+        month: str | None,
+        category: str | None,
+        status: str | None,
+        search: str | None,
+        include_before_start: bool,
+    ) -> dict[str, Any]:
+        df = _ocr_day(date_from)
+        dt = _ocr_day(date_to)
+        yr_v: int | None = None
+        if year and year.strip():
+            if not year.strip().isdigit():
+                raise _admin_error(400, "รูปแบบปีไม่ถูกต้อง (YYYY)")
+            yr_v = int(year.strip())
+            if yr_v >= 2400:
+                yr_v -= 543
+        mo_v: str | None = None
+        if month and month.strip():
+            if not re.fullmatch(r"\d{4}-\d{2}", month.strip()):
+                raise _admin_error(400, "รูปแบบเดือนไม่ถูกต้อง (YYYY-MM)")
+            mo_v = month.strip()
+        cat_v = category.strip().lower() if (category and category.strip()) else None
+        if cat_v and cat_v not in db.EXPENSE_CATEGORIES:
+            raise _admin_error(400, "หมวดหมู่ไม่ถูกต้อง")
+        st_v = status.strip().lower() if (status and status.strip()) else None
+        if st_v and st_v not in db.EXPENSE_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        min_d = None if include_before_start else s.expense_start_date
+        return {
+            "date_from": df, "date_to": dt, "year": yr_v, "month": mo_v,
+            "category": cat_v, "status": st_v, "search": search, "min_date": min_d,
+        }
+
+    # --- HTML pages ---
+    @app.get("/admin/expenses", response_class=HTMLResponse)
+    async def admin_expenses_page() -> HTMLResponse:
+        return HTMLResponse((STATIC_DIR / "admin-expenses.html").read_text(encoding="utf-8"), headers=page_headers)
+
+    @app.get("/my/expenses", response_class=HTMLResponse)
+    async def my_expenses_page() -> HTMLResponse:
+        return HTMLResponse((STATIC_DIR / "admin-expenses.html").read_text(encoding="utf-8"), headers=page_headers)
+
+    # --- Admin APIs (strictly admin-only) ---
+    @app.get("/api/admin/expenses/summary")
+    async def admin_expenses_summary(
+        request: Request,
+        user_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        all_claims = await db.list_expense_claims()
+        summary = db.summarize_expenses(all_claims, user_id=user_id, **flt)
+        users_raw = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users ORDER BY id ASC")
+        users = [{"id": u["id"], "username": u["username"], "full_name": u.get("full_name") or u["username"],
+                  "role": u["role"], "is_active": u.get("is_active", True)} for u in users_raw]
+        return JSONResponse({
+            "ok": True,
+            "mode": "admin",
+            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"]},
+            "start_date": s.expense_start_date,
+            "start_date_th": db.format_thai_date(s.expense_start_date),
+            "categories": db.EXPENSE_CATEGORY_TH,
+            "statuses": db.EXPENSE_STATUS_TH,
+            "today": db._bkk_today().isoformat(),
+            "users": users,
+            "summary": summary,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/expenses")
+    async def admin_expenses_list(
+        request: Request,
+        user_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> JSONResponse:
+        await _exp_admin_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        all_claims = await db.list_expense_claims()
+        items = db.filter_expense_claims(all_claims, user_id=user_id, **flt)
+        summary = db.summarize_expenses(all_claims, user_id=user_id, **flt)
+        return JSONResponse({
+            "ok": True,
+            "start_date": s.expense_start_date,
+            "start_date_th": db.format_thai_date(s.expense_start_date),
+            "items": [{k: v for k, v in c.items() if not k.startswith("_")} for c in items[:1000]],
+            "summary": summary,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses")
+    async def admin_expenses_create(request: Request, body: ExpenseCreateRequest) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        target_user = None
+        if body.user_id is not None and int(body.user_id) != int(me["id"]):
+            target_user = await db.get_user_by_id(int(body.user_id))
+            if not target_user:
+                raise _admin_error(404, "ไม่พบผู้ใช้ที่ระบุ")
+        try:
+            claim = await db.create_expense_claim(body.model_dump(exclude={"user_id"}), me, target_user=target_user)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        s: Settings = request.app.state.settings
+        warn = (f"วันที่ใบเสร็จ ({claim['expense_date']}) อยู่ก่อนวันที่เริ่มเก็บยอด ({db.format_thai_date(s.expense_start_date)})"
+                if claim["expense_date"] < s.expense_start_date else None)
+        return JSONResponse({"ok": True, "claim": claim, "warning": warn}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/admin/expenses/{claim_id}")
+    async def admin_expenses_update(request: Request, claim_id: str, body: ExpenseUpdateRequest) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        changes = body.model_dump(exclude_unset=True)
+        try:
+            claim = await db.update_expense_claim(claim_id, changes, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses/{claim_id}/approve")
+    async def admin_expenses_approve(request: Request, claim_id: str) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        try:
+            claim = await db.review_expense_claim(claim_id, "approve", me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses/{claim_id}/reject")
+    async def admin_expenses_reject(request: Request, claim_id: str, body: ExpenseReviewRequest | None = None) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        try:
+            claim = await db.review_expense_claim(claim_id, "reject", me, reason=(body.reason if body else None))
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses/{claim_id}/reimburse")
+    async def admin_expenses_reimburse(request: Request, claim_id: str, body: ExpenseReviewRequest | None = None) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        try:
+            claim = await db.review_expense_claim(
+                claim_id, "reimburse", me, reimbursement_ref=(body.reimbursement_ref if body else None))
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses/{claim_id}/cancel")
+    async def admin_expenses_cancel(request: Request, claim_id: str) -> JSONResponse:
+        me = await _exp_admin_user(request)
+        try:
+            claim, _changed = await db.cancel_expense_claim(claim_id, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/expenses/export")
+    async def admin_expenses_export(
+        request: Request,
+        format: str = "csv",
+        user_id: int | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> Response:
+        await _exp_admin_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        items = await db.list_expense_claims(user_id=user_id, **flt)
+        headers, rows = exports.export_expense_claims(items, db.EXPENSE_CATEGORY_TH, db.EXPENSE_STATUS_TH)
+        fmt = (format or "csv").strip().lower()
+        stamp = db._bkk_today().strftime("%Y%m%d")
+        if fmt == "xlsx":
+            content = exports.to_xlsx("expenses", headers, rows)
+            return Response(content=content,
+                            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            headers={"Content-Disposition": f'attachment; filename="expenses-{stamp}.xlsx"',
+                                     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        content = exports.to_csv(headers, rows)
+        return Response(content=content, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="expenses-{stamp}.csv"',
+                                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    # --- Personal self-service APIs (strictly scoped to logged-in user's own user_id) ---
+    @app.get("/api/my/expenses/summary")
+    async def my_expenses_summary(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> JSONResponse:
+        me = await _exp_self_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        own_claims = await db.list_expense_claims(user_id=int(me["id"]))
+        summary = db.summarize_expenses(own_claims, user_id=int(me["id"]), **flt)
+        return JSONResponse({
+            "ok": True,
+            "mode": "self",
+            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"]},
+            "start_date": s.expense_start_date,
+            "start_date_th": db.format_thai_date(s.expense_start_date),
+            "categories": db.EXPENSE_CATEGORY_TH,
+            "statuses": db.EXPENSE_STATUS_TH,
+            "today": db._bkk_today().isoformat(),
+            "users": [],
+            "summary": summary,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/my/expenses")
+    async def my_expenses_list(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> JSONResponse:
+        me = await _exp_self_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        own_claims = await db.list_expense_claims(user_id=int(me["id"]))
+        items = db.filter_expense_claims(own_claims, user_id=int(me["id"]), **flt)
+        summary = db.summarize_expenses(own_claims, user_id=int(me["id"]), **flt)
+        return JSONResponse({
+            "ok": True,
+            "start_date": s.expense_start_date,
+            "start_date_th": db.format_thai_date(s.expense_start_date),
+            "items": [{k: v for k, v in c.items() if not k.startswith("_")} for c in items[:1000]],
+            "summary": summary,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/my/expenses")
+    async def my_expenses_create(request: Request, body: ExpenseCreateRequest) -> JSONResponse:
+        me = await _exp_self_user(request)
+        try:
+            claim = await db.create_expense_claim(body.model_dump(exclude={"user_id"}), me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        s: Settings = request.app.state.settings
+        warn = (f"วันที่ใบเสร็จ ({claim['expense_date']}) อยู่ก่อนวันที่เริ่มเก็บยอด ({db.format_thai_date(s.expense_start_date)})"
+                if claim["expense_date"] < s.expense_start_date else None)
+        return JSONResponse({"ok": True, "claim": claim, "warning": warn}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.patch("/api/my/expenses/{claim_id}")
+    async def my_expenses_update(request: Request, claim_id: str, body: ExpenseUpdateRequest) -> JSONResponse:
+        me = await _exp_self_user(request)
+        changes = body.model_dump(exclude_unset=True)
+        try:
+            claim = await db.update_expense_claim(claim_id, changes, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/my/expenses/{claim_id}/cancel")
+    async def my_expenses_cancel(request: Request, claim_id: str) -> JSONResponse:
+        me = await _exp_self_user(request)
+        try:
+            claim, _changed = await db.cancel_expense_claim(claim_id, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/my/expenses/export")
+    async def my_expenses_export(
+        request: Request,
+        format: str = "csv",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        year: str | None = None,
+        month: str | None = None,
+        category: str | None = None,
+        status: str | None = None,
+        search: str | None = None,
+        include_before_start: bool = False,
+    ) -> Response:
+        me = await _exp_self_user(request)
+        s: Settings = request.app.state.settings
+        flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
+        items = await db.list_expense_claims(user_id=int(me["id"]), **flt)
+        headers, rows = exports.export_expense_claims(items, db.EXPENSE_CATEGORY_TH, db.EXPENSE_STATUS_TH)
+        fmt = (format or "csv").strip().lower()
+        stamp = db._bkk_today().strftime("%Y%m%d")
+        if fmt == "xlsx":
+            content = exports.to_xlsx("my-expenses", headers, rows)
+            return Response(content=content,
+                            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                            headers={"Content-Disposition": f'attachment; filename="my-expenses-{stamp}.xlsx"',
+                                     "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+        content = exports.to_csv(headers, rows)
+        return Response(content=content, media_type="text/csv; charset=utf-8",
+                        headers={"Content-Disposition": f'attachment; filename="my-expenses-{stamp}.csv"',
+                                 "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
 
 
 app = create_app()

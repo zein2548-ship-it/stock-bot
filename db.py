@@ -6468,3 +6468,614 @@ async def backup_collect() -> dict[str, Any]:
                        "data": _backup_scrub(_backup_jsonable(parsed))})
     data["business_events"] = events
     return data
+
+
+# ------------------------------------------------------------------ UO-26: Per-user personal expense claims
+# Stored strictly as append-only JSON snapshots in chatbot_logs (response_type = 'expense_claim'),
+# completely separate from company accounting_entry, stock, and sales. Zero SQL migration needed.
+EXPENSE_CLAIM_EVENT = "expense_claim"
+EXPENSE_CATEGORIES = ("fuel", "toll", "parking", "food", "lodging", "travel", "supplies", "other")
+EXPENSE_CATEGORY_TH = {
+    "fuel": "ค่าน้ำมัน",
+    "toll": "ค่าทางด่วน",
+    "parking": "ค่าจอดรถ",
+    "food": "ค่าอาหารและเครื่องดื่ม",
+    "lodging": "ค่าที่พัก",
+    "travel": "ค่าเดินทางอื่น ๆ",
+    "supplies": "ค่าอุปกรณ์/สำนักงาน",
+    "other": "ค่าใช้จ่ายอื่น ๆ",
+}
+EXPENSE_STATUSES = ("pending", "approved", "reimbursed", "rejected", "cancelled")
+EXPENSE_ACTIVE_STATUSES = ("pending", "approved", "reimbursed")
+EXPENSE_STATUS_TH = {
+    "pending": "รออนุมัติ",
+    "approved": "อนุมัติแล้ว",
+    "reimbursed": "จ่ายคืนแล้ว",
+    "rejected": "ไม่อนุมัติ",
+    "cancelled": "ยกเลิก",
+}
+
+
+class ExpenseClaimError(Exception):
+    def __init__(self, message: str, status: int = 400, existing_claim_id: str | None = None) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+        self.existing_claim_id = existing_claim_id
+
+
+def _bkk_now_iso() -> str:
+    from datetime import datetime, timedelta, timezone
+
+    return datetime.now(timezone(timedelta(hours=7))).isoformat(timespec="seconds")
+
+
+def format_thai_date(iso_date: str | None) -> str:
+    """Format YYYY-MM-DD as short Thai Buddhist date e.g. '24 ธ.ค. 2569'."""
+    from datetime import date as _date
+
+    months_th = ("", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+                 "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.")
+    try:
+        d = _date.fromisoformat(str(iso_date or "")[:10])
+        return f"{d.day} {months_th[d.month]} {d.year + 543}"
+    except Exception:
+        return str(iso_date or "-")
+
+
+def _exp_decimal(v: Any, *, field: str = "ยอดรวม", required: bool = False, positive: bool = False) -> float | None:
+    from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+
+    if v is None or (isinstance(v, str) and not v.strip()):
+        if required:
+            raise ExpenseClaimError(f"กรุณาระบุ{field}")
+        return None
+    s = str(v).strip().replace(",", "").replace("฿", "").replace("บาท", "").strip()
+    try:
+        d = Decimal(s)
+    except (InvalidOperation, ValueError):
+        raise ExpenseClaimError(f"{field}ไม่ถูกต้อง")
+    if not d.is_finite():
+        raise ExpenseClaimError(f"{field}ไม่ถูกต้อง")
+    if positive and d <= 0:
+        raise ExpenseClaimError(f"{field}ต้องมากกว่า 0")
+    if not positive and d < 0:
+        raise ExpenseClaimError(f"{field}ต้องไม่ติดลบ")
+    if d > Decimal("100000000"):
+        raise ExpenseClaimError(f"{field}สูงเกินกำหนด")
+    return float(d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+
+def _exp_date(v: Any) -> str:
+    from datetime import date as _date
+
+    if v is None or (isinstance(v, str) and not v.strip()):
+        return _bkk_today().isoformat()
+    s = str(v).strip()[:10]
+    try:
+        return _date.fromisoformat(s).isoformat()
+    except ValueError:
+        raise ExpenseClaimError("รูปแบบวันที่ใบเสร็จไม่ถูกต้อง (ต้องเป็น YYYY-MM-DD)")
+
+
+def _exp_category(v: Any) -> str:
+    c = str(v or "other").strip().lower()
+    if c not in EXPENSE_CATEGORIES:
+        raise ExpenseClaimError("หมวดหมู่ค่าใช้จ่ายไม่ถูกต้อง")
+    return c
+
+
+def _exp_txt(v: Any, n: int = 200) -> str | None:
+    if v is None:
+        return None
+    s = " ".join(str(v).split()).strip()
+    return s[:n] if s else None
+
+
+def new_expense_claim_id() -> str:
+    import secrets
+
+    ymd = _bkk_today().strftime("%y%m%d")
+    code = "".join(secrets.choice(_OCR_ALPHABET) for _ in range(4))
+    return f"EXP-{ymd}-{code}"
+
+
+async def _expense_lock(conn: Any, key: str) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo26-exp:" + key,))
+
+
+async def _expense_append(conn: Any, state: dict[str, Any], actor: dict[str, Any] | None,
+                          line_user_id: str | None = None) -> None:
+    import json
+
+    clean = {k: v for k, v in state.items() if not k.startswith("_")}
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        ((actor or {}).get("id"), line_user_id, json.dumps(clean, ensure_ascii=False, default=str), EXPENSE_CLAIM_EVENT),
+    )
+
+
+async def _expense_latest(conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for d in await _rows_of_type(EXPENSE_CLAIM_EVENT, conn):
+        cid = str(d.get("claim_id") or "")
+        if cid:
+            latest[cid] = d
+    return latest
+
+
+async def get_expense_claim(claim_id: str) -> dict[str, Any] | None:
+    return (await _expense_latest()).get(str(claim_id or "").strip())
+
+
+async def find_active_expense_by_scan(scan_id: str) -> dict[str, Any] | None:
+    sid = str(scan_id or "").strip()
+    if not sid:
+        return None
+    for c in (await _expense_latest()).values():
+        if c.get("scan_id") == sid and c.get("status") not in ("cancelled", "rejected"):
+            return c
+    return None
+
+
+async def create_expense_claim(data: dict[str, Any], actor: dict[str, Any],
+                               *, target_user: dict[str, Any] | None = None,
+                               line_user_id: str | None = None) -> dict[str, Any]:
+    """Create a personal expense claim. Non-admin can only create for themselves."""
+    if not actor or not actor.get("is_active", True):
+        raise ExpenseClaimError("บัญชีของคุณไม่มีสิทธิ์ใช้งาน", 403)
+    owner = actor
+    if target_user is not None and int(target_user["id"]) != int(actor["id"]):
+        if actor.get("role") != "admin":
+            raise ExpenseClaimError("ไม่สามารถบันทึกรายการเบิกแทนผู้อื่นได้", 403)
+        owner = target_user
+
+    total = _exp_decimal(data.get("total"), field="ยอดรวม", required=True, positive=True)
+    subtotal = _exp_decimal(data.get("subtotal"), field="ยอดก่อน VAT", required=False, positive=False)
+    vat = _exp_decimal(data.get("vat"), field="VAT", required=False, positive=False)
+    expense_date = _exp_date(data.get("expense_date"))
+    category = _exp_category(data.get("category") or "other")
+    merchant = _exp_txt(data.get("merchant"), 200)
+    description = _exp_txt(data.get("description"), 240)
+    ref_no = _exp_txt(data.get("ref_no"), 100)
+    payment_ref = _exp_txt(data.get("payment_ref"), 120)
+    note = _exp_txt(data.get("note"), 400)
+    scan_id = _exp_txt(data.get("scan_id"), 64)
+    image_url = _exp_txt(data.get("image_url"), 600)
+    now = _bkk_now_iso()
+
+    async with _get_pool().connection() as conn, conn.transaction():
+        await _expense_lock(conn, f"scan:{scan_id}" if scan_id else f"user:{owner['id']}")
+        latest = await _expense_latest(conn)
+        if scan_id:
+            for existing in latest.values():
+                if existing.get("scan_id") == scan_id and existing.get("status") not in ("cancelled", "rejected"):
+                    raise ExpenseClaimError(
+                        f"ใบเสร็จ {scan_id} ถูกส่งเบิกไปแล้วในรายการ {existing['claim_id']}",
+                        status=409,
+                        existing_claim_id=existing["claim_id"],
+                    )
+        cid = new_expense_claim_id()
+        while cid in latest:
+            cid = new_expense_claim_id()
+        state: dict[str, Any] = {
+            "claim_id": cid,
+            "user_id": int(owner["id"]),
+            "username": str(owner.get("username") or ""),
+            "full_name": str(owner.get("full_name") or owner.get("username") or ""),
+            "line_user_id": line_user_id or owner.get("line_user_id"),
+            "scan_id": scan_id,
+            "image_url": image_url,
+            "expense_date": expense_date,
+            "category": category,
+            "merchant": merchant,
+            "description": description,
+            "ref_no": ref_no,
+            "subtotal": subtotal,
+            "vat": vat,
+            "total": total,
+            "payment_ref": payment_ref,
+            "note": note,
+            "status": "pending",
+            "created_at": now,
+            "updated_at": now,
+            "reviewed_by_id": None,
+            "reviewed_by_name": None,
+            "reviewed_at": None,
+            "reject_reason": None,
+            "reimbursed_at": None,
+            "reimbursement_ref": None,
+        }
+        await _expense_append(conn, state, actor, line_user_id)
+        return state
+
+
+async def update_expense_claim(claim_id: str, changes: dict[str, Any], actor: dict[str, Any],
+                               *, line_user_id: str | None = None) -> dict[str, Any]:
+    """Owner may edit only their own pending claim; admin may edit any non-cancelled claim."""
+    if not actor or not actor.get("is_active", True):
+        raise ExpenseClaimError("บัญชีของคุณไม่มีสิทธิ์ใช้งาน", 403)
+    cid = str(claim_id or "").strip()
+    is_admin = actor.get("role") == "admin"
+    async with _get_pool().connection() as conn, conn.transaction():
+        await _expense_lock(conn, cid)
+        cur = (await _expense_latest(conn)).get(cid)
+        if not cur:
+            raise ExpenseClaimError(f"ไม่พบรายการเบิก {cid}", 404)
+        is_owner = int(cur.get("user_id") or 0) == int(actor["id"])
+        if not is_admin:
+            if not is_owner:
+                raise ExpenseClaimError("คุณไม่มีสิทธิ์แก้ไขรายการเบิกของผู้อื่น", 403)
+            if cur.get("status") != "pending":
+                raise ExpenseClaimError("แก้ไขได้เฉพาะรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
+        elif cur.get("status") == "cancelled":
+            raise ExpenseClaimError("ไม่สามารถแก้ไขรายการที่ยกเลิกแล้วได้", 400)
+
+        new = dict(cur)
+        if "expense_date" in changes and changes["expense_date"] is not None:
+            new["expense_date"] = _exp_date(changes["expense_date"])
+        if "category" in changes and changes["category"] is not None:
+            new["category"] = _exp_category(changes["category"])
+        if "merchant" in changes:
+            new["merchant"] = _exp_txt(changes["merchant"], 200)
+        if "description" in changes:
+            new["description"] = _exp_txt(changes["description"], 240)
+        if "ref_no" in changes:
+            new["ref_no"] = _exp_txt(changes["ref_no"], 100)
+        if "payment_ref" in changes:
+            new["payment_ref"] = _exp_txt(changes["payment_ref"], 120)
+        if "note" in changes:
+            new["note"] = _exp_txt(changes["note"], 400)
+        if "subtotal" in changes:
+            new["subtotal"] = _exp_decimal(changes["subtotal"], field="ยอดก่อน VAT", required=False, positive=False)
+        if "vat" in changes:
+            new["vat"] = _exp_decimal(changes["vat"], field="VAT", required=False, positive=False)
+        if "total" in changes and changes["total"] is not None:
+            new["total"] = _exp_decimal(changes["total"], field="ยอดรวม", required=True, positive=True)
+        new["updated_at"] = _bkk_now_iso()
+        await _expense_append(conn, new, actor, line_user_id)
+        return new
+
+
+async def cancel_expense_claim(claim_id: str, actor: dict[str, Any],
+                               *, line_user_id: str | None = None) -> tuple[dict[str, Any], bool]:
+    """Owner may cancel only their own pending claim; admin may cancel pending/approved/rejected."""
+    if not actor or not actor.get("is_active", True):
+        raise ExpenseClaimError("บัญชีของคุณไม่มีสิทธิ์ใช้งาน", 403)
+    cid = str(claim_id or "").strip()
+    is_admin = actor.get("role") == "admin"
+    async with _get_pool().connection() as conn, conn.transaction():
+        await _expense_lock(conn, cid)
+        cur = (await _expense_latest(conn)).get(cid)
+        if not cur:
+            raise ExpenseClaimError(f"ไม่พบรายการเบิก {cid}", 404)
+        is_owner = int(cur.get("user_id") or 0) == int(actor["id"])
+        if not is_admin and not is_owner:
+            raise ExpenseClaimError("คุณไม่มีสิทธิ์ยกเลิกรายการเบิกของผู้อื่น", 403)
+        if cur.get("status") == "cancelled":
+            return cur, False
+        if not is_admin and cur.get("status") != "pending":
+            raise ExpenseClaimError("ยกเลิกได้เฉพาะรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
+        if is_admin and cur.get("status") == "reimbursed":
+            raise ExpenseClaimError("รายการที่จ่ายคืนแล้วไม่สามารถยกเลิกได้", 400)
+        new = dict(cur)
+        new["status"] = "cancelled"
+        new["updated_at"] = _bkk_now_iso()
+        await _expense_append(conn, new, actor, line_user_id)
+        return new, True
+
+
+async def review_expense_claim(claim_id: str, action: str, actor: dict[str, Any],
+                               *, reason: str | None = None, reimbursement_ref: str | None = None,
+                               line_user_id: str | None = None) -> dict[str, Any]:
+    """Admin-only state transitions: approve (pending->approved), reject (pending->rejected),
+    reimburse (pending|approved->reimbursed)."""
+    if not actor or not actor.get("is_active", True) or actor.get("role") != "admin":
+        raise ExpenseClaimError("เฉพาะผู้ดูแลระบบ (admin) เท่านั้นที่อนุมัติ/ไม่อนุมัติ/จ่ายคืนได้", 403)
+    act = str(action or "").strip().lower()
+    if act not in ("approve", "reject", "reimburse"):
+        raise ExpenseClaimError("การดำเนินการไม่ถูกต้อง", 400)
+    cid = str(claim_id or "").strip()
+    now = _bkk_now_iso()
+    reviewer_name = str(actor.get("full_name") or actor.get("username") or "admin")
+
+    async with _get_pool().connection() as conn, conn.transaction():
+        await _expense_lock(conn, cid)
+        cur = (await _expense_latest(conn)).get(cid)
+        if not cur:
+            raise ExpenseClaimError(f"ไม่พบรายการเบิก {cid}", 404)
+        st = cur.get("status")
+        if act == "approve":
+            if st != "pending":
+                raise ExpenseClaimError(f"อนุมัติได้เฉพาะรายการรออนุมัติ (สถานะปัจจุบัน: {EXPENSE_STATUS_TH.get(st, st)})", 400)
+            new = dict(cur)
+            new["status"] = "approved"
+            new["reviewed_by_id"] = int(actor["id"])
+            new["reviewed_by_name"] = reviewer_name
+            new["reviewed_at"] = now
+            new["reject_reason"] = None
+            new["updated_at"] = now
+        elif act == "reject":
+            if st != "pending":
+                raise ExpenseClaimError(f"ปฏิเสธได้เฉพาะรายการรออนุมัติ (สถานะปัจจุบัน: {EXPENSE_STATUS_TH.get(st, st)})", 400)
+            new = dict(cur)
+            new["status"] = "rejected"
+            new["reviewed_by_id"] = int(actor["id"])
+            new["reviewed_by_name"] = reviewer_name
+            new["reviewed_at"] = now
+            new["reject_reason"] = _exp_txt(reason, 300)
+            new["updated_at"] = now
+        else:  # reimburse
+            if st not in ("pending", "approved"):
+                raise ExpenseClaimError(f"บันทึกจ่ายคืนได้เฉพาะรายการรออนุมัติหรืออนุมัติแล้ว (สถานะปัจจุบัน: {EXPENSE_STATUS_TH.get(st, st)})", 400)
+            new = dict(cur)
+            new["status"] = "reimbursed"
+            if not new.get("reviewed_by_id"):
+                new["reviewed_by_id"] = int(actor["id"])
+                new["reviewed_by_name"] = reviewer_name
+                new["reviewed_at"] = now
+            new["reimbursed_at"] = now
+            new["reimbursement_ref"] = _exp_txt(reimbursement_ref, 120)
+            new["updated_at"] = now
+        await _expense_append(conn, new, actor, line_user_id)
+        return new
+
+
+def filter_expense_claims(
+    claims: list[dict[str, Any]],
+    *,
+    user_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    year: int | str | None = None,
+    month: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    min_date: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    """Filter personal expense claims in memory (exact YYYY-MM-DD comparisons in Bangkok TZ)."""
+    out: list[dict[str, Any]] = []
+    yr_prefix = f"{int(year):04d}-" if year is not None and str(year).strip() else None
+    mo_prefix = f"{str(month).strip()}-" if month and str(month).strip() else None
+    q = (search or "").strip().lower()
+    for c in claims:
+        if user_id is not None and int(c.get("user_id") or 0) != int(user_id):
+            continue
+        ed = str(c.get("expense_date") or "")[:10]
+        if min_date and ed and ed < min_date:
+            continue
+        if date_from and ed and ed < date_from:
+            continue
+        if date_to and ed and ed > date_to:
+            continue
+        if yr_prefix and not ed.startswith(yr_prefix):
+            continue
+        if mo_prefix and not ed.startswith(mo_prefix):
+            continue
+        if category and c.get("category") != category:
+            continue
+        if status and c.get("status") != status:
+            continue
+        if q:
+            hay = " ".join(str(c.get(k) or "") for k in (
+                "claim_id", "merchant", "description", "ref_no", "note", "full_name", "username", "payment_ref"
+            )).lower()
+            if q not in hay:
+                continue
+        out.append(c)
+    out.sort(key=lambda c: (str(c.get("expense_date") or ""), str(c.get("created_at") or ""), int(c.get("_log_id") or 0)), reverse=True)
+    return out
+
+
+def summarize_expenses(
+    claims: list[dict[str, Any]],
+    *,
+    user_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    year: int | str | None = None,
+    month: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    min_date: str | None = None,
+    search: str | None = None,
+) -> dict[str, Any]:
+    """Aggregate personal expense claims with exact Decimal arithmetic.
+    Excludes rejected and cancelled claims from active reimbursable totals and breakdowns,
+    while counting them separately."""
+    from decimal import Decimal, ROUND_HALF_UP
+
+    def _d(v: Any) -> Decimal:
+        try:
+            return Decimal(str(v or 0))
+        except Exception:
+            return Decimal("0")
+
+    def _f(d: Decimal) -> float:
+        return float(d.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP))
+
+    selected = filter_expense_claims(
+        claims, user_id=user_id, date_from=date_from, date_to=date_to,
+        year=year, month=month, category=category, status=status,
+        min_date=min_date, search=search,
+    )
+
+    total_active = Decimal("0")
+    pending_total = Decimal("0")
+    approved_total = Decimal("0")
+    reimbursed_total = Decimal("0")
+    rejected_total = Decimal("0")
+    cancelled_total = Decimal("0")
+    claim_count = 0
+    pending_count = 0
+    approved_count = 0
+    reimbursed_count = 0
+    rejected_count = 0
+    cancelled_count = 0
+
+    day_map: dict[str, dict[str, Any]] = {}
+    month_map: dict[str, dict[str, Any]] = {}
+    year_map: dict[str, dict[str, Any]] = {}
+    user_map: dict[int, dict[str, Any]] = {}
+    cat_map: dict[str, dict[str, Any]] = {}
+
+    for c in selected:
+        amt = _d(c.get("total"))
+        st = str(c.get("status") or "pending")
+        if st == "rejected":
+            rejected_total += amt
+            rejected_count += 1
+            continue
+        if st == "cancelled":
+            cancelled_total += amt
+            cancelled_count += 1
+            continue
+
+        claim_count += 1
+        total_active += amt
+        if st == "pending":
+            pending_total += amt
+            pending_count += 1
+        elif st == "approved":
+            approved_total += amt
+            approved_count += 1
+        elif st == "reimbursed":
+            reimbursed_total += amt
+            reimbursed_count += 1
+
+        ed = str(c.get("expense_date") or "")[:10]
+        ym = ed[:7] if len(ed) >= 7 else ""
+        yr = ed[:4] if len(ed) >= 4 else ""
+        cat = str(c.get("category") or "other")
+        uid = int(c.get("user_id") or 0)
+
+        if ed:
+            dm = day_map.setdefault(ed, {"date": ed, "count": 0, "total": Decimal("0")})
+            dm["count"] += 1
+            dm["total"] += amt
+        if ym:
+            mm = month_map.setdefault(ym, {"month": ym, "count": 0, "total": Decimal("0")})
+            mm["count"] += 1
+            mm["total"] += amt
+        if yr:
+            yy = year_map.setdefault(yr, {"year": yr, "count": 0, "total": Decimal("0")})
+            yy["count"] += 1
+            yy["total"] += amt
+
+        um = user_map.setdefault(uid, {
+            "user_id": uid,
+            "full_name": str(c.get("full_name") or c.get("username") or f"User #{uid}"),
+            "username": str(c.get("username") or ""),
+            "count": 0,
+            "total": Decimal("0"),
+            "pending_total": Decimal("0"),
+            "approved_total": Decimal("0"),
+            "reimbursed_total": Decimal("0"),
+            "pending_count": 0,
+            "_cats": {},
+        })
+        um["count"] += 1
+        um["total"] += amt
+        if st == "pending":
+            um["pending_total"] += amt
+            um["pending_count"] += 1
+        elif st == "approved":
+            um["approved_total"] += amt
+        elif st == "reimbursed":
+            um["reimbursed_total"] += amt
+        um["_cats"][cat] = um["_cats"].get(cat, Decimal("0")) + amt
+
+        cm = cat_map.setdefault(cat, {
+            "category": cat,
+            "label": EXPENSE_CATEGORY_TH.get(cat, cat),
+            "count": 0,
+            "total": Decimal("0"),
+            "items": [],
+        })
+        cm["count"] += 1
+        cm["total"] += amt
+        cm["items"].append({
+            "claim_id": c.get("claim_id"),
+            "expense_date": ed,
+            "merchant": c.get("merchant") or "",
+            "description": c.get("description") or c.get("note") or "",
+            "total": _f(amt),
+            "status": st,
+            "full_name": c.get("full_name") or c.get("username") or "",
+        })
+
+    by_day = [{"date": k, "count": v["count"], "total": _f(v["total"])}
+              for k, v in sorted(day_map.items(), reverse=True)]
+    by_month = [{"month": k, "count": v["count"], "total": _f(v["total"])}
+                for k, v in sorted(month_map.items(), reverse=True)]
+    by_year = [{"year": k, "count": v["count"], "total": _f(v["total"])}
+               for k, v in sorted(year_map.items(), reverse=True)]
+    by_user = []
+    for v in sorted(user_map.values(), key=lambda x: (-x["total"], x["full_name"])):
+        ucats = [
+            {"category": ck, "label": EXPENSE_CATEGORY_TH.get(ck, ck), "total": _f(cv)}
+            for ck, cv in sorted(v["_cats"].items(), key=lambda kv: -kv[1])
+        ]
+        by_user.append({
+            "user_id": v["user_id"],
+            "full_name": v["full_name"],
+            "username": v["username"],
+            "count": v["count"],
+            "total": _f(v["total"]),
+            "pending_total": _f(v["pending_total"]),
+            "approved_total": _f(v["approved_total"]),
+            "reimbursed_total": _f(v["reimbursed_total"]),
+            "pending_count": v["pending_count"],
+            "categories": ucats,
+        })
+    by_category = []
+    for v in sorted(cat_map.values(), key=lambda x: (-x["total"], x["category"])):
+        by_category.append({
+            "category": v["category"],
+            "label": v["label"],
+            "count": v["count"],
+            "total": _f(v["total"]),
+            "items": v["items"],
+        })
+
+    return {
+        "total_active": _f(total_active),
+        "pending_total": _f(pending_total),
+        "approved_total": _f(approved_total),
+        "reimbursed_total": _f(reimbursed_total),
+        "rejected_total": _f(rejected_total),
+        "cancelled_total": _f(cancelled_total),
+        "claim_count": claim_count,
+        "pending_count": pending_count,
+        "approved_count": approved_count,
+        "reimbursed_count": reimbursed_count,
+        "rejected_count": rejected_count,
+        "cancelled_count": cancelled_count,
+        "total_all_count": len(selected),
+        "by_day": by_day,
+        "by_month": by_month,
+        "by_year": by_year,
+        "by_user": by_user,
+        "by_category": by_category,
+    }
+
+
+async def list_expense_claims(
+    *,
+    user_id: int | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+    year: int | str | None = None,
+    month: str | None = None,
+    category: str | None = None,
+    status: str | None = None,
+    min_date: str | None = None,
+    search: str | None = None,
+) -> list[dict[str, Any]]:
+    claims = list((await _expense_latest()).values())
+    return filter_expense_claims(
+        claims, user_id=user_id, date_from=date_from, date_to=date_to,
+        year=year, month=month, category=category, status=status,
+        min_date=min_date, search=search,
+    )
