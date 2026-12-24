@@ -143,6 +143,52 @@
       .toolbar .add-desktop { display: none; }
     }
     @media (min-width: 821px) { .fab { display: none; } }
+    /* UO-33: Product Category Report Tab & Print */
+    .prod-tabs { display: flex; gap: 6px; margin-bottom: 14px; border-bottom: 2px solid var(--border); padding-bottom: 0; }
+    .prod-tab { background: none; border: none; border-bottom: 3px solid transparent; padding: 10px 16px; font-size: 14px;
+                font-weight: 700; color: var(--muted); cursor: pointer; margin-bottom: -2px; border-radius: 8px 8px 0 0; }
+    .prod-tab:hover { color: var(--dark); background: #f8fafc; }
+    .prod-tab.active { color: var(--green-dark); border-bottom-color: var(--green); background: #f0fdf4; }
+    .cat-kpi-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 14px; }
+    .cat-kpi { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+    .cat-kpi .k-lbl { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .cat-kpi .k-val { font-size: 20px; font-weight: 800; color: var(--dark); margin-top: 4px; font-variant-numeric: tabular-nums; }
+    .cat-kpi.good .k-val { color: #059669; }
+    .cat-kpi.warn .k-val { color: #dc2626; }
+    .cat-kpi.amber .k-val { color: #d97706; }
+    .cat-kpi.cost .k-val { color: #7c3aed; }
+    .rep-toolbar { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; margin-bottom: 14px; background: #fff;
+                   border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+    .rep-toolbar input[type="search"], .rep-toolbar select { padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; }
+    .rep-toolbar input[type="search"] { flex: 1 1 200px; min-width: 160px; }
+    .rep-toolbar label.chk { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; font-weight: 600; color: var(--dark); margin: 0; cursor: pointer; }
+    .cat-group { background: #fff; border: 1px solid var(--border); border-radius: 12px; margin-bottom: 12px; overflow: hidden; }
+    .cat-group > summary { list-style: none; cursor: pointer; padding: 12px 14px; background: #f8fafc; border-bottom: 1px solid var(--border);
+                           display: flex; justify-content: space-between; align-items: center; gap: 10px; flex-wrap: wrap; font-weight: 700; }
+    .cat-group > summary::-webkit-details-marker { display: none; }
+    .cat-group .cat-meta { font-size: 13px; font-weight: 600; color: var(--muted); display: flex; gap: 10px; flex-wrap: wrap; }
+    .cat-table-wrap { overflow-x: auto; }
+    .cat-table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    .cat-table th, .cat-table td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; white-space: nowrap; }
+    .cat-table th { background: #fcfcfd; color: #334155; font-weight: 700; font-size: 12px; }
+    .cat-table td.num, .cat-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .cat-table tr.sub-row td { background: #f1f5f9; font-weight: 700; border-top: 2px solid #cbd5e1; }
+    .cat-grand { background: #fff; border: 2px solid var(--green); border-radius: 12px; padding: 12px 14px; margin-top: 14px; }
+    .cat-grand h3 { margin: 0 0 8px; font-size: 15px; color: var(--green-dark); }
+    .cat-badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+    .cat-badge.low { background: #fee2e2; color: #991b1b; }
+    .cat-badge.ok { background: #dcfce7; color: #166534; }
+    .cat-badge.zero { background: #fef3c7; color: #92400e; }
+    .cat-badge.off { background: #f3f4f6; color: #6b7280; }
+    #catPrintHeader { display: none; margin-bottom: 12px; border-bottom: 2px solid #0f172a; padding-bottom: 8px; }
+    @media print {
+      .topbar, .adminnav, .prod-tabs, .rep-toolbar, .no-print, .fab, #lowStockBanner, #storageNotice, #panelCatalog { display: none !important; }
+      body, main.page { background: #fff !important; padding: 0 !important; max-width: 100% !important; }
+      #panelReport { display: block !important; }
+      #catPrintHeader { display: block !important; }
+      .cat-group { break-inside: avoid-page; border-color: #94a3b8; }
+      .cat-group > summary { background: #f1f5f9 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+    }
   </style>
 </head>
 <body>
@@ -196,6 +242,11 @@
       </div>
     </nav>
     <main class="page">
+      <div class="prod-tabs" role="tablist" aria-label="มุมมองหน้าสินค้า">
+        <button id="tabBtnCatalog" type="button" class="prod-tab active" role="tab" aria-selected="true" data-tab="catalog">🏷️ จัดการสินค้า</button>
+        <button id="tabBtnReport" type="button" class="prod-tab" role="tab" aria-selected="false" data-tab="report">📊 รายงานตามหมวดหมู่</button>
+      </div>
+      <div id="panelCatalog">
       <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
       <div id="storageNotice" class="notice" hidden>
         📷 การถ่ายรูป/อัปโหลดจากมือถือยังไม่เปิดใช้งาน: ต้องเพิ่ม <b>SUPABASE_URL</b> และ <b>SUPABASE_SERVICE_ROLE_KEY</b> ในหน้า Environment ของ Render ก่อน
@@ -227,6 +278,34 @@
       </div>
       <div id="prodCards" class="cards"></div>
       <div id="cardsEmpty" class="empty" hidden>ไม่พบสินค้า</div>
+      </div>
+
+      <!-- ======================= UO-33: PRODUCT CATEGORY REPORT ======================= -->
+      <div id="panelReport" hidden>
+        <div id="catPrintHeader">
+          <h2 style="margin:0;font-size:18px">📦 รายงานสินค้าทั้งหมดแบ่งตามหมวดหมู่</h2>
+          <div id="catPrintMeta" style="font-size:12px;color:#475569;margin-top:4px"></div>
+        </div>
+        <div class="rep-toolbar no-print">
+          <select id="repCatFilter" aria-label="เลือกหมวดหมู่">
+            <option value="">ทุกหมวดหมู่</option>
+            <option value="ไม่มีหมวดหมู่">ไม่มีหมวดหมู่</option>
+          </select>
+          <input id="repSearch" type="search" placeholder="ค้นหา SKU / ชื่อสินค้า / แบรนด์" aria-label="ค้นหารายงานสินค้า" />
+          <label class="chk"><input id="repLowOnly" type="checkbox" /> เฉพาะสต็อกต่ำ</label>
+          <label class="chk"><input id="repInactive" type="checkbox" /> รวมสินค้าปิดใช้งาน</label>
+          <button id="repApplyBtn" type="button" class="btn primary small">🔍 กรอง</button>
+          <button id="repCsvBtn" type="button" class="btn small">📥 CSV</button>
+          <button id="repXlsxBtn" type="button" class="btn small">📊 Excel</button>
+          <button id="repPrintBtn" type="button" class="btn small">🖨️ พิมพ์รายงาน</button>
+        </div>
+        <div id="repScopeNote" class="notice" hidden></div>
+        <div id="repError" class="banner" role="alert" hidden></div>
+        <div id="repKpis" class="cat-kpi-grid"></div>
+        <div id="repGroups"></div>
+        <div id="repGrandTotal"></div>
+        <div id="repEmpty" class="empty" hidden>ไม่พบสินค้าตามเงื่อนไขที่เลือก</div>
+      </div>
     </main>
     <button id="fabAdd" type="button" class="btn primary fab">+ เพิ่มสินค้าใหม่</button>
   </section>
@@ -1284,6 +1363,279 @@
           setTimeout(function () { location.reload(); }, 1200);
         } catch (e) { banner(e.message); $("impCommitBtn").disabled = false; }
       });
+    })();
+  </script>
+  <script>
+    (function () {
+      "use strict";
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) {
+        var e = document.createElement(tag);
+        if (cls) e.className = cls;
+        if (text !== undefined && text !== null) e.textContent = String(text);
+        return e;
+      }
+      function clear(n) { while (n && n.firstChild) n.removeChild(n.firstChild); }
+      function fmtInt(n) { return Number(n || 0).toLocaleString("th-TH"); }
+      function fmtMoney(n) {
+        if (n === null || n === undefined || n === "") return "-";
+        return Number(n).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+      }
+      function currentTab() {
+        return $("panelReport") && !$("panelReport").hidden ? "report" : "catalog";
+      }
+      function repQuery(fmt) {
+        var p = new URLSearchParams();
+        var cat = $("repCatFilter") ? $("repCatFilter").value : "";
+        var q = $("repSearch") ? $("repSearch").value.trim() : "";
+        if (cat) p.set("category", cat);
+        if (q) p.set("q", q);
+        if ($("repLowOnly") && $("repLowOnly").checked) p.set("low_stock_only", "true");
+        if ($("repInactive") && $("repInactive").checked) p.set("include_inactive", "true");
+        if (fmt) p.set("format", fmt);
+        var s = p.toString();
+        return s ? ("?" + s) : "";
+      }
+      function syncCategoryDropdown(cats) {
+        var sel = $("repCatFilter");
+        if (!sel) return;
+        var prev = sel.value;
+        var seen = { "": true, "ไม่มีหมวดหมู่": true };
+        clear(sel);
+        var oAll = el("option", "", "ทุกหมวดหมู่"); oAll.value = ""; sel.appendChild(oAll);
+        (cats || []).forEach(function (c) {
+          var name = (c.category_name || c.name || "").trim();
+          if (!name || seen[name]) return;
+          seen[name] = true;
+          var o = el("option", "", name); o.value = name; sel.appendChild(o);
+        });
+        var oUnc = el("option", "", "ไม่มีหมวดหมู่"); oUnc.value = "ไม่มีหมวดหมู่"; sel.appendChild(oUnc);
+        sel.value = prev;
+        if (sel.selectedIndex === -1) sel.value = "";
+      }
+      function renderKpi(label, val, cls) {
+        var card = el("div", "cat-kpi" + (cls ? " " + cls : ""));
+        card.appendChild(el("div", "k-lbl", label));
+        card.appendChild(el("div", "k-val", val));
+        return card;
+      }
+      function renderReport(report) {
+        var s = report.summary || {};
+        var cats = report.categories || [];
+        var showCost = s.can_view_cost === true;
+        var showQuarantine = !s.warehouse_scoped;
+
+        var metaParts = ["ข้อมูล ณ วันที่ " + (s.today || "-") + " (เวลาไทย)"];
+        if (report.filters && report.filters.category) metaParts.push("หมวดหมู่: " + report.filters.category);
+        if (report.filters && report.filters.q) metaParts.push("คำค้น: " + report.filters.q);
+        if (report.filters && report.filters.low_stock_only) metaParts.push("เฉพาะสต็อกต่ำ");
+        if (report.filters && report.filters.include_inactive) metaParts.push("รวมปิดใช้งาน");
+        $("catPrintMeta").textContent = metaParts.join(" · ");
+
+        if (s.warehouse_scoped) {
+          $("repScopeNote").textContent = "🏬 แสดงยอดสต็อกเฉพาะคลังสินค้าที่ได้รับมอบหมายให้บัญชีนี้เท่านั้น";
+          $("repScopeNote").hidden = false;
+        } else {
+          $("repScopeNote").hidden = true;
+        }
+
+        var kpis = $("repKpis");
+        clear(kpis);
+        kpis.appendChild(renderKpi("หมวดหมู่ทั้งหมด", fmtInt(s.category_count) + " หมวด", ""));
+        kpis.appendChild(renderKpi("จำนวนสินค้า (SKU)", fmtInt(s.sku_count) + " รายการ", ""));
+        kpis.appendChild(renderKpi("สต็อกขายได้รวม", fmtInt(s.total_sellable_qty) + " หน่วย", "good"));
+        kpis.appendChild(renderKpi("สินค้าสต็อกต่ำ", fmtInt(s.low_stock_count) + " รายการ", Number(s.low_stock_count || 0) > 0 ? "warn" : "good"));
+        kpis.appendChild(renderKpi("มูลค่าขายรวม", fmtMoney(s.total_sale_value) + " ฿", ""));
+        if (showQuarantine) {
+          kpis.appendChild(renderKpi("คลังพักรับคืน (WH-RTN)", fmtInt(s.total_quarantine_qty) + " หน่วย", Number(s.total_quarantine_qty || 0) > 0 ? "amber" : ""));
+        }
+        if (showCost && s.total_cost_value !== undefined) {
+          kpis.appendChild(renderKpi("มูลค่าต้นทุนรวม", fmtMoney(s.total_cost_value) + " ฿", "cost"));
+        }
+
+        var groups = $("repGroups");
+        var grand = $("repGrandTotal");
+        clear(groups);
+        clear(grand);
+        if (!cats.length) {
+          $("repEmpty").hidden = false;
+          return;
+        }
+        $("repEmpty").hidden = true;
+
+        cats.forEach(function (cat) {
+          var det = document.createElement("details");
+          det.className = "cat-group";
+          det.open = true;
+
+          var sum = document.createElement("summary");
+          sum.appendChild(el("span", "", "📁 " + (cat.category_name || "ไม่มีหมวดหมู่")));
+          var meta = el("span", "cat-meta");
+          meta.appendChild(el("span", "", fmtInt(cat.sku_count) + " SKU"));
+          meta.appendChild(el("span", "", "ขายได้ " + fmtInt(cat.total_sellable_qty) + " หน่วย"));
+          if (Number(cat.low_stock_count || 0) > 0) meta.appendChild(el("span", "", "⚠️ ต่ำ " + fmtInt(cat.low_stock_count)));
+          meta.appendChild(el("span", "", "มูลค่าขาย " + fmtMoney(cat.total_sale_value) + " ฿"));
+          if (showQuarantine && Number(cat.total_quarantine_qty || 0) > 0) {
+            meta.appendChild(el("span", "", "พักคืน " + fmtInt(cat.total_quarantine_qty)));
+          }
+          if (showCost && cat.total_cost_value !== undefined) {
+            meta.appendChild(el("span", "", "ทุน " + fmtMoney(cat.total_cost_value) + " ฿"));
+          }
+          sum.appendChild(meta);
+          det.appendChild(sum);
+
+          var wrap = el("div", "cat-table-wrap");
+          var tbl = el("table", "cat-table");
+          var thead = document.createElement("thead");
+          var htr = document.createElement("tr");
+          var cols = [
+            ["SKU", ""], ["ชื่อสินค้า", ""], ["แบรนด์", ""], ["หน่วย", ""],
+            ["ราคาขาย", "num"], ["สต็อกขายได้", "num"], ["แจ้งเตือนต่ำ", "num"], ["มูลค่าขาย", "num"]
+          ];
+          if (showQuarantine) cols.push(["พักคืน (WH-RTN)", "num"]);
+          if (showCost) { cols.push(["ต้นทุน/หน่วย", "num"]); cols.push(["มูลค่าต้นทุน", "num"]); }
+          cols.push(["สถานะ", ""]);
+          cols.forEach(function (c) { htr.appendChild(el("th", c[1], c[0])); });
+          thead.appendChild(htr);
+          tbl.appendChild(thead);
+
+          var tbody = document.createElement("tbody");
+          (cat.products || []).forEach(function (p) {
+            var tr = document.createElement("tr");
+            tr.appendChild(el("td", "", p.sku || "-"));
+            tr.appendChild(el("td", "", p.name || "-"));
+            tr.appendChild(el("td", "", p.brand || "-"));
+            tr.appendChild(el("td", "", p.unit || "ชิ้น"));
+            tr.appendChild(el("td", "num", fmtMoney(p.sale_price)));
+            tr.appendChild(el("td", "num", fmtInt(p.sellable_qty)));
+            tr.appendChild(el("td", "num", fmtInt(p.min_stock_level)));
+            tr.appendChild(el("td", "num", fmtMoney(p.sale_value)));
+            if (showQuarantine) tr.appendChild(el("td", "num", fmtInt(p.quarantine_qty)));
+            if (showCost) {
+              tr.appendChild(el("td", "num", p.avg_cost === null || p.avg_cost === undefined ? "-" : fmtMoney(p.avg_cost)));
+              tr.appendChild(el("td", "num", p.cost_value === null || p.cost_value === undefined ? "-" : fmtMoney(p.cost_value)));
+            }
+            var stTd = document.createElement("td");
+            if (!p.is_active) {
+              stTd.appendChild(el("span", "cat-badge off", "ปิดใช้งาน"));
+            } else if (p.is_low_stock) {
+              stTd.appendChild(el("span", "cat-badge low", "สต็อกต่ำ"));
+            } else if (Number(p.sellable_qty || 0) <= 0) {
+              stTd.appendChild(el("span", "cat-badge zero", "หมด"));
+            } else {
+              stTd.appendChild(el("span", "cat-badge ok", "ปกติ"));
+            }
+            tr.appendChild(stTd);
+            tbody.appendChild(tr);
+          });
+
+          var subTr = el("tr", "sub-row");
+          subTr.appendChild(el("td", "", "รวมหมวด"));
+          subTr.appendChild(el("td", "", (cat.category_name || "ไม่มีหมวดหมู่") + " (" + fmtInt(cat.sku_count) + " SKU)"));
+          subTr.appendChild(el("td", "", ""));
+          subTr.appendChild(el("td", "", ""));
+          subTr.appendChild(el("td", "num", ""));
+          subTr.appendChild(el("td", "num", fmtInt(cat.total_sellable_qty)));
+          subTr.appendChild(el("td", "num", ""));
+          subTr.appendChild(el("td", "num", fmtMoney(cat.total_sale_value)));
+          if (showQuarantine) subTr.appendChild(el("td", "num", fmtInt(cat.total_quarantine_qty)));
+          if (showCost) {
+            subTr.appendChild(el("td", "num", ""));
+            subTr.appendChild(el("td", "num", fmtMoney(cat.total_cost_value)));
+          }
+          subTr.appendChild(el("td", "", Number(cat.low_stock_count || 0) > 0 ? ("ต่ำ " + fmtInt(cat.low_stock_count)) : "ปกติ"));
+          tbody.appendChild(subTr);
+
+          tbl.appendChild(tbody);
+          wrap.appendChild(tbl);
+          det.appendChild(wrap);
+          groups.appendChild(det);
+        });
+
+        var gBox = el("div", "cat-grand");
+        gBox.appendChild(el("h3", "", "📊 สรุปรวมทั้งหมด (" + fmtInt(s.category_count) + " หมวด · " + fmtInt(s.sku_count) + " SKU)"));
+        var gWrap = el("div", "cat-table-wrap");
+        var gTbl = el("table", "cat-table");
+        var gRow = el("tr", "sub-row");
+        gRow.appendChild(el("td", "", "รวมทุกหมวดหมู่"));
+        gRow.appendChild(el("td", "num", "สต็อกขายได้: " + fmtInt(s.total_sellable_qty) + " หน่วย"));
+        gRow.appendChild(el("td", "num", "สต็อกต่ำ: " + fmtInt(s.low_stock_count) + " รายการ"));
+        gRow.appendChild(el("td", "num", "มูลค่าขาย: " + fmtMoney(s.total_sale_value) + " ฿"));
+        if (showQuarantine) gRow.appendChild(el("td", "num", "พักคืน (WH-RTN): " + fmtInt(s.total_quarantine_qty) + " หน่วย"));
+        if (showCost && s.total_cost_value !== undefined) gRow.appendChild(el("td", "num", "มูลค่าต้นทุน: " + fmtMoney(s.total_cost_value) + " ฿"));
+        gTbl.appendChild(gRow);
+        gWrap.appendChild(gTbl);
+        gBox.appendChild(gWrap);
+        grand.appendChild(gBox);
+      }
+
+      var categoriesLoaded = false;
+      async function loadCategoryReport() {
+        $("repError").hidden = true;
+        try {
+          var res = await fetch("/api/admin/products/category-report" + repQuery("json"), {
+            credentials: "same-origin", cache: "no-store", headers: CSRF
+          });
+          var data = await res.json().catch(function () { return {}; });
+          if (!res.ok) throw new Error((data && data.detail) || ("โหลดรายงานไม่สำเร็จ (" + res.status + ")"));
+          if (!categoriesLoaded && !$("repCatFilter").value && !$("repSearch").value.trim() && !$("repLowOnly").checked) {
+            syncCategoryDropdown((data.report && data.report.categories) || []);
+            categoriesLoaded = true;
+          }
+          renderReport(data.report || {});
+        } catch (err) {
+          $("repError").textContent = err.message || "โหลดรายงานไม่สำเร็จ";
+          $("repError").hidden = false;
+        }
+      }
+
+      function setTab(tab) {
+        var isRep = tab === "report";
+        $("panelCatalog").hidden = isRep;
+        $("panelReport").hidden = !isRep;
+        $("tabBtnCatalog").classList.toggle("active", !isRep);
+        $("tabBtnReport").classList.toggle("active", isRep);
+        $("tabBtnCatalog").setAttribute("aria-selected", isRep ? "false" : "true");
+        $("tabBtnReport").setAttribute("aria-selected", isRep ? "true" : "false");
+        if ($("fabAdd")) $("fabAdd").style.display = isRep ? "none" : "";
+        if (isRep) loadCategoryReport();
+      }
+
+      $("tabBtnCatalog").addEventListener("click", function () { setTab("catalog"); });
+      $("tabBtnReport").addEventListener("click", function () { setTab("report"); });
+      $("repApplyBtn").addEventListener("click", function () { loadCategoryReport(); });
+      $("repCatFilter").addEventListener("change", function () { loadCategoryReport(); });
+      $("repLowOnly").addEventListener("change", function () { loadCategoryReport(); });
+      $("repInactive").addEventListener("change", function () { loadCategoryReport(); });
+      $("repSearch").addEventListener("keydown", function (ev) { if (ev.key === "Enter") loadCategoryReport(); });
+      $("repCsvBtn").addEventListener("click", function () {
+        window.location.href = "/api/admin/products/category-report" + repQuery("csv");
+      });
+      $("repXlsxBtn").addEventListener("click", function () {
+        window.location.href = "/api/admin/products/category-report" + repQuery("xlsx");
+      });
+      $("repPrintBtn").addEventListener("click", function () {
+        document.querySelectorAll("#panelReport details.cat-group").forEach(function (d) { d.open = true; });
+        window.print();
+      });
+      if ($("refreshBtn")) {
+        $("refreshBtn").addEventListener("click", function () {
+          if (currentTab() === "report") loadCategoryReport();
+        });
+      }
+
+      if (new URLSearchParams(window.location.search).get("tab") === "report") {
+        // Wait briefly for dashView to appear after boot() signs in
+        var tried = 0;
+        var t = setInterval(function () {
+          tried++;
+          if (($("dashView") && !$("dashView").hidden) || tried > 25) {
+            clearInterval(t);
+            if ($("dashView") && !$("dashView").hidden) setTab("report");
+          }
+        }, 120);
+      }
     })();
   </script>
 </body>

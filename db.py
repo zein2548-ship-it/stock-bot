@@ -127,10 +127,38 @@ async def get_product_by_sku(sku: str) -> dict[str, Any] | None:
     )
 
 
-async def get_stock_by_warehouse(product_id: int) -> list[dict[str, Any]]:
-    """Stock of one product in every active warehouse (warehouses without a row show 0)."""
+QUARANTINE_WAREHOUSE_CODE = "WH-RTN"
+QUARANTINE_WAREHOUSE_NAME = "คลังพักสินค้า (รอตรวจสอบ)"
+QUARANTINE_WAREHOUSE_LOCATION = "พื้นที่พักรับคืน/ตรวจเช็คสินค้า"
+
+
+def is_quarantine_warehouse(code: str | None) -> bool:
+    return (code or "").strip().upper() == QUARANTINE_WAREHOUSE_CODE
+
+
+async def ensure_quarantine_warehouse(conn: Any | None = None) -> dict[str, Any]:
+    """Idempotently ensure the dedicated return quarantine warehouse exists (zero DB migrations)."""
+    sql = """
+        INSERT INTO warehouses (code, name, location, is_active)
+        VALUES (%s, %s, %s, TRUE)
+        ON CONFLICT (code) DO UPDATE SET is_active = TRUE
+        RETURNING id, code, name
+    """
+    params = (QUARANTINE_WAREHOUSE_CODE, QUARANTINE_WAREHOUSE_NAME, QUARANTINE_WAREHOUSE_LOCATION)
+    if conn is not None:
+        cur = await conn.execute(sql, params)
+        return dict(await cur.fetchone())
+    async with _get_pool().connection() as c:
+        async with c.transaction():
+            cur = await c.execute(sql, params)
+            return dict(await cur.fetchone())
+
+
+async def get_stock_by_warehouse(product_id: int, include_quarantine: bool = False) -> list[dict[str, Any]]:
+    """Stock of one product in every active sellable warehouse (quarantine excluded by default)."""
+    q_filter = "" if include_quarantine else " AND upper(w.code) <> 'WH-RTN'"
     return await fetch_all(
-        """
+        f"""
         SELECT w.id AS warehouse_id, w.code, w.name,
                COALESCE(i.on_hand_qty, 0)   AS on_hand_qty,
                COALESCE(i.reserved_qty, 0)  AS reserved_qty,
@@ -138,7 +166,7 @@ async def get_stock_by_warehouse(product_id: int) -> list[dict[str, Any]]:
                COALESCE(i.available_qty, 0) AS available_qty
         FROM warehouses w
         LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = %s
-        WHERE w.is_active
+        WHERE w.is_active{q_filter}
         ORDER BY w.code
         """,
         (product_id,),
@@ -151,8 +179,12 @@ async def get_warehouse_by_code(code: str) -> dict[str, Any] | None:
     )
 
 
-async def list_warehouses() -> list[dict[str, Any]]:
-    return await fetch_all("SELECT id, code, name FROM warehouses WHERE is_active ORDER BY code")
+async def list_warehouses(include_quarantine: bool = False) -> list[dict[str, Any]]:
+    if include_quarantine:
+        return await fetch_all("SELECT id, code, name FROM warehouses WHERE is_active ORDER BY code")
+    return await fetch_all(
+        "SELECT id, code, name FROM warehouses WHERE is_active AND upper(code) <> 'WH-RTN' ORDER BY code"
+    )
 
 
 # ------------------------------------------------------------------ users / sessions
@@ -276,6 +308,8 @@ async def deduct_stock(
 
     sku_clean = str(sku or "").strip()
     wh_clean = str(warehouse_code or "").strip()
+    if is_quarantine_warehouse(wh_clean):
+        return _fail("ไม่สามารถตัดสต็อกขายจากคลังพักสินค้า (WH-RTN) ได้ กรุณาตรวจเช็คและโอนไปสต๊อกขายก่อน")
     ref_clean = (str(ref_no).strip() if ref_no is not None else "") or None
     note_clean = (str(note).strip() if note is not None else "") or None
     key_clean = (str(idempotency_key).strip() if idempotency_key is not None else "") or None
@@ -1040,7 +1074,7 @@ SELECT p.id, p.sku, p.barcode, p.name, p.brand, p.search_keywords, p.category_id
        (SELECT count(*) FROM product_images pi WHERE pi.product_id = p.id) AS image_count,
        (SELECT COALESCE(pi.thumbnail_url, pi.image_url) FROM product_images pi WHERE pi.product_id = p.id
         ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS primary_image_url,
-       COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand
+       COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0) AS total_on_hand
 FROM products p
 LEFT JOIN categories c ON c.id = p.category_id
 """
@@ -1051,12 +1085,12 @@ def _product_admin_select(warehouse_ids: list[int] | None = None) -> str:
         return _PRODUCT_ADMIN_SELECT
     if not warehouse_ids:
         return _PRODUCT_ADMIN_SELECT.replace(
-            "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand",
+            "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0) AS total_on_hand",
             "0 AS total_on_hand",
         )
     return _PRODUCT_ADMIN_SELECT.replace(
-        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand",
-        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id AND i.warehouse_id = ANY(%(wh_ids)s)), 0) AS total_on_hand",
+        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0) AS total_on_hand",
+        "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN' AND i.warehouse_id = ANY(%(wh_ids)s)), 0) AS total_on_hand",
     )
 
 
@@ -2286,9 +2320,9 @@ async def product_stock_totals(product_id: int, warehouse_ids: list[int] | None 
             """
             SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
                    COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
-                             WHERE i.product_id = p.id AND w.is_active AND i.warehouse_id = ANY(%s)), 0) AS total_available,
+                             WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN' AND i.warehouse_id = ANY(%s)), 0) AS total_available,
                    COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
-                             WHERE i.product_id = p.id AND w.is_active AND i.warehouse_id = ANY(%s)), 0) AS total_on_hand
+                             WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN' AND i.warehouse_id = ANY(%s)), 0) AS total_on_hand
             FROM products p WHERE p.id = %s
             """,
             (wh_list, wh_list, product_id),
@@ -2297,9 +2331,9 @@ async def product_stock_totals(product_id: int, warehouse_ids: list[int] | None 
         """
         SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
                COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
-                         WHERE i.product_id = p.id AND w.is_active), 0) AS total_available,
+                         WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0) AS total_available,
                COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
-                         WHERE i.product_id = p.id AND w.is_active), 0) AS total_on_hand
+                         WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0) AS total_on_hand
         FROM products p WHERE p.id = %s
         """,
         (product_id,),
@@ -2317,9 +2351,9 @@ async def list_low_stock(search: str | None = None, limit: int = 200,
     if search and search.strip():
         cond = " AND (p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\')"
         params["like"] = _like_pattern(search.strip())
-    wh_cond = "w.is_active"
+    wh_cond = "w.is_active AND upper(w.code) <> 'WH-RTN'"
     if warehouse_ids is not None:
-        wh_cond = "w.is_active AND i.warehouse_id = ANY(%(wh_ids)s)"
+        wh_cond = "w.is_active AND upper(w.code) <> 'WH-RTN' AND i.warehouse_id = ANY(%(wh_ids)s)"
         params["wh_ids"] = list(warehouse_ids)
     rows = await fetch_all(
         f"""
@@ -2347,7 +2381,7 @@ async def list_low_stock(search: str | None = None, limit: int = 200,
             SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
                    COALESCE(i.available_qty, 0) AS available_qty
             FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
-            WHERE w.is_active AND i.product_id IS NOT NULL AND w.id = ANY(%s)
+            WHERE w.is_active AND upper(w.code) <> 'WH-RTN' AND i.product_id IS NOT NULL AND w.id = ANY(%s)
             ORDER BY w.code
             """,
             (ids, list(warehouse_ids)),
@@ -2358,7 +2392,7 @@ async def list_low_stock(search: str | None = None, limit: int = 200,
             SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
                    COALESCE(i.available_qty, 0) AS available_qty
             FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
-            WHERE w.is_active AND i.product_id IS NOT NULL
+            WHERE w.is_active AND upper(w.code) <> 'WH-RTN' AND i.product_id IS NOT NULL
             ORDER BY w.code
             """,
             (ids,),
@@ -2759,6 +2793,8 @@ async def _rsv_target(conn: Any, sku: str, warehouse_code: str) -> tuple[dict[st
     wh = await cur.fetchone()
     if not wh or not wh["is_active"]:
         return None, f"ไม่พบคลัง {warehouse_code} หรือคลังถูกปิดใช้งาน"
+    if is_quarantine_warehouse(wh["code"]):
+        return None, "ไม่สามารถจองสินค้าจากคลังพักสินค้า (WH-RTN) ได้ กรุณาตรวจเช็คและโอนไปสต๊อกขายก่อน"
     return {"product": product, "warehouse": wh}, None
 
 
@@ -3191,7 +3227,7 @@ async def daily_summary_data(start: Any, end: Any,
                    COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
                    COALESCE(SUM(i.available_qty), 0) AS available
             FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
-            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
+            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active AND upper(w.code) <> 'WH-RTN'
             """
         ) or {}
         moves = await fetch_all(
@@ -3223,7 +3259,7 @@ async def daily_summary_data(start: Any, end: Any,
                    COALESCE(SUM(i.on_hand_qty), 0) AS on_hand, COALESCE(SUM(i.reserved_qty), 0) AS reserved,
                    COALESCE(SUM(i.available_qty), 0) AS available
             FROM inventory i JOIN products p ON p.id = i.product_id AND p.is_active
-            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active
+            JOIN warehouses w ON w.id = i.warehouse_id AND w.is_active AND upper(w.code) <> 'WH-RTN'
             WHERE i.warehouse_id = ANY(%s)
             """,
             (wh_list,),
@@ -4413,11 +4449,94 @@ async def _uo21_product(conn: Any, sku: str) -> dict[str, Any] | None:
     return await cur.fetchone()
 
 
+async def _uo21_post_out(conn: Any, product_id: int, warehouse_id: int, qty: int, ref_no: str, note: str,
+                         user_id: int, idem_key: str, movement_type: str = "OUT") -> dict[str, Any]:
+    """Deduct qty from on_hand (used for quarantine outbound/transfer/scrap/cancel) inside caller's transaction."""
+    cur = await conn.execute("SELECT id FROM stock_movements WHERE idempotency_key = %s", (idem_key,))
+    if await cur.fetchone():
+        return {"posted": False, "already": True}
+    before, reserved = await _lock_inventory(conn, product_id, warehouse_id)
+    cur = await conn.execute("SELECT id FROM stock_movements WHERE idempotency_key = %s", (idem_key,))
+    if await cur.fetchone():
+        return {"posted": False, "already": True}
+    if before < qty:
+        raise RmaError(f"ยอดในคลังพักสินค้าไม่เพียงพอ (มี {before} ต้องการ {qty})", 409)
+    after = before - qty
+    if after < reserved:
+        raise RmaError(f"ยอดคงเหลือในคลังพัก ({after}) น้อยกว่ายอดจอง ({reserved})", 409)
+    await conn.execute("UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() "
+                       "WHERE product_id = %s AND warehouse_id = %s", (after, product_id, warehouse_id))
+    mtype = movement_type if movement_type in ("OUT", "TRANSFER") else "OUT"
+    cur = await conn.execute(
+        """
+        INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                     created_by, idempotency_key)
+        VALUES (%s, %s, %s, %s, %s, %s, %s, %s) RETURNING id
+        """,
+        (product_id, warehouse_id, mtype, -qty, ref_no, note[:500], user_id, idem_key),
+    )
+    mv = await cur.fetchone()
+    return {"posted": True, "movement_id": int(mv["id"]), "on_hand_before": before, "on_hand_after": after,
+            "available_after": after - reserved}
+
+
 async def _uo21_warehouse(conn: Any, code: str) -> dict[str, Any] | None:
     cur = await conn.execute(
         "SELECT id, code, name FROM warehouses WHERE upper(code) = upper(%s) AND is_active = TRUE",
         ((code or "").strip(),))
     return await cur.fetchone()
+
+
+async def list_quarantine_stock(sku: str | None = None) -> dict[str, Any]:
+    """Return current inventory sitting in WH-RTN (คลังพักสินค้า) plus active/pending RMA cases."""
+    qwh = await fetch_one(
+        "SELECT id, code, name FROM warehouses WHERE upper(code) = %s AND is_active",
+        (QUARANTINE_WAREHOUSE_CODE,),
+    )
+    items: list[dict[str, Any]] = []
+    if qwh:
+        params: list[Any] = [int(qwh["id"])]
+        cond = ""
+        if sku and sku.strip():
+            cond = " AND (p.sku ILIKE %s OR p.name ILIKE %s)"
+            pat = f"%{sku.strip()}%"
+            params.extend([pat, pat])
+        rows = await fetch_all(
+            f"""
+            SELECT p.id AS product_id, p.sku, p.name AS product_name, p.unit,
+                   i.on_hand_qty, i.reserved_qty, i.available_qty, i.updated_at
+            FROM inventory i
+            JOIN products p ON p.id = i.product_id
+            WHERE i.warehouse_id = %s AND i.on_hand_qty > 0{cond}
+            ORDER BY i.on_hand_qty DESC, p.sku ASC
+            """,
+            tuple(params),
+        )
+        for r in rows:
+            items.append({
+                "product_id": int(r["product_id"]),
+                "sku": r["sku"],
+                "product_name": r["product_name"],
+                "unit": r.get("unit") or "ชิ้น",
+                "on_hand_qty": int(r["on_hand_qty"]),
+                "updated_at": r["updated_at"].isoformat() if r.get("updated_at") else None,
+            })
+    rmas, meta = await list_rmas(q=sku)
+    pending_rmas = [r for r in rmas if r.get("status") in ("open", "inspecting")]
+    claim_rmas = [r for r in rmas if r.get("status") == "resolved" and r.get("resolution") == "damaged_claim"]
+    return {
+        "warehouse": dict(qwh) if qwh else {
+            "id": None, "code": QUARANTINE_WAREHOUSE_CODE, "name": QUARANTINE_WAREHOUSE_NAME,
+        },
+        "items": items,
+        "total_skus": len(items),
+        "total_qty": sum(i["on_hand_qty"] for i in items),
+        "pending_cases": pending_rmas,
+        "pending_count": len(pending_rmas),
+        "claim_cases": claim_rmas,
+        "claim_count": len(claim_rmas),
+        "summary": meta["summary"],
+    }
 
 
 async def create_rma(fields: dict[str, Any], actor: dict[str, Any], source: str = "web",
@@ -4455,19 +4574,31 @@ async def create_rma(fields: dict[str, Any], actor: dict[str, Any], source: str 
             product = await _uo21_product(conn, sku)
             if not product:
                 raise RmaError(f"ไม่พบรหัสสินค้า {sku}", 404)
+            if is_quarantine_warehouse(wh_code):
+                raise RmaError("กรุณาระบุคลังขายปลายทาง (ไม่ใช่คลังพักสินค้า WH-RTN)")
             wh = await _uo21_warehouse(conn, wh_code)
             if not wh:
                 raise RmaError(f"ไม่พบรหัสคลัง {wh_code}", 404)
+            qwh = await ensure_quarantine_warehouse(conn)
             existing = await _uo21_latest(RMA_EVENT, "rma_id", conn)
             rid = _uo21_new_id("RMA", set(existing))
+            qin = await _uo21_post_in(
+                conn, int(product["id"]), int(qwh["id"]), qty, f"QTN-{rid}",
+                f"รับคืนเข้าคลังพักสินค้ารอตรวจสอบ ({rid}, เอกสาร {ref})", int(actor["id"]),
+                f"rma-qtn-in:{rid}",
+            )
             state = {
                 "rma_id": rid, "ref_no": ref, "sku": product["sku"], "product_id": int(product["id"]),
                 "product_name": product["name"], "unit": product.get("unit") or "ชิ้น",
                 "warehouse_id": int(wh["id"]), "warehouse_code": wh["code"], "warehouse_name": wh["name"],
+                "quarantine_warehouse_id": int(qwh["id"]), "quarantine_warehouse_code": qwh["code"],
+                "quarantine_warehouse_name": qwh["name"], "quarantine_qty": qty, "disposed_qty": 0,
+                "quarantine_in_movement_id": qin.get("movement_id"), "dispositions": [],
                 "qty": qty, "reason": reason, "reason_text": reason_raw[:200] or None, "note": note,
                 "party_name": party, "photos": [], "status": "open", "resolution": None, "stock_posted": False,
                 "created_at": now, "updated_at": now, "created_by": actor.get("username"), "source": source,
-                "history": [{"at": now, "event": "create", "status": "open", "from_status": None, "note": None,
+                "history": [{"at": now, "event": "create", "status": "open", "from_status": None,
+                             "note": f"รับเข้า{qwh['name']} ({qwh['code']}) {qty} {product.get('unit') or 'ชิ้น'}",
                              "source": source, **_uo21_actor(actor)}],
                 "last_event": "create",
             }
@@ -4544,6 +4675,18 @@ async def set_rma_status(rma_id: str, new_status: str, actor: dict[str, Any], so
                 raise RmaError(f"เคสนี้{RMA_STATUS_TH.get(old, old)}แล้ว เปลี่ยนสถานะไม่ได้", 409)
             if new_status == "inspecting" and old == "inspecting":
                 raise RmaError("เคสนี้อยู่ระหว่างตรวจสอบอยู่แล้ว", 409)
+            if new_status == "cancelled":
+                if int(cur.get("disposed_qty") or 0) > 0:
+                    raise RmaError("เคสนี้มีการจัดการสินค้าบางส่วนไปแล้ว ยกเลิกไม่ได้ กรุณาจัดการส่วนที่เหลือให้ครบ", 409)
+                qrem = int(cur.get("quarantine_qty") or 0)
+                qwh_id = cur.get("quarantine_warehouse_id")
+                if qrem > 0 and qwh_id:
+                    await _uo21_post_out(
+                        conn, int(cur["product_id"]), int(qwh_id), qrem, f"QTN-{cur['rma_id']}",
+                        f"ยกเลิกเคสรับคืน ({cur['rma_id']}) นำออกจากคลังพักสินค้า", int(actor["id"]),
+                        f"rma-qtn-cancel:{cur['rma_id']}", movement_type="OUT",
+                    )
+                    cur["quarantine_qty"] = 0
             now = _uo21_now()
             cur["status"] = new_status
             cur["updated_at"] = now
@@ -4556,9 +4699,14 @@ async def set_rma_status(rma_id: str, new_status: str, actor: dict[str, Any], so
 
 async def resolve_rma(rma_id: str, resolution: str, actor: dict[str, Any], source: str = "web",
                       line_user_id: str | None = None, note: str | None = None,
-                      expected_status: str | None = None) -> dict[str, Any]:
-    """Close a case. Only 'restock' posts an IN movement (once, guarded by stock_posted + idempotency key),
-    in the SAME transaction as the closing event."""
+                      expected_status: str | None = None, target_warehouse_code: str | None = None,
+                      dispose_qty: int | None = None) -> dict[str, Any]:
+    """Dispose quarantined RMA items (full or partial):
+    - restock: TRANSFER out of WH-RTN + IN to target sellable warehouse (sets stock_posted=True)
+    - supplier_return: OUT from WH-RTN (sellable stock unchanged)
+    - scrap: OUT from WH-RTN (sellable stock unchanged)
+    - damaged_claim: held in WH-RTN awaiting claim (sellable stock unchanged)
+    """
     resolution = (resolution or "").strip().lower()
     if resolution not in RMA_RESOLUTIONS:
         raise RmaError("ผลการปิดเคสไม่ถูกต้อง (restock / damaged_claim / supplier_return / scrap)")
@@ -4573,37 +4721,128 @@ async def resolve_rma(rma_id: str, resolution: str, actor: dict[str, Any], sourc
                 raise RmaError("เคสนี้ถูกยกเลิกแล้ว ปิดเคสไม่ได้", 409)
             if expected_status is not None and old != expected_status:
                 raise RmaError(f"สถานะเปลี่ยนไปแล้ว (ปัจจุบัน: {RMA_STATUS_TH.get(old, old)}) ไม่ทำรายการซ้ำ", 409)
+
+            has_qtn = cur.get("quarantine_warehouse_id") is not None
+            total_qty = int(cur.get("qty") or 0)
+            disposed_before = int(cur.get("disposed_qty") or 0)
+            remaining = int(cur.get("quarantine_qty")) if "quarantine_qty" in cur else max(0, total_qty - disposed_before)
+            if remaining <= 0:
+                remaining = total_qty
+
+            if dispose_qty is not None:
+                try:
+                    qty_now = int(dispose_qty)
+                except (TypeError, ValueError):
+                    raise RmaError("จำนวนที่ดำเนินการต้องเป็นจำนวนเต็ม") from None
+                if qty_now <= 0:
+                    raise RmaError("จำนวนที่ดำเนินการต้องมากกว่า 0")
+                if qty_now > remaining:
+                    raise RmaError(f"จำนวน ({qty_now}) มากกว่ายอดคงเหลือในคลังพัก ({remaining})", 409)
+            else:
+                qty_now = remaining
+
+            is_partial = qty_now < remaining
+            disp_list = list(cur.get("dispositions") or [])
+            seq = len(disp_list) + 1
             now = _uo21_now()
             posted = None
+            qtn_out = None
+            dst_wh_code = str(cur.get("warehouse_code") or "WH-01")
+            dst_wh_id = int(cur["warehouse_id"])
+            dst_wh_name = str(cur.get("warehouse_name") or dst_wh_code)
+
             if resolution == "restock":
-                if cur.get("stock_posted"):
+                if target_warehouse_code and target_warehouse_code.strip():
+                    if is_quarantine_warehouse(target_warehouse_code):
+                        raise RmaError("คลังปลายทางสำหรับโอนไปสต๊อกขายต้องไม่ใช่คลังพักสินค้า (WH-RTN)")
+                    twh = await _uo21_warehouse(conn, target_warehouse_code.strip())
+                    if not twh:
+                        raise RmaError(f"ไม่พบรหัสคลังปลายทาง {target_warehouse_code}", 404)
+                    dst_wh_id, dst_wh_code, dst_wh_name = int(twh["id"]), twh["code"], twh["name"]
+                if not is_partial and cur.get("stock_posted") and not disp_list:
                     raise RmaError("เคสนี้คืนเข้าสต็อกไปแล้ว ไม่บันทึกซ้ำ", 409)
                 cur2 = await conn.execute("SELECT id FROM products WHERE id = %s AND is_active = TRUE",
                                           (int(cur["product_id"]),))
                 if not await cur2.fetchone():
                     raise RmaError("สินค้านี้ถูกปิดใช้งานแล้ว คืนเข้าสต็อกไม่ได้", 409)
+                if has_qtn:
+                    qtn_out = await _uo21_post_out(
+                        conn, int(cur["product_id"]), int(cur["quarantine_warehouse_id"]), qty_now,
+                        f"QTN-{cur['rma_id']}",
+                        f"โอนจากคลังพักสินค้าไป {dst_wh_code} (เคสรับคืน {cur['rma_id']}, เอกสาร {cur.get('ref_no')})",
+                        int(actor["id"]), f"rma-qtn-out:{cur['rma_id']}:{seq}", movement_type="TRANSFER",
+                    )
+                in_idem = f"rma-restock:{cur['rma_id']}" if seq == 1 else f"rma-restock:{cur['rma_id']}:{seq}"
                 posted = await _uo21_post_in(
-                    conn, int(cur["product_id"]), int(cur["warehouse_id"]), int(cur["qty"]), str(cur["rma_id"]),
-                    f"คืนเข้าสต็อกจากเคสรับคืน {cur['rma_id']} (เอกสาร {cur.get('ref_no')})", int(actor["id"]),
-                    "rma-restock:" + str(cur["rma_id"]))
+                    conn, int(cur["product_id"]), dst_wh_id, qty_now, str(cur["rma_id"]),
+                    f"รับโอนจากคลังพักสินค้า (เคสรับคืน {cur['rma_id']}, เอกสาร {cur.get('ref_no')})",
+                    int(actor["id"]), in_idem,
+                )
                 if posted.get("already"):
                     raise RmaError("เคสนี้คืนเข้าสต็อกไปแล้ว ไม่บันทึกซ้ำ", 409)
                 cur["stock_posted"] = True
                 cur["stock_movement_id"] = posted.get("movement_id")
                 cur["on_hand_after"] = posted.get("on_hand_after")
-            cur["status"] = "resolved"
-            cur["resolution"] = resolution
-            cur["resolved_at"] = now
-            cur["resolved_by"] = actor.get("username")
-            cur["resolution_note"] = (note or "").strip()[:500] or None
+                cur["target_warehouse_code"] = dst_wh_code
+                cur["target_warehouse_name"] = dst_wh_name
+            elif resolution == "supplier_return":
+                if has_qtn:
+                    qtn_out = await _uo21_post_out(
+                        conn, int(cur["product_id"]), int(cur["quarantine_warehouse_id"]), qty_now,
+                        f"QTN-{cur['rma_id']}",
+                        f"ส่งคืนซัพพลายเออร์จากคลังพักสินค้า ({cur['rma_id']}, เอกสาร {cur.get('ref_no')})",
+                        int(actor["id"]), f"rma-qtn-sup:{cur['rma_id']}:{seq}", movement_type="OUT",
+                    )
+            elif resolution == "scrap":
+                if has_qtn:
+                    qtn_out = await _uo21_post_out(
+                        conn, int(cur["product_id"]), int(cur["quarantine_warehouse_id"]), qty_now,
+                        f"QTN-{cur['rma_id']}",
+                        f"ทำลายทิ้ง/ตัดชำรุดจากคลังพักสินค้า ({cur['rma_id']}, เอกสาร {cur.get('ref_no')})",
+                        int(actor["id"]), f"rma-qtn-scrap:{cur['rma_id']}:{seq}", movement_type="OUT",
+                    )
+            # damaged_claim keeps items physically held in WH-RTN awaiting claim settlement
+
+            clean_note = (note or "").strip()[:500] or None
+            disp_entry = {
+                "seq": seq, "at": now, "resolution": resolution, "qty": qty_now,
+                "target_warehouse_code": dst_wh_code if resolution == "restock" else None,
+                "note": clean_note, "qtn_movement_id": (qtn_out or {}).get("movement_id"),
+                "stock_movement_id": (posted or {}).get("movement_id"),
+                **_uo21_actor(actor),
+            }
+            disp_list.append(disp_entry)
+            cur["dispositions"] = disp_list
+            cur["disposed_qty"] = disposed_before + qty_now
+            if resolution == "damaged_claim":
+                # Remains physically in WH-RTN for claim tracking; remaining un-disposed qty decreases
+                cur["quarantine_qty"] = max(0, remaining - qty_now)
+                cur["claim_held_qty"] = int(cur.get("claim_held_qty") or 0) + qty_now
+            else:
+                cur["quarantine_qty"] = max(0, remaining - qty_now)
+
             cur["updated_at"] = now
-            cur["last_event"] = "resolve"
-            _uo21_hist(cur, {"at": now, "event": "resolve", "status": "resolved", "from_status": old,
-                             "resolution": resolution, "note": cur["resolution_note"], "source": source,
-                             **_uo21_actor(actor)})
+            if is_partial:
+                cur["status"] = "inspecting"
+                cur["last_event"] = "dispose_partial"
+                _uo21_hist(cur, {"at": now, "event": "dispose_partial", "status": "inspecting", "from_status": old,
+                                 "resolution": resolution, "qty": qty_now, "note": clean_note, "source": source,
+                                 **_uo21_actor(actor)})
+            else:
+                cur["status"] = "resolved"
+                cur["resolution"] = resolution
+                cur["resolved_at"] = now
+                cur["resolved_by"] = actor.get("username")
+                cur["resolution_note"] = clean_note
+                cur["last_event"] = "resolve"
+                _uo21_hist(cur, {"at": now, "event": "resolve", "status": "resolved", "from_status": old,
+                                 "resolution": resolution, "qty": qty_now, "note": clean_note, "source": source,
+                                 **_uo21_actor(actor)})
             await _uo21_append(conn, RMA_EVENT, cur, actor, line_user_id)
             if posted:
                 cur["_posted"] = posted
+            if qtn_out:
+                cur["_qtn_out"] = qtn_out
             return cur
 
 
@@ -5701,6 +5940,14 @@ AR_BUCKETS = ("not_due", "due_soon", "overdue_1_30", "overdue_31_60", "overdue_6
 AR_BUCKET_TH = {"not_due": "ยังไม่ครบกำหนด", "due_soon": "ใกล้ครบกำหนด (ภายใน 7 วัน)",
                 "overdue_1_30": "เกินกำหนด 1–30 วัน", "overdue_31_60": "เกินกำหนด 31–60 วัน",
                 "overdue_61_plus": "เกินกำหนด > 60 วัน"}
+AR_REPORT_BUCKETS = ("current", "overdue_1_30", "overdue_31_60", "overdue_61_90", "overdue_91_plus")
+AR_REPORT_BUCKET_TH = {
+    "current": "ยังไม่ครบกำหนด",
+    "overdue_1_30": "เกินกำหนด 1–30 วัน",
+    "overdue_31_60": "เกินกำหนด 31–60 วัน",
+    "overdue_61_90": "เกินกำหนด 61–90 วัน",
+    "overdue_91_plus": "เกินกำหนด > 90 วัน",
+}
 AR_METHODS = ("bank_transfer", "cheque", "cash", "other")
 AR_METHOD_TH = {"bank_transfer": "โอนเงิน", "cheque": "เช็ค", "cash": "เงินสด", "other": "อื่น ๆ"}
 
@@ -5942,6 +6189,184 @@ async def ar_snapshot(today: Any = None) -> dict[str, Any]:
         "buckets": buckets, "today": today.isoformat() if hasattr(today, "isoformat") else str(today),
     }
     return {"customers": cust_views, "invoices": views, "summary": summary, "ocr_used": sorted(ocr_used)}
+
+
+def ar_report_aging(due_date: str | None, today: Any = None) -> tuple[str, int]:
+    """UO-32: 5-bucket AR aging using Asia/Bangkok calendar date (current, 1-30, 31-60, 61-90, >90)."""
+    from datetime import date
+
+    ref = today or _bkk_today()
+    if isinstance(ref, str):
+        ref = date.fromisoformat(ref[:10])
+    if not due_date:
+        return "current", 0
+    due = date.fromisoformat(str(due_date)[:10])
+    over = (ref - due).days
+    if over <= 0:
+        return "current", over
+    if over <= 30:
+        return "overdue_1_30", over
+    if over <= 60:
+        return "overdue_31_60", over
+    if over <= 90:
+        return "overdue_61_90", over
+    return "overdue_91_plus", over
+
+
+def build_ar_outstanding_report(
+    snap: dict[str, Any],
+    *,
+    overdue_only: bool = False,
+    q: str | None = None,
+    today: Any = None,
+) -> dict[str, Any]:
+    """UO-32: Build structured AR Outstanding Balance Report from ar_snapshot()."""
+    from datetime import date
+
+    ref = today or (snap.get("summary") or {}).get("today") or _bkk_today()
+    if isinstance(ref, str):
+        ref_date = date.fromisoformat(ref[:10])
+    else:
+        ref_date = ref
+    today_iso = ref_date.isoformat()
+
+    cust_map = {str(c.get("customer_id") or ""): c for c in (snap.get("customers") or [])}
+    needle = (q or "").strip().lower()
+
+    open_invoices: list[dict[str, Any]] = []
+    for inv in snap.get("invoices") or []:
+        if inv.get("status") not in ("unpaid", "partial"):
+            continue
+        rem = _r2(inv.get("remaining"))
+        if rem <= 0.004:
+            continue
+        bucket, over = ar_report_aging(inv.get("due_date"), ref_date)
+        if overdue_only and over <= 0:
+            continue
+        cid = str(inv.get("customer_id") or "")
+        cust = cust_map.get(cid) or {}
+        if needle:
+            hay = " ".join(str(x or "") for x in (
+                cid,
+                inv.get("company_name") or cust.get("company_name"),
+                inv.get("project_name") or cust.get("project_name"),
+                inv.get("invoice_id"),
+                inv.get("invoice_no"),
+                inv.get("ref_no"),
+                inv.get("label"),
+            )).lower()
+            if needle not in hay:
+                continue
+        row = dict(inv)
+        row["remaining"] = rem
+        row["report_bucket"] = bucket
+        row["report_bucket_label"] = AR_REPORT_BUCKET_TH[bucket]
+        row["days_overdue"] = over
+        open_invoices.append(row)
+
+    open_invoices.sort(
+        key=lambda v: (-int(v.get("days_overdue") or 0), str(v.get("due_date") or "9999"), str(v.get("invoice_id") or ""))
+    )
+
+    buckets: dict[str, dict[str, Any]] = {
+        b: {"key": b, "label": AR_REPORT_BUCKET_TH[b], "count": 0, "amount": 0.0}
+        for b in AR_REPORT_BUCKETS
+    }
+    by_cust: dict[str, dict[str, Any]] = {}
+
+    for inv in open_invoices:
+        rem = inv["remaining"]
+        b = inv["report_bucket"]
+        over = int(inv.get("days_overdue") or 0)
+        buckets[b]["count"] += 1
+        buckets[b]["amount"] = _r2(buckets[b]["amount"] + rem)
+
+        cid = str(inv.get("customer_id") or "")
+        cust = cust_map.get(cid) or {}
+        entry = by_cust.get(cid)
+        if entry is None:
+            entry = {
+                "customer_id": cid,
+                "company_name": inv.get("company_name") or cust.get("company_name") or cid or "-",
+                "project_name": inv.get("project_name") or cust.get("project_name"),
+                "contact_name": cust.get("contact_name"),
+                "phone": cust.get("phone"),
+                "credit_limit": _r2(cust.get("credit_limit")),
+                "over_credit": bool(cust.get("over_credit")),
+                "invoice_count": 0,
+                "overdue_invoice_count": 0,
+                "outstanding_total": 0.0,
+                "current_total": 0.0,
+                "overdue_total": 0.0,
+                "buckets": {bk: 0.0 for bk in AR_REPORT_BUCKETS},
+                "oldest_due_date": None,
+                "max_days_overdue": 0,
+                "top_invoice_id": None,
+                "_top_sort": None,
+            }
+            by_cust[cid] = entry
+
+        entry["invoice_count"] += 1
+        entry["outstanding_total"] = _r2(entry["outstanding_total"] + rem)
+        entry["buckets"][b] = _r2(entry["buckets"][b] + rem)
+        if over > 0:
+            entry["overdue_invoice_count"] += 1
+            entry["overdue_total"] = _r2(entry["overdue_total"] + rem)
+            if over > entry["max_days_overdue"]:
+                entry["max_days_overdue"] = over
+        else:
+            entry["current_total"] = _r2(entry["current_total"] + rem)
+
+        due = str(inv.get("due_date") or "")[:10] or None
+        if due and (entry["oldest_due_date"] is None or due < entry["oldest_due_date"]):
+            entry["oldest_due_date"] = due
+
+        sort_key = (-over, due or "9999-99-99", str(inv.get("invoice_id") or ""))
+        if entry["_top_sort"] is None or sort_key < entry["_top_sort"]:
+            entry["_top_sort"] = sort_key
+            entry["top_invoice_id"] = inv.get("invoice_id")
+
+    customer_rows: list[dict[str, Any]] = []
+    for entry in by_cust.values():
+        entry.pop("_top_sort", None)
+        customer_rows.append(entry)
+    customer_rows.sort(
+        key=lambda c: (-float(c["outstanding_total"]), -int(c["max_days_overdue"]), str(c["customer_id"]))
+    )
+
+    outstanding_total = _r2(sum(c["outstanding_total"] for c in customer_rows))
+    overdue_total = _r2(sum(c["overdue_total"] for c in customer_rows))
+    current_total = _r2(sum(c["current_total"] for c in customer_rows))
+    overdue_invoice_count = sum(buckets[b]["count"] for b in ("overdue_1_30", "overdue_31_60", "overdue_61_90", "overdue_91_plus"))
+
+    return {
+        "today": today_iso,
+        "filters": {"overdue_only": bool(overdue_only), "q": (q or "").strip() or None},
+        "summary": {
+            "today": today_iso,
+            "outstanding_total": outstanding_total,
+            "overdue_total": overdue_total,
+            "current_total": current_total,
+            "invoice_count": len(open_invoices),
+            "overdue_invoice_count": overdue_invoice_count,
+            "customer_count": len(customer_rows),
+            "over_credit_customers": sum(1 for c in customer_rows if c.get("over_credit")),
+            "buckets": buckets,
+        },
+        "customers": customer_rows,
+        "invoices": open_invoices,
+    }
+
+
+async def ar_outstanding_report(
+    *,
+    overdue_only: bool = False,
+    q: str | None = None,
+    today: Any = None,
+) -> dict[str, Any]:
+    """UO-32: Fetch current AR snapshot and build the AR Outstanding Balance Report."""
+    snap = await ar_snapshot(today=today)
+    return build_ar_outstanding_report(snap, overdue_only=overdue_only, q=q, today=today or (snap.get("summary") or {}).get("today"))
 
 
 def _invoice_fields(fields: dict[str, Any], customer: dict[str, Any]) -> dict[str, Any]:
@@ -7079,3 +7504,210 @@ async def list_expense_claims(
         year=year, month=month, category=category, status=status,
         min_date=min_date, search=search,
     )
+
+
+# ================================================================== UO-33: Full Product Report Grouped by Category
+UNCATEGORIZED_LABEL = "ไม่มีหมวดหมู่"
+_UNCATEGORIZED_TOKENS = {"ไม่มีหมวดหมู่", "uncategorized", "none", "0", "-"}
+
+
+async def product_category_report(
+    *,
+    category: str | None = None,
+    q: str | None = None,
+    low_stock_only: bool = False,
+    include_inactive: bool = False,
+    include_cost: bool = False,
+    include_quarantine: bool = True,
+    warehouse_ids: list[int] | None = None,
+) -> dict[str, Any]:
+    """Build full product inventory report grouped by category.
+
+    - Sellable stock (sellable_qty) strictly excludes WH-RTN (quarantine warehouse).
+    - Quarantine stock (quarantine_qty) is reported separately and NEVER added into sellable_qty.
+    - When warehouse_ids is provided (UO-25 sales restriction), sellable_qty is scoped to those
+      warehouses and quarantine_qty is omitted (0).
+    - Cost fields (avg_cost, cost_value, total_cost_value) are included ONLY when include_cost=True.
+    """
+    params: dict[str, Any] = {}
+    if warehouse_ids is None:
+        sellable_expr = (
+            "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i "
+            "JOIN warehouses w ON w.id = i.warehouse_id "
+            "WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN'), 0)"
+        )
+    elif not warehouse_ids:
+        sellable_expr = "0"
+    else:
+        params["wh_ids"] = [int(x) for x in warehouse_ids]
+        sellable_expr = (
+            "COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i "
+            "JOIN warehouses w ON w.id = i.warehouse_id "
+            "WHERE i.product_id = p.id AND w.is_active AND upper(w.code) <> 'WH-RTN' "
+            "AND i.warehouse_id = ANY(%(wh_ids)s)), 0)"
+        )
+
+    conds = ["TRUE"]
+    if not include_inactive:
+        conds.append("p.is_active")
+
+    q_clean = (q or "").strip()[:100]
+    if q_clean:
+        conds.append(
+            "(p.sku ILIKE %(q_like)s ESCAPE '\\' OR p.name ILIKE %(q_like)s ESCAPE '\\' "
+            "OR COALESCE(p.brand, '') ILIKE %(q_like)s ESCAPE '\\' "
+            "OR COALESCE(p.barcode, '') ILIKE %(q_like)s ESCAPE '\\' "
+            "OR COALESCE(p.search_keywords, '') ILIKE %(q_like)s ESCAPE '\\')"
+        )
+        params["q_like"] = _like_pattern(q_clean)
+
+    cat_clean = (category or "").strip()[:100]
+    if cat_clean:
+        cat_low = cat_clean.lower()
+        if cat_low in _UNCATEGORIZED_TOKENS:
+            conds.append("p.category_id IS NULL")
+        elif cat_clean.isdigit():
+            conds.append("p.category_id = %(cat_id)s")
+            params["cat_id"] = int(cat_clean)
+        else:
+            conds.append("COALESCE(c.name, '') ILIKE %(cat_like)s ESCAPE '\\'")
+            params["cat_like"] = _like_pattern(cat_clean)
+
+    rows = await fetch_all(
+        f"""
+        SELECT p.id, p.sku, p.barcode, p.name, p.brand, p.category_id,
+               c.name AS category_name, p.unit, p.sale_price, p.min_stock_level,
+               p.is_active, {sellable_expr} AS sellable_qty
+        FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id
+        WHERE {' AND '.join(conds)}
+        ORDER BY (p.category_id IS NULL) ASC, lower(COALESCE(c.name, '')) ASC, lower(p.sku) ASC, p.id ASC
+        """,
+        params,
+    )
+
+    quarantine_map: dict[int, int] = {}
+    if include_quarantine and warehouse_ids is None:
+        q_rows = await fetch_all(
+            """
+            SELECT i.product_id, COALESCE(SUM(i.on_hand_qty), 0) AS q_qty
+            FROM inventory i
+            JOIN warehouses w ON w.id = i.warehouse_id
+            WHERE w.is_active AND upper(w.code) = %s AND i.on_hand_qty > 0
+            GROUP BY i.product_id
+            """,
+            (QUARANTINE_WAREHOUSE_CODE,),
+        )
+        quarantine_map = {int(r["product_id"]): int(r["q_qty"] or 0) for r in q_rows}
+
+    costs_map: dict[int, dict[str, Any]] = await latest_costs() if include_cost else {}
+
+    groups: dict[tuple[int | None, str], list[dict[str, Any]]] = {}
+    for r in rows:
+        pid = int(r["id"])
+        sellable_qty = int(r.get("sellable_qty") or 0)
+        min_lvl = int(r.get("min_stock_level") or 0)
+        is_low = min_lvl > 0 and sellable_qty <= min_lvl
+        if low_stock_only and not is_low:
+            continue
+
+        cid = int(r["category_id"]) if r.get("category_id") is not None else None
+        cname = (r.get("category_name") or "").strip() if cid is not None else UNCATEGORIZED_LABEL
+        if not cname:
+            cname = UNCATEGORIZED_LABEL
+        sale_price = round(float(r.get("sale_price") or 0), 2)
+        sale_value = round(sale_price * sellable_qty, 2)
+        q_qty = int(quarantine_map.get(pid, 0)) if (include_quarantine and warehouse_ids is None) else 0
+
+        item: dict[str, Any] = {
+            "id": pid,
+            "sku": r["sku"],
+            "barcode": r.get("barcode") or "",
+            "name": r["name"],
+            "brand": r.get("brand") or "",
+            "category_id": cid,
+            "category_name": cname,
+            "unit": r.get("unit") or "ชิ้น",
+            "sale_price": sale_price,
+            "min_stock_level": min_lvl,
+            "sellable_qty": sellable_qty,
+            "quarantine_qty": q_qty,
+            "sale_value": sale_value,
+            "is_low_stock": is_low,
+            "is_active": bool(r.get("is_active", True)),
+        }
+        if include_cost:
+            c_info = costs_map.get(pid)
+            cp = _uo22_num((c_info or {}).get("cost_price"))
+            item["avg_cost"] = cp
+            item["cost_value"] = round(cp * sellable_qty, 2) if cp is not None else None
+
+        groups.setdefault((cid, cname), []).append(item)
+
+    sorted_keys = sorted(
+        groups.keys(),
+        key=lambda k: (1 if k[0] is None else 0, k[1].lower(), k[0] or 0),
+    )
+
+    categories_out: list[dict[str, Any]] = []
+    grand_skus = 0
+    grand_sellable = 0
+    grand_quarantine = 0
+    grand_low = 0
+    grand_sale_value = 0.0
+    grand_cost_value = 0.0
+
+    for cid, cname in sorted_keys:
+        items = groups[(cid, cname)]
+        sku_cnt = len(items)
+        cat_sellable = sum(x["sellable_qty"] for x in items)
+        cat_quarantine = sum(x["quarantine_qty"] for x in items)
+        cat_low = sum(1 for x in items if x["is_low_stock"])
+        cat_sale_val = round(sum(x["sale_value"] for x in items), 2)
+
+        cat_obj: dict[str, Any] = {
+            "category_id": cid,
+            "category_name": cname,
+            "sku_count": sku_cnt,
+            "total_sellable_qty": cat_sellable,
+            "total_quarantine_qty": cat_quarantine,
+            "low_stock_count": cat_low,
+            "total_sale_value": cat_sale_val,
+            "products": items,
+        }
+        if include_cost:
+            cat_cost_val = round(sum(float(x["cost_value"]) for x in items if x.get("cost_value") is not None), 2)
+            cat_obj["total_cost_value"] = cat_cost_val
+            grand_cost_value += cat_cost_val
+
+        categories_out.append(cat_obj)
+        grand_skus += sku_cnt
+        grand_sellable += cat_sellable
+        grand_quarantine += cat_quarantine
+        grand_low += cat_low
+        grand_sale_value += cat_sale_val
+
+    summary: dict[str, Any] = {
+        "today": _bkk_today().isoformat(),
+        "category_count": len(categories_out),
+        "sku_count": grand_skus,
+        "total_sellable_qty": grand_sellable,
+        "total_quarantine_qty": grand_quarantine,
+        "low_stock_count": grand_low,
+        "total_sale_value": round(grand_sale_value, 2),
+        "can_view_cost": bool(include_cost),
+        "warehouse_scoped": warehouse_ids is not None,
+    }
+    if include_cost:
+        summary["total_cost_value"] = round(grand_cost_value, 2)
+
+    return {
+        "summary": summary,
+        "categories": categories_out,
+        "filters": {
+            "category": cat_clean,
+            "q": q_clean,
+            "low_stock_only": bool(low_stock_only),
+            "include_inactive": bool(include_inactive),
+        },
+    }

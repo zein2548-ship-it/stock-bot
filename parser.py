@@ -141,6 +141,21 @@ def parse_message(text: str | None) -> Command:
     if low in QUOTE_WORDS:
         return Command("quote_list")
 
+    # UO-30: admin approval queue + LINE document creation (PO, AR customer/invoice/payment, manual accounting).
+    _u30 = _parse_uo30(cleaned, low)
+    if _u30 is not None:
+        return _u30
+
+    # UO-32: AR Outstanding Balance Report (รายงานลูกหนี้คงเหลือ).
+    _u32 = _parse_uo32(cleaned, low)
+    if _u32 is not None:
+        return _u32
+
+    # UO-33: Full Product Report Grouped by Category (รายงานสินค้าทั้งหมดแบ่งตามหมวดหมู่).
+    _u33 = _parse_uo33(cleaned, low)
+    if _u33 is not None:
+        return _u33
+
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
     if _u22 is not None:
@@ -670,6 +685,10 @@ def _parse_ocr(cleaned: str, low: str) -> Command | None:
 
 # ------------------------------------------------------------------ UO-21: RMA / damaged returns + stock take
 RMA_LIST_WORDS = {"รับคืน", "ของชำรุด", "สินค้าชำรุด", "rma", "รายการคืน", "รายการรับคืน", "ของคืน"}
+RMA_QUARANTINE_WORDS = {
+    "คลังพัก", "คลังพักสินค้า", "คลังพักรับคืน", "รอตรวจคืน", "สถานะรับคืน",
+    "สินค้าพักคืน", "ของพักคืน", "quarantine", "wh-rtn",
+}
 RMA_CREATE_PREFIXES = ("สร้างคืน", "เปิดเคสคืน", "แจ้งคืน", "สร้างรับคืน")
 RMA_PHOTO_PREFIXES = ("แนบรูปคืน", "แนบรูปรับคืน", "แนบรูปชำรุด", "แนบรูปของคืน")
 RMA_CREATE_USAGE = "รูปแบบ: สร้างคืน <เลขเอกสาร> <SKU> <จำนวน> [เหตุผล] เช่น  สร้างคืน INV-001 SKU-101 2 ชำรุด"
@@ -681,6 +700,8 @@ STOCKTAKE_COUNT_USAGE = "รูปแบบ: นับ <ST-... หรือ WH-0
 
 
 def _parse_uo21(cleaned: str, low: str) -> Command | None:
+    if low in RMA_QUARANTINE_WORDS:
+        return Command("rma_quarantine")
     if low in RMA_LIST_WORDS:
         return Command("rma_list")
     rest = _starts_with_prefix(cleaned, RMA_PHOTO_PREFIXES)
@@ -886,3 +907,172 @@ def _parse_uo26(cleaned: str, low: str) -> Command | None:
         rest = compact[len("สรุปเบิก"):].strip()
         return Command("expense_summary", query=_parse_expense_period(rest))
     return None
+
+
+# ------------------------------------------------------------------ UO-30: LINE document creation & admin approval center
+APPROVAL_QUEUE_WORDS = {
+    "รออนุมัติ", "รายการรออนุมัติ", "อนุมัติ", "คิวอนุมัติ", "รอตรวจ",
+    "pending", "approvals", "pending approvals",
+}
+APPROVAL_FILTER_MAP = {
+    "เบิก": "expense", "ค่าใช้จ่าย": "expense", "expense": "expense", "expenses": "expense",
+    "ใบเสนอราคา": "quote", "เสนอราคา": "quote", "quote": "quote", "quotes": "quote",
+    "po": "po", "ใบสั่งซื้อ": "po",
+    "นับสต็อก": "stocktake", "ตรวจนับ": "stocktake", "stocktake": "stocktake", "st": "stocktake",
+    "รับคืน": "rma", "คืนสินค้า": "rma", "rma": "rma",
+    "สแกน": "ocr", "เอกสาร": "ocr", "ocr": "ocr",
+}
+PO_CREATE_PREFIXES = (
+    "สร้างใบสั่งซื้อ", "ออกใบสั่งซื้อ", "ทำใบสั่งซื้อ",
+    "สร้าง po", "สร้างpo", "create po", "new po",
+)
+SUPPLIER_CREATE_PREFIXES = (
+    "สร้างซัพพลายเออร์", "เพิ่มซัพพลายเออร์", "ซัพพลายเออร์ใหม่",
+    "create supplier", "new supplier",
+)
+AR_CUSTOMER_CREATE_PREFIXES = (
+    "สร้างลูกค้า", "เพิ่มลูกค้า", "ลูกค้าใหม่",
+    "create customer", "new customer",
+)
+AR_INVOICE_CREATE_PREFIXES = (
+    "สร้างใบแจ้งหนี้", "ออกใบแจ้งหนี้", "สร้างบิลลูกหนี้", "ออกบิลลูกหนี้", "สร้างบิลค้างชำระ",
+    "create invoice", "new invoice",
+)
+AR_PAYMENT_CREATE_PREFIXES = (
+    "บันทึกรับชำระ", "รับชำระ", "ชำระบิล", "ตัดชำระ",
+    "record payment", "ar payment",
+)
+ACCT_INCOME_PREFIXES = ("บันทึกรายรับ", "เพิ่มรายรับ", "ลงรายรับ", "record income")
+ACCT_EXPENSE_PREFIXES = ("บันทึกรายจ่าย", "เพิ่มรายจ่าย", "ลงรายจ่าย", "record expense")
+
+
+def _match_doc_prefix(cleaned: str, low: str, prefixes: tuple[str, ...]) -> str | None:
+    for p in sorted(prefixes, key=len, reverse=True):
+        if low == p:
+            return ""
+        if low.startswith(p + " "):
+            return cleaned[len(p):].strip()
+        if low.startswith(p) and not p[0].isascii() and len(cleaned) > len(p):
+            # Allow Thai prefix without space only when followed by non-Thai or whitespace
+            nxt = cleaned[len(p)]
+            if not ("\u0e00" <= nxt <= "\u0e7f"):
+                return cleaned[len(p):].strip()
+    return None
+
+
+def _parse_uo30(cleaned: str, low: str) -> Command | None:
+    compact = re.sub(r"\s+", " ", low).strip()
+    if compact in APPROVAL_QUEUE_WORDS:
+        return Command("approval_queue", query="all")
+    for pref in ("รออนุมัติ ", "รายการรออนุมัติ ", "คิวอนุมัติ ", "approvals "):
+        if compact.startswith(pref):
+            flt = compact[len(pref):].strip()
+            return Command("approval_queue", query=APPROVAL_FILTER_MAP.get(flt, "all"))
+
+    rest = _match_doc_prefix(cleaned, low, PO_CREATE_PREFIXES)
+    if rest is not None:
+        return Command("po_create", query=rest[:200])
+
+    rest = _match_doc_prefix(cleaned, low, SUPPLIER_CREATE_PREFIXES)
+    if rest is not None:
+        return Command("supplier_create", query=rest[:300])
+
+    rest = _match_doc_prefix(cleaned, low, AR_CUSTOMER_CREATE_PREFIXES)
+    if rest is not None:
+        return Command("ar_customer_create", query=rest[:300])
+
+    rest = _match_doc_prefix(cleaned, low, AR_INVOICE_CREATE_PREFIXES)
+    if rest is not None:
+        return Command("ar_invoice_create", query=rest[:300])
+
+    rest = _match_doc_prefix(cleaned, low, AR_PAYMENT_CREATE_PREFIXES)
+    if rest is not None:
+        return Command("ar_payment_create", query=rest[:300])
+
+    rest = _match_doc_prefix(cleaned, low, ACCT_INCOME_PREFIXES)
+    if rest is not None:
+        return Command("acct_create", query="income|" + rest[:300])
+
+    rest = _match_doc_prefix(cleaned, low, ACCT_EXPENSE_PREFIXES)
+    if rest is not None:
+        return Command("acct_create", query="expense|" + rest[:300])
+
+    return None
+
+
+# ================================================================== UO-32: AR Outstanding Balance Report
+AR_OUTSTANDING_REPORT_PREFIXES = (
+    "รายงานลูกหนี้คงเหลือ",
+    "รายงานลูกหนี้ค้างชำระ",
+    "รายงานลูกหนี้",
+    "ลูกหนี้คงเหลือ",
+    "สรุปลูกหนี้คงเหลือ",
+    "สรุปลูกหนี้",
+    "ยอดค้างชำระ",
+    "ar outstanding",
+    "ar report",
+    "aging",
+)
+AR_OVERDUE_FILTER_WORDS = {"เกินกำหนด", "ค้างเกินกำหนด", "เลยกำหนด", "overdue"}
+
+
+def _parse_uo32(cleaned: str, low: str) -> Command | None:
+    rest = _match_doc_prefix(cleaned, low, AR_OUTSTANDING_REPORT_PREFIXES)
+    if rest is None:
+        return None
+    tail = rest.strip()
+    if not tail:
+        return Command("ar_outstanding_report", query="")
+    tail_low = tail.lower()
+    if tail_low in AR_OVERDUE_FILTER_WORDS:
+        return Command("ar_outstanding_report", query="overdue")
+    for w in AR_OVERDUE_FILTER_WORDS:
+        if tail_low.startswith(w + " "):
+            sub = tail[len(w):].strip()[:100]
+            return Command("ar_outstanding_report", query=("overdue|" + sub) if sub else "overdue")
+    return Command("ar_outstanding_report", query="q|" + tail[:100])
+
+
+# ================================================================== UO-33: Full Product Report Grouped by Category
+PRODUCT_CATEGORY_REPORT_PREFIXES = (
+    "รายงานสินค้าทั้งหมดแบ่งตามหมวดหมู่",
+    "รายงานสินค้าแบ่งตามหมวดหมู่",
+    "รายงานสินค้าทั้งหมดตามหมวดหมู่",
+    "รายงานสินค้าทั้งหมดตามหมวด",
+    "รายงานสินค้าตามหมวดหมู่",
+    "รายงานสินค้าแยกหมวดหมู่",
+    "รายงานสินค้าตามหมวด",
+    "รายงานสินค้าแยกหมวด",
+    "รายงานสินค้าทั้งหมด",
+    "รายงานหมวดหมู่สินค้า",
+    "รายงานสินค้า",
+    "สินค้าแบ่งตามหมวดหมู่",
+    "สินค้าตามหมวดหมู่",
+    "สินค้าแยกหมวดหมู่",
+    "สินค้าตามหมวด",
+    "สินค้าแยกหมวด",
+    "product category report",
+    "product report",
+    "catalog report",
+)
+PRODUCT_LOW_STOCK_FILTER_WORDS = {"สต็อกต่ำ", "ใกล้หมด", "สินค้าใกล้หมด", "low", "lowstock", "low stock"}
+
+
+def _parse_uo33(cleaned: str, low: str) -> Command | None:
+    # Do not hijack movement report commands like "รายงานสินค้าเข้าออก".
+    if low.startswith("รายงานสินค้าเข้าออก"):
+        return None
+    rest = _match_doc_prefix(cleaned, low, PRODUCT_CATEGORY_REPORT_PREFIXES)
+    if rest is None:
+        return None
+    tail = rest.strip()
+    if not tail:
+        return Command("product_category_report", query="")
+    tail_low = tail.lower()
+    if tail_low in PRODUCT_LOW_STOCK_FILTER_WORDS:
+        return Command("product_category_report", query="low")
+    for w in PRODUCT_LOW_STOCK_FILTER_WORDS:
+        if tail_low.startswith(w + " "):
+            sub = tail[len(w):].strip()[:100]
+            return Command("product_category_report", query=("low|" + sub) if sub else "low")
+    return Command("product_category_report", query="cat|" + tail[:100])

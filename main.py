@@ -573,6 +573,114 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              "created": bool(cat.get("created"))},
                             status_code=201 if cat.get("created") else 200, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/admin/products/category-report")
+    async def admin_products_category_report(
+        request: Request,
+        category: str | None = None,
+        q: str | None = None,
+        low_stock_only: bool = False,
+        include_inactive: bool = False,
+        format: str | None = "json",
+    ) -> Response:
+        user = await _logistics_session_user(request)
+        fmt = (format or "json").strip().lower()
+        if fmt not in ("json", "csv", "xlsx"):
+            raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ json, csv หรือ xlsx)")
+        wh_ids, _ = await _sales_warehouse_scope(user)
+        show_cost = await db.can_view_cost(user)
+        report = await db.product_category_report(
+            category=(category or "").strip()[:100] or None,
+            q=(q or "").strip()[:100] or None,
+            low_stock_only=low_stock_only,
+            include_inactive=include_inactive,
+            include_cost=show_cost,
+            include_quarantine=(wh_ids is None),
+            warehouse_ids=sorted(wh_ids) if wh_ids is not None else None,
+        )
+        if fmt == "json":
+            return JSONResponse({"ok": True, "report": report}, headers={"Cache-Control": "no-store"})
+
+        show_quarantine = wh_ids is None
+        headers: list[str] = [
+            "หมวดหมู่", "ประเภทแถว", "SKU", "ชื่อสินค้า", "แบรนด์", "หน่วย",
+            "ราคาขาย (บาท)", "สต็อกขายได้", "จุดแจ้งเตือนสต็อกต่ำ", "สถานะสต็อก", "มูลค่าขาย (บาท)",
+        ]
+        if show_quarantine:
+            headers.append("คลังพักรับคืน (WH-RTN)")
+        if show_cost:
+            headers += ["ต้นทุน/หน่วย (บาท)", "มูลค่าต้นทุน (บาท)"]
+        headers.append("สถานะสินค้า")
+
+        out: list[list[Any]] = []
+        for cat in report["categories"]:
+            cname = cat["category_name"]
+            for p in cat["products"]:
+                status_stock = "สต็อกต่ำ" if p["is_low_stock"] else ("หมด" if int(p["sellable_qty"]) <= 0 else "ปกติ")
+                row: list[Any] = [
+                    cname,
+                    "สินค้า",
+                    p["sku"],
+                    p["name"],
+                    p["brand"],
+                    p["unit"],
+                    p["sale_price"],
+                    p["sellable_qty"],
+                    p["min_stock_level"],
+                    status_stock,
+                    p["sale_value"],
+                ]
+                if show_quarantine:
+                    row.append(p["quarantine_qty"])
+                if show_cost:
+                    row += [
+                        "" if p.get("avg_cost") is None else p["avg_cost"],
+                        "" if p.get("cost_value") is None else p["cost_value"],
+                    ]
+                row.append("ใช้งาน" if p["is_active"] else "ปิดใช้งาน")
+                out.append(row)
+
+            sub_row: list[Any] = [
+                cname,
+                "รวมหมวดหมู่",
+                f"{cat['sku_count']} SKU",
+                "",
+                "",
+                "",
+                "",
+                cat["total_sellable_qty"],
+                "",
+                f"สต็อกต่ำ {cat['low_stock_count']}",
+                cat["total_sale_value"],
+            ]
+            if show_quarantine:
+                sub_row.append(cat["total_quarantine_qty"])
+            if show_cost:
+                sub_row += ["", cat.get("total_cost_value", 0.0)]
+            sub_row.append("")
+            out.append(sub_row)
+
+        s_rep = report["summary"]
+        grand_row: list[Any] = [
+            "รวมทั้งหมด",
+            "รวมทั้งหมด",
+            f"{s_rep['category_count']} หมวด / {s_rep['sku_count']} SKU",
+            "",
+            "",
+            "",
+            "",
+            s_rep["total_sellable_qty"],
+            "",
+            f"สต็อกต่ำ {s_rep['low_stock_count']}",
+            s_rep["total_sale_value"],
+        ]
+        if show_quarantine:
+            grand_row.append(s_rep["total_quarantine_qty"])
+        if show_cost:
+            grand_row += ["", s_rep.get("total_cost_value", 0.0)]
+        grand_row.append("")
+        out.append(grand_row)
+        return _export_response(fmt, "product-category-report", "รายงานสินค้าตามหมวดหมู่", headers, out)
+
     @app.get("/api/admin/catalog")
     async def admin_catalog_list(request: Request, search: str | None = None, category_id: int | None = None,
                                  missing_image: bool = False, include_inactive: bool = True,
@@ -1852,6 +1960,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"ok": True, "rma": _rma_item(state), "warning": warn}, status_code=201,
                             headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/admin/rma/quarantine")
+    async def rma_quarantine_api(request: Request, q: str | None = None) -> JSONResponse:
+        await _uo21_user(request)
+        data = await db.list_quarantine_stock(sku=(q or "").strip()[:100] or None)
+        return JSONResponse({
+            "ok": True,
+            "warehouse": data["warehouse"],
+            "items": data["items"],
+            "total_skus": data["total_skus"],
+            "total_qty": data["total_qty"],
+            "pending_count": data["pending_count"],
+            "claim_count": data["claim_count"],
+            "pending_cases": [_rma_item(r) for r in data["pending_cases"]],
+            "claim_cases": [_rma_item(r) for r in data["claim_cases"]],
+            "summary": data["summary"],
+        }, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/admin/rma/{rma_id}")
     async def rma_get_api(rma_id: str, request: Request) -> JSONResponse:
         user = await _uo21_user(request)
@@ -1891,7 +2016,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             elif action in db.RMA_RESOLUTIONS:
                 if action == "restock" and not rma_caps(user)["canRestock"]:
                     raise _admin_error(403, RMA_RESTOCK_FORBIDDEN_MSG)
-                state = await db.resolve_rma(rma_id, action, user, source="web", note=note)
+                state = await db.resolve_rma(
+                    rma_id, action, user, source="web", note=note,
+                    target_warehouse_code=(payload.target_warehouse_code or "").strip() or None,
+                    dispose_qty=payload.qty,
+                )
             else:
                 raise _admin_error(400, "คำสั่งไม่ถูกต้อง")
         except db.RmaError as exc:
@@ -2916,6 +3045,13 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         # Any other recognised command ends an open quotation draft and runs normally.
         await _qw_clear(user["id"], line_user_id)
 
+    if (user is not None and line_user_id
+            and cmd.kind not in ("search", "empty", "photo_done", "login",
+                                 "po_create", "supplier_create", "ar_customer_create",
+                                 "ar_invoice_create", "ar_payment_create", "acct_create")
+            and await _dw_load(user["id"], line_user_id)):
+        await _dw_clear(user["id"], line_user_id)
+
     if cmd.kind == "login":
         if user:
             await _log(text, user, line_user_id, None, "login_already")
@@ -2939,6 +3075,8 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "help":
         if line_user_id and await _qw_load(user["id"], line_user_id):
             await _qw_clear(user["id"], line_user_id)
+        if line_user_id and await _dw_load(user["id"], line_user_id):
+            await _dw_clear(user["id"], line_user_id)
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
         if xfer_pending:
@@ -2997,8 +3135,35 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "ocr_list":
         return await ocr_list_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "approval_queue":
+        return await approval_queue_messages(cmd.query or "all", text, user, line_user_id, s)
+    if cmd.kind == "po_create":
+        return await po_wizard_start(cmd.query, text, user, line_user_id, s)
+    if cmd.kind == "supplier_create":
+        return await supplier_create_messages(cmd.query, text, user, line_user_id, s)
+    if cmd.kind == "ar_customer_create":
+        return await ar_customer_create_messages(cmd.query, text, user, line_user_id, s)
+    if cmd.kind == "ar_invoice_create":
+        return await ar_invoice_wizard_start(cmd.query, text, user, line_user_id, s)
+    if cmd.kind == "ar_payment_create":
+        return await ar_payment_wizard_start(cmd.query, text, user, line_user_id, s)
+    if cmd.kind == "acct_create":
+        return await acct_create_messages(cmd.query, text, user, line_user_id, s)
+
+    dw_state = await _dw_load(user["id"], line_user_id)
+    if dw_state is not None and cmd.kind in ("search", "photo_done"):
+        dw_reply = await doc_wizard_text(text, dw_state, user, line_user_id, s)
+        if dw_reply is not None:
+            return dw_reply
+
     if cmd.kind == "ar_aging":
         return await ar_line_messages(text, user, line_user_id, s)
+
+    if cmd.kind == "ar_outstanding_report":
+        return await ar_outstanding_line_messages(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "product_category_report":
+        return await product_category_line_messages(cmd, text, user, line_user_id, s)
 
     if cmd.kind == "quote_logo":
         return await quote_logo_start(text, user, line_user_id, s)
@@ -3024,6 +3189,8 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "po_receive":
         return await po_receive_messages(cmd, text, user, line_user_id, s)
 
+    if cmd.kind == "rma_quarantine":
+        return await rma_quarantine_messages(text, user, line_user_id, s)
     if cmd.kind == "rma_list":
         return await rma_list_messages(text, user, line_user_id, s)
     if cmd.kind == "rma_create":
@@ -3252,6 +3419,10 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_stocktake_postback(pact, params, user, line_user_id, s)
     if pact in PO_ACTS:
         return await handle_po_postback(pact, params, user, line_user_id, s)
+    if pact in APV_ACTS:
+        return await handle_approval_postback(pact, params, user, line_user_id, s)
+    if pact in DW_ACTS:
+        return await handle_doc_wiz_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -3911,11 +4082,21 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
+    if role == "admin":
+        can.append("ศูนย์อนุมัติ (แอดมิน): พิมพ์  รออนุมัติ  (อนุมัติเบิกค่าใช้จ่าย/ใบเสนอราคา/PO/นับสต็อก/รับคืนในแชต)")
+        can.append("คลังพักรับคืน: พิมพ์  คลังพักสินค้า  เพื่อตรวจของคืนใน WH-RTN และอนุมัติโอนไปสต๊อกขาย/ส่งคืนซัพฯ/ทำลายทิ้ง")
+        can.append("สร้างเอกสารตรงในแชต:  สร้าง PO  ·  สร้างลูกค้า  ·  สร้างใบแจ้งหนี้  ·  รับชำระ  ·  บันทึกรายรับ/บันทึกรายจ่าย")
+        buttons.append(("📋 รออนุมัติ", "รออนุมัติ"))
+    elif await db.can_manage_ocr(user):
+        can.append("บันทึกบัญชีตรง: พิมพ์  บันทึกรายรับ <ยอด> <รายละเอียด>  หรือ  บันทึกรายจ่าย <ยอด> <รายละเอียด>")
     if role == "admin" or (role in ("warehouse", "sales") and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     if _expense_can_use(user):
         buttons.append(("⭐ เมนูพิเศษ", "เมนูพิเศษ"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
+    buttons.append(("📦 รายงานสินค้าตามหมวด", "รายงานสินค้าตามหมวด"))
+    if ar_caps(user)["canView"]:
+        buttons.append(("💼 รายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ"))
     if quote_caps(user)["canView"]:
         buttons.append(("📄 ใบเสนอราคา", "ใบเสนอราคา"))
     buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
@@ -6985,6 +7166,12 @@ def _rma_item(d: dict[str, Any]) -> dict[str, Any]:
         "rma_id": d.get("rma_id"), "ref_no": d.get("ref_no"), "sku": d.get("sku"),
         "product_id": d.get("product_id"), "product_name": d.get("product_name"), "unit": d.get("unit") or "ชิ้น",
         "warehouse_code": d.get("warehouse_code"), "warehouse_name": d.get("warehouse_name"),
+        "quarantine_warehouse_code": d.get("quarantine_warehouse_code") or db.QUARANTINE_WAREHOUSE_CODE,
+        "quarantine_warehouse_name": d.get("quarantine_warehouse_name") or db.QUARANTINE_WAREHOUSE_NAME,
+        "quarantine_qty": int(d.get("quarantine_qty")) if d.get("quarantine_qty") is not None else int(d.get("qty") or 0),
+        "disposed_qty": int(d.get("disposed_qty") or 0),
+        "target_warehouse_code": d.get("target_warehouse_code") or d.get("warehouse_code"),
+        "dispositions": list(d.get("dispositions") or []),
         "qty": d.get("qty"), "reason": d.get("reason"),
         "reason_label": db.RMA_REASON_TH.get(d.get("reason"), d.get("reason")), "note": d.get("note"),
         "party_name": d.get("party_name"), "photos": photos, "status": d.get("status"),
@@ -7055,6 +7242,8 @@ class RmaPhotoRequest(BaseModel):
 class RmaActionRequest(BaseModel):
     action: str | None = Field(default=None, max_length=30)
     note: str | None = Field(default=None, max_length=1000)
+    target_warehouse_code: str | None = Field(default=None, max_length=32)
+    qty: int | None = Field(default=None, ge=1)
 
 
 class StockTakeCreateRequest(BaseModel):
@@ -7144,6 +7333,53 @@ async def rma_list_messages(raw: str, user: dict[str, Any], line_user_id: str | 
     return [flex.text_message(head), flex.rma_list_carousel(show, meta["summary"], meta["counts"], btns)]
 
 
+async def rma_quarantine_messages(raw: str, user: dict[str, Any], line_user_id: str | None,
+                                  s: Settings) -> list[dict[str, Any]]:
+    data = await db.list_quarantine_stock()
+    live = await db.get_user_by_id(int(user["id"])) if user else None
+    actor = dict(live) if live else dict(user)
+    is_admin = _is_active_admin(actor)
+    sec, uid = s.action_signing_secret, int(actor["id"])
+    btns_by_id: dict[str, list[dict[str, Any]]] = {}
+    for r in data["pending_cases"][:8]:
+        rid = str(r["rma_id"])
+        st = str(r.get("status") or "open")
+        btns: list[dict[str, Any]] = []
+        if is_admin and line_user_id:
+            if st == "open":
+                btns.append(flex.uo30_btn("🔍 เริ่มตรวจ", data=approval_postback(sec, uid, "rma", rid, "inspect", st),
+                                          style="secondary", display_text=f"เริ่มตรวจ {rid}"))
+            btns.append(flex.uo30_btn("✅ โอนไปสต๊อกขาย", data=approval_postback(sec, uid, "rma", rid, "restock", st),
+                                      style="primary", display_text=f"โอนสต็อกขาย {rid}"))
+            btns.append(flex.uo30_btn("📤 ส่งคืนซัพฯ", data=approval_postback(sec, uid, "rma", rid, "supplier_return", st),
+                                      style="secondary", display_text=f"ส่งคืนซัพฯ {rid}"))
+            btns.append(flex.uo30_btn("🗑️ ทำลายทิ้ง", data=approval_postback(sec, uid, "rma", rid, "scrap", st),
+                                      style="link", color=flex.DANGER, display_text=f"ทำลายทิ้ง {rid}"))
+            if st == "inspecting":
+                btns.append(flex.uo30_btn("⏸️ พักรอเคลม", data=approval_postback(sec, uid, "rma", rid, "damaged_claim", st),
+                                          style="link", display_text=f"พักรอเคลม {rid}"))
+        elif rma_caps(actor)["canPhoto"]:
+            btns.append({"type": "button", "style": "secondary", "height": "sm",
+                         "action": {"type": "message", "label": "📸 แนบรูปคืน", "text": f"แนบรูปคืน {rid}"}})
+        btns_by_id[rid] = btns
+    sum_btns: list[dict[str, Any]] = []
+    if is_admin and data["pending_count"] > 0 and line_user_id:
+        sum_btns.append(flex.uo30_btn(
+            f"📋 รออนุมัติรับคืน ({data['pending_count']})",
+            data=approval_postback(sec, uid, "qflt", "rma", "view"),
+            style="primary",
+            display_text="รออนุมัติ rma",
+        ))
+    sum_btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "message", "label": "↩️ รายการรับคืน", "text": "รับคืน"}})
+    web_rma = _web_url(s, "/admin/rma")
+    if web_rma:
+        sum_btns.append({"type": "button", "style": "secondary", "height": "sm",
+                         "action": {"type": "uri", "label": "🌐 หน้าเว็บรับคืน", "uri": web_rma}})
+    await _log(raw, actor, line_user_id, None, "rma_quarantine_view")
+    return [flex.rma_quarantine_carousel(data, btns_by_id, sum_btns)]
+
+
 async def rma_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                               s: Settings) -> list[dict[str, Any]]:
     caps = rma_caps(user)
@@ -7165,7 +7401,8 @@ async def rma_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_use
     except db.RmaError as exc:
         return [flex.text_message("⚠️ " + exc.message)]
     await _log(raw, user, line_user_id, state.get("product_id"), "rma_created")
-    head = (f"✅ เปิดเคสรับคืน {state['rma_id']} (รอตรวจสอบ) แล้ว — ของถูกแยกไว้ ยังไม่เข้าสต็อกขายได้\n"
+    head = (f"✅ รับคืนเข้าคลังพักสินค้า ({state.get('quarantine_warehouse_code') or 'WH-RTN'}) แล้ว — "
+            f"เคส {state['rma_id']} (รอตรวจสอบ) ยังไม่เข้าสต็อกขายได้\n"
             f"แนบรูปหลักฐาน: แนบรูปคืน {state['rma_id']}")
     return [flex.rma_card(state, await _rma_buttons(state, user, line_user_id, s), headline=head)]
 
@@ -8357,6 +8594,68 @@ def _register_uo23(app: FastAPI) -> None:
             raise _admin_error(exc.status, exc.message) from None
         return JSONResponse({"ok": True, "invoice": _ar_invoice_out(inv)}, headers={"Cache-Control": "no-store"})
 
+    @app.get("/api/admin/ar/outstanding-report")
+    async def ar_outstanding_report_api(
+        request: Request,
+        overdue_only: bool = False,
+        q: str | None = None,
+        format: str | None = "json",
+    ) -> Response:
+        await _ar_view_user(request)
+        fmt = (format or "json").strip().lower()
+        if fmt not in ("json", "csv", "xlsx"):
+            raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ json, csv หรือ xlsx)")
+        report = await db.ar_outstanding_report(overdue_only=overdue_only, q=(q or "").strip()[:100] or None)
+        if fmt == "json":
+            return JSONResponse({"ok": True, "report": report}, headers={"Cache-Control": "no-store"})
+        headers = [
+            "รหัสลูกค้า", "บริษัท/ลูกค้า", "โครงการ", "จำนวนบิลค้าง",
+            "ยังไม่ครบกำหนด", "เกินกำหนด 1–30 วัน", "เกินกำหนด 31–60 วัน",
+            "เกินกำหนด 61–90 วัน", "เกินกำหนด > 90 วัน", "รวมเกินกำหนด",
+            "ยอดคงเหลือรวม", "ครบกำหนดเก่าสุด", "เกินกำหนดสูงสุด (วัน)",
+            "วงเงินเครดิต", "สถานะวงเงิน",
+        ]
+        out: list[list[Any]] = []
+        for c in report["customers"]:
+            b = c["buckets"]
+            out.append([
+                c["customer_id"],
+                c["company_name"] or "",
+                c.get("project_name") or "",
+                c["invoice_count"],
+                b["current"],
+                b["overdue_1_30"],
+                b["overdue_31_60"],
+                b["overdue_61_90"],
+                b["overdue_91_plus"],
+                c["overdue_total"],
+                c["outstanding_total"],
+                c.get("oldest_due_date") or "",
+                c["max_days_overdue"],
+                c["credit_limit"],
+                "เกินวงเงิน" if c.get("over_credit") else "ปกติ",
+            ])
+        s_rep = report["summary"]
+        sb = s_rep["buckets"]
+        out.append([
+            "รวมทั้งหมด",
+            f"{s_rep['customer_count']} ราย",
+            "",
+            s_rep["invoice_count"],
+            sb["current"]["amount"],
+            sb["overdue_1_30"]["amount"],
+            sb["overdue_31_60"]["amount"],
+            sb["overdue_61_90"]["amount"],
+            sb["overdue_91_plus"]["amount"],
+            s_rep["overdue_total"],
+            s_rep["outstanding_total"],
+            "",
+            "",
+            "",
+            "",
+        ])
+        return _export_response(fmt, "ar-outstanding-report", "รายงานลูกหนี้คงเหลือ", headers, out)
+
     @app.get("/api/admin/export/ar")
     async def export_ar(request: Request, format: str | None = "csv", status: str | None = None,
                         bucket: str | None = None, customer_id: str | None = None, q: str | None = None) -> Response:
@@ -8488,6 +8787,90 @@ async def ar_line_messages(text: str, user: dict[str, Any], line_user_id: str | 
     snap = await db.ar_snapshot()
     await _log(text, user, line_user_id, None, "ar_view")
     return [flex.ar_aging_card(snap["summary"], snap["invoices"], _web_url(s, "/admin/ar"))]
+
+
+async def ar_outstanding_line_messages(
+    cmd: Command,
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    s: Settings,
+) -> list[dict[str, Any]]:
+    if not ar_caps(user)["canView"]:
+        await _log(text, user, line_user_id, None, "ar_report_forbidden")
+        return [flex.text_message("⛔ " + AR_FORBIDDEN_MSG)]
+    raw_q = (cmd.query or "").strip()
+    overdue_only = False
+    q: str | None = None
+    filter_parts: list[str] = []
+    if raw_q == "overdue":
+        overdue_only = True
+        filter_parts.append("เกินกำหนด")
+    elif raw_q.startswith("overdue|"):
+        overdue_only = True
+        q = raw_q.split("|", 1)[1].strip() or None
+        filter_parts.append("เกินกำหนด")
+        if q:
+            filter_parts.append(q)
+    elif raw_q.startswith("q|"):
+        q = raw_q.split("|", 1)[1].strip() or None
+        if q:
+            filter_parts.append(q)
+    report = await db.ar_outstanding_report(overdue_only=overdue_only, q=q)
+    await _log(text, user, line_user_id, None, "ar_outstanding_report")
+    return [flex.ar_outstanding_report_card(
+        report,
+        web_url=_web_url(s, "/admin/ar?tab=report"),
+        can_manage=ar_caps(user)["canManage"],
+        filter_label=" · ".join(filter_parts) if filter_parts else None,
+    )]
+
+
+async def product_category_line_messages(
+    cmd: Command,
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    s: Settings,
+) -> list[dict[str, Any]]:
+    wh_ids, _ = await _sales_warehouse_scope(user)
+    if wh_ids is not None and not wh_ids:
+        await _log(text, user, line_user_id, None, "product_category_report_no_wh")
+        return [flex.text_message("⚠️ " + SALES_NO_WAREHOUSE_MSG)]
+
+    raw_q = (cmd.query or "").strip()
+    low_stock_only = False
+    category: str | None = None
+    filter_parts: list[str] = []
+    if raw_q == "low":
+        low_stock_only = True
+        filter_parts.append("สต็อกต่ำ")
+    elif raw_q.startswith("low|"):
+        low_stock_only = True
+        category = raw_q.split("|", 1)[1].strip() or None
+        filter_parts.append("สต็อกต่ำ")
+        if category:
+            filter_parts.append(category)
+    elif raw_q.startswith("cat|"):
+        category = raw_q.split("|", 1)[1].strip() or None
+        if category:
+            filter_parts.append(category)
+
+    show_cost = await db.can_view_cost(user)
+    report = await db.product_category_report(
+        category=category,
+        low_stock_only=low_stock_only,
+        include_inactive=False,
+        include_cost=show_cost,
+        include_quarantine=(wh_ids is None),
+        warehouse_ids=sorted(wh_ids) if wh_ids is not None else None,
+    )
+    await _log(text, user, line_user_id, None, "product_category_report")
+    return [flex.product_category_report_card(
+        report,
+        web_url=_web_url(s, "/admin/products?tab=report"),
+        filter_label=" · ".join(filter_parts) if filter_parts else None,
+    )]
 
 
 # ================================================================== UO-24: quotations (ใบเสนอราคา)
@@ -9015,11 +9398,13 @@ async def handle_expense_postback(pact: str, params: dict[str, list[str]], user:
             return [flex.text_message("⚠️ " + exc.message)]
         await _log(f"[postback] expense created {claim['claim_id']} from {tid}", user, line_user_id, None, "expense_created")
         cancel_data = expense_postback(s.action_signing_secret, "exd", user["id"], claim["claim_id"])
+        admin_actions = _expense_admin_buttons(s.action_signing_secret, user, claim)
         return [flex.expense_claim_card(
             claim,
             cancel_data=cancel_data,
             start_date=s.expense_start_date,
             start_date_th=db.format_thai_date(s.expense_start_date),
+            admin_actions=admin_actions,
         )]
 
     return []
@@ -9747,6 +10132,10 @@ async def _qw_created_messages(s: Settings, user: dict[str, Any], q: dict[str, A
     v = quotes.view(q)
     sec, uid, qid = s.action_signing_secret, int(user["id"]), str(q["quote_id"])
     btns = {"share": quote_wiz_postback(sec, "qwsh", uid, qid), "sent": quote_wiz_postback(sec, "qwsn", uid, qid)}
+    if _is_active_admin(user) and q.get("status") in ("draft", "sent"):
+        st_cur = str(q.get("status") or "draft")
+        btns["approve"] = approval_postback(sec, uid, "qt", qid, "approve", st_cur)
+        btns["reject"] = approval_postback(sec, uid, "qt", qid, "reject", st_cur)
     return [flex.quote_created_card(v, btns, _web_url(s, "/admin/quote"))]
 
 
@@ -10164,6 +10553,1425 @@ async def handle_quote_logo_image(message: dict[str, Any], user: dict[str, Any],
     await _ql_clear(uid, line_user_id)
     await _log("[image]", user, line_user_id, None, "quote_logo_updated")
     return [flex.quote_logo_done_card(prof.get("logo_url") or url, _web_url(s, "/admin/quote"))]
+
+
+
+
+# ================================================================== UO-30: LINE document flows & Admin approval center
+APV_ACTS = ("apv",)
+APV_TTL_SECONDS = 30 * 60
+APV_FORBIDDEN_MSG = "ศูนย์อนุมัติและปุ่มอนุมัติใช้ได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"
+
+DW_ACTS = ("dw",)
+DW_TTL_MINUTES = 60
+DW_STATE_TYPE = "uo30_doc_wizard_state"
+DW_CLEAR_TYPE = "uo30_doc_wizard_clear"
+DW_CANCEL_WORDS = {"ยกเลิก", "cancel", "ออก", "จบ"}
+DW_DONE_WORDS = {"เสร็จ", "done", "สร้าง", "บันทึก", "ยืนยัน"}
+DW_SKIP_WORDS = {"ข้าม", "skip", "-"}
+
+
+def _is_active_admin(user: dict[str, Any] | None) -> bool:
+    return bool(user) and bool(user.get("is_active", True)) and user.get("role") == "admin"
+
+
+def _apv_sig(secret: str, *parts: Any) -> str:
+    msg = "uo30-apv:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def approval_postback(secret: str, user_id: int, kind: str, item_id: str, op: str,
+                      expected_status: str = "", now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + APV_TTL_SECONDS
+    fields: dict[str, Any] = {
+        "act": "apv",
+        "u": int(user_id),
+        "e": exp,
+        "k": kind,
+        "i": str(item_id),
+        "o": op,
+    }
+    if expected_status:
+        fields["f"] = expected_status
+    fields["s"] = _apv_sig(secret, "apv", int(user_id), exp, kind, item_id, op, expected_status)
+    return urlencode(fields)
+
+
+def _expense_admin_buttons(secret: str, user: dict[str, Any] | None, claim: dict[str, Any]) -> list[dict[str, Any]]:
+    if not _is_active_admin(user):
+        return []
+    uid = int(user["id"])
+    cid = str(claim.get("claim_id") or "")
+    st = str(claim.get("status") or "")
+    if not cid:
+        return []
+    out: list[dict[str, Any]] = []
+    if st == "pending":
+        out.append(flex.uo30_btn(
+            "✅ อนุมัติ",
+            data=approval_postback(secret, uid, "exp", cid, "approve", "pending"),
+            style="primary",
+            display_text=f"อนุมัติ {cid}",
+        ))
+        out.append(flex.uo30_btn(
+            "💰 จ่ายคืนแล้ว",
+            data=approval_postback(secret, uid, "exp", cid, "reimburse", "pending"),
+            style="secondary",
+            display_text=f"จ่ายคืน {cid}",
+        ))
+        out.append(flex.uo30_btn(
+            "❌ ไม่อนุมัติ",
+            data=approval_postback(secret, uid, "exp", cid, "reject", "pending"),
+            style="link",
+            color=flex.DANGER,
+            display_text=f"ไม่อนุมัติ {cid}",
+        ))
+    elif st == "approved":
+        out.append(flex.uo30_btn(
+            "💰 จ่ายคืนแล้ว",
+            data=approval_postback(secret, uid, "exp", cid, "reimburse", "approved"),
+            style="primary",
+            display_text=f"จ่ายคืน {cid}",
+        ))
+    return out
+
+
+# ---------------------------- Modular Approval Queue Collectors (UO-31 plugs into approval_queue_rma_items)
+async def approval_queue_expense_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int, int]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    pending = await db.list_expense_claims(status="pending")
+    approved = await db.list_expense_claims(status="approved")
+    items: list[dict[str, Any]] = []
+    for c in pending[:6]:
+        cid = str(c["claim_id"])
+        cat = str(c.get("category") or "other")
+        items.append({
+            "group": "expense",
+            "badge": "🧾 เบิกค่าใช้จ่าย · รออนุมัติ",
+            "badge_color": "#D97706",
+            "title": cid,
+            "subtitle": f"{c.get('user_name') or c.get('username') or '-'} · {c.get('expense_date') or '-'}",
+            "rows": [
+                ("หมวดหมู่", f"{flex.EXPENSE_CAT_EMOJI.get(cat, '📦')} {flex.EXPENSE_CAT_TH.get(cat, cat)}"),
+                ("ร้านค้า", str(c.get("merchant") or "-")),
+                ("รายละเอียด", str(c.get("description") or c.get("note") or "-")),
+                ("ยอดเบิก", f"{float(c.get('total') or 0):,.2f} บาท"),
+            ],
+            "buttons": [
+                flex.uo30_btn("✅ อนุมัติ", data=approval_postback(sec, uid, "exp", cid, "approve", "pending"),
+                              style="primary", display_text=f"อนุมัติ {cid}"),
+                flex.uo30_btn("💰 จ่ายคืนแล้ว", data=approval_postback(sec, uid, "exp", cid, "reimburse", "pending"),
+                              style="secondary", display_text=f"จ่ายคืน {cid}"),
+                flex.uo30_btn("❌ ไม่อนุมัติ", data=approval_postback(sec, uid, "exp", cid, "reject", "pending"),
+                              style="link", color=flex.DANGER, display_text=f"ไม่อนุมัติ {cid}"),
+            ],
+        })
+    for c in approved[:4]:
+        cid = str(c["claim_id"])
+        items.append({
+            "group": "expense",
+            "badge": "💰 เบิกค่าใช้จ่าย · รอจ่ายคืน",
+            "badge_color": "#0284C7",
+            "title": cid,
+            "subtitle": f"{c.get('user_name') or c.get('username') or '-'} · อนุมัติแล้ว",
+            "rows": [
+                ("ร้านค้า", str(c.get("merchant") or "-")),
+                ("ยอดจ่ายคืน", f"{float(c.get('total') or 0):,.2f} บาท"),
+            ],
+            "buttons": [
+                flex.uo30_btn("💰 จ่ายคืนแล้ว", data=approval_postback(sec, uid, "exp", cid, "reimburse", "approved"),
+                              style="primary", display_text=f"จ่ายคืน {cid}"),
+            ],
+        })
+    return items, len(pending), len(approved)
+
+
+async def approval_queue_quote_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    all_q = await quotes.list_quotes()
+    waiting = [q for q in all_q if q.get("status") in ("draft", "sent")]
+    items: list[dict[str, Any]] = []
+    for q in waiting[:6]:
+        v = quotes.view(q)
+        qid = str(v["quote_id"])
+        st = str(v.get("status") or "draft")
+        cust = (v.get("customer") or {}).get("company_name") or (v.get("customer") or {}).get("contact_name") or "-"
+        gt = float((v.get("totals") or {}).get("grand_total") or 0)
+        items.append({
+            "group": "quote",
+            "badge": f"📄 ใบเสนอราคา · {v.get('status_label') or st}",
+            "badge_color": "#2563EB",
+            "title": str(v.get("quote_no") or qid),
+            "subtitle": f"ลูกค้า: {cust}",
+            "rows": [
+                ("วันที่", str(v.get("issue_date") or "-")),
+                ("จำนวนรายการ", f"{len(v.get('items') or [])} รายการ"),
+                ("ยอดสุทธิ", f"{gt:,.2f} บาท"),
+            ],
+            "buttons": [
+                flex.uo30_btn("✅ อนุมัติ", data=approval_postback(sec, uid, "qt", qid, "approve", st),
+                              style="primary", display_text=f"อนุมัติ {v.get('quote_no') or qid}"),
+                flex.uo30_btn("❌ ไม่อนุมัติ", data=approval_postback(sec, uid, "qt", qid, "reject", st),
+                              style="link", color=flex.DANGER, display_text=f"ไม่อนุมัติ {v.get('quote_no') or qid}"),
+            ],
+        })
+    return items, len(waiting)
+
+
+async def approval_queue_po_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    rows, _counts = await db.list_pos(status="draft")
+    items: list[dict[str, Any]] = []
+    for po in rows[:6]:
+        pid = str(po["po_id"])
+        n_items = len(po.get("items") or [])
+        tot_qty = sum(int(i.get("ordered_qty") or i.get("qty") or 0) for i in (po.get("items") or []))
+        items.append({
+            "group": "po",
+            "badge": "📦 ใบสั่งซื้อ PO · ร่าง",
+            "badge_color": "#7C3AED",
+            "title": pid,
+            "subtitle": f"ผู้ขาย: {po.get('supplier_name') or '-'} · คลัง {po.get('warehouse_code') or '-'}",
+            "rows": [
+                ("รายการสินค้า", f"{n_items} รายการ (รวม {tot_qty} ชิ้น)"),
+                ("กำหนดเข้า", str(po.get("eta_date") or "-")),
+            ],
+            "buttons": [
+                flex.uo30_btn("✅ อนุมัติสั่งซื้อ", data=approval_postback(sec, uid, "po", pid, "order", "draft"),
+                              style="primary", display_text=f"อนุมัติสั่งซื้อ {pid}"),
+                flex.uo30_btn("❌ ยกเลิก PO", data=approval_postback(sec, uid, "po", pid, "cancel", "draft"),
+                              style="link", color=flex.DANGER, display_text=f"ยกเลิก {pid}"),
+            ],
+        })
+    return items, len(rows)
+
+
+async def approval_queue_stocktake_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    rows, _counts = await db.list_stocktakes(status="submitted")
+    items: list[dict[str, Any]] = []
+    for st in rows[:6]:
+        cid = str(st["count_id"])
+        n_items = len(st.get("items") or {})
+        items.append({
+            "group": "stocktake",
+            "badge": "🧮 รอบตรวจนับสต็อก · รออนุมัติ",
+            "badge_color": "#0F766E",
+            "title": cid,
+            "subtitle": f"คลัง {st.get('warehouse_code') or '-'} · โดย {st.get('submitted_by') or st.get('created_by') or '-'}",
+            "rows": [
+                ("หัวข้อ", str(st.get("title") or "-")),
+                ("รายการที่นับ", f"{n_items} SKU"),
+            ],
+            "buttons": [
+                flex.uo30_btn("✅ อนุมัติปรับยอด", data=approval_postback(sec, uid, "st", cid, "approve", "submitted"),
+                              style="primary", display_text=f"อนุมัติ {cid}"),
+                flex.uo30_btn("❌ ยกเลิกรอบนับ", data=approval_postback(sec, uid, "st", cid, "cancel", "submitted"),
+                              style="link", color=flex.DANGER, display_text=f"ยกเลิก {cid}"),
+            ],
+        })
+    return items, len(rows)
+
+
+async def approval_queue_rma_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    """Quarantine return staging approvals (WH-RTN -> restock / supplier_return / scrap / damaged_claim)."""
+    sec, uid = s.action_signing_secret, int(user["id"])
+    rows, _summary = await db.list_rmas()
+    waiting = [r for r in rows if r.get("status") in ("open", "inspecting")]
+    items: list[dict[str, Any]] = []
+    for r in waiting[:6]:
+        rid = str(r["rma_id"])
+        st = str(r.get("status") or "open")
+        qrem = int(r.get("quarantine_qty") if r.get("quarantine_qty") is not None else (r.get("qty") or 0))
+        qwh = str(r.get("quarantine_warehouse_code") or db.QUARANTINE_WAREHOUSE_CODE)
+        dst = str(r.get("warehouse_code") or "WH-01")
+        btns: list[dict[str, Any]] = []
+        if st == "open":
+            btns.append(flex.uo30_btn("🔍 เริ่มตรวจ", data=approval_postback(sec, uid, "rma", rid, "inspect", st),
+                                      style="secondary", display_text=f"เริ่มตรวจ {rid}"))
+        btns.append(flex.uo30_btn("✅ โอนไปสต๊อกขาย", data=approval_postback(sec, uid, "rma", rid, "restock", st),
+                                  style="primary", display_text=f"โอนสต็อกขาย {rid}"))
+        btns.append(flex.uo30_btn("📤 ส่งคืนซัพฯ", data=approval_postback(sec, uid, "rma", rid, "supplier_return", st),
+                                  style="secondary", display_text=f"ส่งคืนซัพฯ {rid}"))
+        btns.append(flex.uo30_btn("🗑️ ทำลายทิ้ง", data=approval_postback(sec, uid, "rma", rid, "scrap", st),
+                                  style="link", color=flex.DANGER, display_text=f"ทำลายทิ้ง {rid}"))
+        if st == "inspecting":
+            btns.append(flex.uo30_btn("⏸️ พักรอเคลม", data=approval_postback(sec, uid, "rma", rid, "damaged_claim", st),
+                                      style="link", display_text=f"พักรอเคลม {rid}"))
+        items.append({
+            "group": "rma",
+            "badge": f"📦 คลังพักรับคืน · {db.RMA_STATUS_TH.get(st, st)}",
+            "badge_color": "#EA580C",
+            "title": rid,
+            "subtitle": f"{r.get('sku') or '-'} x{qrem} {r.get('unit') or 'ชิ้น'} · เอกสาร {r.get('ref_no') or '-'}",
+            "rows": [
+                ("คลังพัก", f"{qwh} → ปลายทาง {dst}"),
+                ("เหตุผล", str(db.RMA_REASON_TH.get(r.get("reason"), r.get("reason") or "-"))),
+            ],
+            "buttons": btns[:4],
+        })
+    return items, len(waiting)
+
+
+async def approval_queue_ocr_items(s: Settings, user: dict[str, Any]) -> tuple[list[dict[str, Any]], int]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    scans = await db.list_ocr_scans(status="pending_review")
+    items: list[dict[str, Any]] = []
+    web_ocr = _web_url(s, "/admin/ocr")
+    for sc in scans[:4]:
+        sid = str(sc["scan_id"])
+        ex = sc.get("extracted") or {}
+        btns: list[dict[str, Any]] = []
+        if web_ocr:
+            btns.append(flex.uo30_btn("📄 เปิดตรวจบนเว็บ", uri=web_ocr, style="primary"))
+        btns.append(flex.uo30_btn("❌ ยกเลิกสแกน", data=approval_postback(sec, uid, "ocr", sid, "cancel", "pending_review"),
+                                  style="link", color=flex.DANGER, display_text=f"ยกเลิก {sid}"))
+        items.append({
+            "group": "ocr",
+            "badge": "🔍 สแกน OCR · รอตรวจ",
+            "badge_color": "#64748B",
+            "title": sid,
+            "subtitle": str(ex.get("party_name") or ex.get("doc_type") or "เอกสาร"),
+            "rows": [
+                ("เลขที่เอกสาร", str(ex.get("ref_no") or "-")),
+                ("ยอดรวม", f"{float(ex.get('total') or 0):,.2f} บาท"),
+            ],
+            "buttons": btns,
+        })
+    return items, len(scans)
+
+
+async def collect_approval_queue(s: Settings, user: dict[str, Any], filter_key: str = "all") -> tuple[dict[str, int], int, list[dict[str, Any]]]:
+    exp_items, exp_p, exp_r = await approval_queue_expense_items(s, user)
+    qt_items, qt_n = await approval_queue_quote_items(s, user)
+    po_items, po_n = await approval_queue_po_items(s, user)
+    st_items, st_n = await approval_queue_stocktake_items(s, user)
+    rma_items, rma_n = await approval_queue_rma_items(s, user)
+    ocr_items, ocr_n = await approval_queue_ocr_items(s, user)
+    counts = {
+        "expense_pending": exp_p,
+        "expense_reimburse": exp_r,
+        "quote": qt_n,
+        "po": po_n,
+        "stocktake": st_n,
+        "rma": rma_n,
+        "ocr": ocr_n,
+    }
+    total = sum(counts.values())
+    by_group = {
+        "expense": exp_items,
+        "quote": qt_items,
+        "po": po_items,
+        "stocktake": st_items,
+        "rma": rma_items,
+        "ocr": ocr_items,
+    }
+    if filter_key in by_group:
+        items = by_group[filter_key]
+    else:
+        items = exp_items + qt_items + po_items + st_items + rma_items + ocr_items
+    return counts, total, items
+
+
+async def approval_queue_messages(filter_key: str, raw: str, user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    live = await db.get_user_by_id(int(user["id"])) if user else None
+    actor = dict(live) if live else dict(user)
+    if not _is_active_admin(actor):
+        await _log(raw, actor, line_user_id, None, "approval_queue_forbidden")
+        return [flex.text_message("⛔ " + APV_FORBIDDEN_MSG)]
+    counts, total, items = await collect_approval_queue(s, actor, filter_key or "all")
+    sec, uid = s.action_signing_secret, int(actor["id"])
+    fbtns: list[dict[str, Any]] = []
+    tab_defs = [
+        ("expense", f"🧾 เบิก ({counts['expense_pending'] + counts['expense_reimburse']})"),
+        ("quote", f"📄 ใบเสนอราคา ({counts['quote']})"),
+        ("po", f"📦 PO ({counts['po']})"),
+        ("stocktake", f"🧮 นับสต็อก ({counts['stocktake']})"),
+        ("rma", f"↩️ รับคืน ({counts['rma']})"),
+        ("ocr", f"🔍 สแกน ({counts['ocr']})"),
+    ]
+    active_tabs = [(k, lbl) for k, lbl in tab_defs if (
+        (counts["expense_pending"] + counts["expense_reimburse"]) if k == "expense" else counts[k]
+    ) > 0]
+    if len(active_tabs) > 1:
+        for k, lbl in active_tabs[:5]:
+            fbtns.append(flex.uo30_btn(
+                lbl,
+                data=approval_postback(sec, uid, "qflt", k, "view"),
+                style="secondary",
+                display_text=f"รออนุมัติ {k}",
+            ))
+    await _log(raw, actor, line_user_id, None, "approval_queue_view")
+    msgs = [flex.approval_summary_card(counts, total, filter_key or "all", fbtns, _web_url(s, "/admin/expenses"))]
+    car = flex.approval_queue_carousel(items)
+    if car:
+        msgs.append(car)
+    return msgs
+
+
+async def handle_approval_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                   line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "⚠️ ปุ่มอนุมัตินี้ไม่ถูกต้อง กรุณาพิมพ์  รออนุมัติ  ใหม่"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    kind = (params.get("k") or [""])[0]
+    item_id = (params.get("i") or [""])[0]
+    op = (params.get("o") or [""])[0]
+    expected_status = (params.get("f") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not kind or not item_id or not op:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _apv_sig(s.action_signing_secret, act, uid, exp, kind, item_id, op, expected_status)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("⛔ ปุ่มอนุมัตินี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มอนุมัตินี้หมดอายุแล้ว กรุณาพิมพ์  รออนุมัติ  ใหม่")]
+    live = await db.get_user_by_id(int(user["id"]))
+    if not _is_active_admin(live):
+        await _log(f"[postback] approval denied {kind}:{item_id}:{op}", user, line_user_id, None, "approval_forbidden")
+        return [flex.text_message("⛔ " + APV_FORBIDDEN_MSG)]
+    actor = dict(live)
+    actor_name = str(actor.get("full_name") or actor.get("username") or "admin")
+
+    if kind == "qflt":
+        return await approval_queue_messages(item_id, f"[postback] filter {item_id}", actor, line_user_id, s)
+
+    if kind == "exp":
+        cur = await db.get_expense_claim(item_id)
+        if not cur:
+            return [flex.text_message(f"⚠️ ไม่พบรายการเบิก {item_id}")]
+        if expected_status and cur.get("status") != expected_status:
+            return [flex.text_message(
+                f"ℹ️ รายการ {item_id} ถูกดำเนินการไปแล้ว (สถานะปัจจุบัน: {flex.EXPENSE_STATUS_TH.get(str(cur.get('status')), str(cur.get('status')))})"
+            )]
+        try:
+            updated = await db.review_expense_claim(item_id, op, actor, line_user_id=line_user_id)
+        except db.ExpenseClaimError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] approval exp:{item_id}:{op}", actor, line_user_id, None, f"approval_exp_{op}")
+        lbl = {"approve": "✅ อนุมัติรายการเบิกแล้ว", "reject": "❌ ไม่อนุมัติรายการเบิกแล้ว", "reimburse": "💰 บันทึกจ่ายคืนแล้ว"}[op]
+        extra = []
+        if op == "approve":
+            extra.append(flex.uo30_btn(
+                "💰 จ่ายคืนแล้ว",
+                data=approval_postback(s.action_signing_secret, int(actor["id"]), "exp", item_id, "reimburse", "approved"),
+                style="secondary",
+                display_text=f"จ่ายคืน {item_id}",
+            ))
+        return [flex.approval_result_card(
+            lbl,
+            f"{item_id} · โดย {actor_name}",
+            [
+                ("ผู้เบิก", str(updated.get("user_name") or updated.get("username") or "-")),
+                ("ร้านค้า", str(updated.get("merchant") or "-")),
+                ("ยอดเงิน", f"{float(updated.get('total') or 0):,.2f} บาท"),
+                ("สถานะใหม่", flex.EXPENSE_STATUS_TH.get(str(updated.get("status")), str(updated.get("status")))),
+            ],
+            color=flex.DANGER if op == "reject" else flex.BRAND,
+            extra_buttons=extra,
+        )]
+
+    if kind == "qt":
+        try:
+            cur = await quotes.get_quote(item_id)
+        except quotes.QuoteError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        if expected_status and cur.get("status") != expected_status:
+            vcur = quotes.view(cur)
+            return [flex.text_message(
+                f"ℹ️ ใบเสนอราคา {vcur.get('quote_no')} ถูกเปลี่ยนสถานะไปแล้ว (ปัจจุบัน: {vcur.get('status_label')})"
+            )]
+        new_st = "approved" if op == "approve" else "rejected"
+        try:
+            updated = await quotes.set_status(item_id, new_st, actor)
+        except quotes.QuoteError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        v = quotes.view(updated)
+        await _log(f"[postback] approval qt:{item_id}:{op}", actor, line_user_id, None, f"approval_qt_{op}")
+        lbl = "✅ อนุมัติใบเสนอราคาแล้ว" if new_st == "approved" else "❌ ไม่อนุมัติใบเสนอราคาแล้ว"
+        cust = (v.get("customer") or {}).get("company_name") or (v.get("customer") or {}).get("contact_name") or "-"
+        return [flex.approval_result_card(
+            lbl,
+            f"{v.get('quote_no')} · โดย {actor_name}",
+            [
+                ("ลูกค้า", cust),
+                ("ยอดสุทธิ", f"{float((v.get('totals') or {}).get('grand_total') or 0):,.2f} บาท"),
+                ("สถานะใหม่", str(v.get("status_label") or new_st)),
+            ],
+            color=flex.DANGER if new_st == "rejected" else flex.BRAND,
+        )]
+
+    if kind == "po":
+        cur = await db.get_po(item_id)
+        if not cur:
+            return [flex.text_message(f"⚠️ ไม่พบใบสั่งซื้อ {item_id}")]
+        if expected_status and cur.get("status") != expected_status:
+            return [flex.text_message(
+                f"ℹ️ ใบสั่งซื้อ {item_id} ถูกดำเนินการไปแล้ว (สถานะปัจจุบัน: {db.PO_STATUS_TH.get(cur.get('status'), cur.get('status'))})"
+            )]
+        try:
+            if op == "order":
+                updated = await db.order_po(item_id, actor, source="line")
+                lbl = "✅ อนุมัติและสั่งซื้อ PO แล้ว"
+            elif op == "cancel":
+                updated = await db.cancel_po(item_id, actor, source="line")
+                lbl = "❌ ยกเลิกใบสั่งซื้อ PO แล้ว"
+            else:
+                return [flex.text_message(invalid)]
+        except db.PoError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] approval po:{item_id}:{op}", actor, line_user_id, None, f"approval_po_{op}")
+        return [flex.approval_result_card(
+            lbl,
+            f"{item_id} · โดย {actor_name}",
+            [
+                ("ผู้ขาย", str(updated.get("supplier_name") or "-")),
+                ("คลัง", str(updated.get("warehouse_code") or "-")),
+                ("สถานะใหม่", str(db.PO_STATUS_TH.get(updated.get("status"), updated.get("status")))),
+            ],
+            color=flex.DANGER if op == "cancel" else flex.BRAND,
+        )]
+
+    if kind == "st":
+        cur = await db.get_stocktake(item_id)
+        if not cur:
+            return [flex.text_message(f"⚠️ ไม่พบรอบนับ {item_id}")]
+        if expected_status and cur.get("status") != expected_status:
+            return [flex.text_message(
+                f"ℹ️ รอบนับ {item_id} ถูกดำเนินการไปแล้ว (สถานะปัจจุบัน: {db.STOCKTAKE_STATUS_TH.get(cur.get('status'), cur.get('status'))})"
+            )]
+        try:
+            if op == "approve":
+                updated = await db.approve_stocktake(item_id, actor, source="line", line_user_id=line_user_id)
+                n = sum(1 for a in (updated.get("adjustments") or []) if a.get("change"))
+                lbl = f"✅ อนุมัติรอบนับแล้ว (ปรับยอด {n} รายการ)"
+            elif op == "cancel":
+                updated = await db.cancel_stocktake(item_id, actor, source="line", line_user_id=line_user_id)
+                lbl = "❌ ยกเลิกรอบตรวจนับแล้ว"
+            else:
+                return [flex.text_message(invalid)]
+        except db.StockTakeError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] approval st:{item_id}:{op}", actor, line_user_id, None, f"approval_st_{op}")
+        return [flex.approval_result_card(
+            lbl,
+            f"{item_id} · โดย {actor_name}",
+            [
+                ("คลัง", str(updated.get("warehouse_code") or "-")),
+                ("สถานะใหม่", str(db.STOCKTAKE_STATUS_TH.get(updated.get("status"), updated.get("status")))),
+            ],
+            color=flex.DANGER if op == "cancel" else flex.BRAND,
+        )]
+
+    if kind == "rma":
+        cur = await db.get_rma(item_id)
+        if not cur:
+            return [flex.text_message(f"⚠️ ไม่พบเคสรับคืน {item_id}")]
+        if expected_status and cur.get("status") != expected_status:
+            return [flex.text_message(
+                f"ℹ️ เคสรับคืน {item_id} ถูกดำเนินการไปแล้ว (สถานะปัจจุบัน: {db.RMA_STATUS_TH.get(cur.get('status'), cur.get('status'))})"
+            )]
+        try:
+            if op == "inspect":
+                updated = await db.set_rma_status(item_id, "inspecting", actor, source="line",
+                                                  line_user_id=line_user_id, expected_status=expected_status)
+                lbl = "🔍 เปลี่ยนสถานะเป็นกำลังตรวจแล้ว"
+                audit_act = "RMA_STATUS"
+            elif op in ("restock", "damaged_claim", "supplier_return", "scrap"):
+                updated = await db.resolve_rma(item_id, op, actor, source="line",
+                                               line_user_id=line_user_id, expected_status=expected_status)
+                lbl = f"✅ ปิดเคสรับคืนแล้ว ({db.RMA_RESOLUTION_TH.get(op, op)})"
+                audit_act = "RMA_RESOLVE"
+            else:
+                return [flex.text_message(invalid)]
+        except db.RmaError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await db.write_audit(f"audit_{audit_act.lower()}", int(actor["id"]), {
+            "rma_id": item_id, "op": op, "status": updated.get("status"),
+            "resolution": updated.get("resolution"), "source": "line_approval",
+            "quarantine_warehouse_code": updated.get("quarantine_warehouse_code"),
+            "target_warehouse_code": updated.get("target_warehouse_code") or updated.get("warehouse_code"),
+        }, product_id=updated.get("product_id"))
+        await _log(f"[postback] approval rma:{item_id}:{op}", actor, line_user_id, updated.get("product_id"), f"approval_rma_{op}")
+        qwh_c = str(updated.get("quarantine_warehouse_code") or db.QUARANTINE_WAREHOUSE_CODE)
+        dst_c = str(updated.get("target_warehouse_code") or updated.get("warehouse_code") or "WH-01")
+        if op == "restock":
+            flow_txt = f"โอนจาก {qwh_c} → {dst_c} (สต็อกขายได้)"
+        elif op == "supplier_return":
+            flow_txt = f"นำออกจาก {qwh_c} (ส่งคืนซัพพลายเออร์)"
+        elif op == "scrap":
+            flow_txt = f"ตัดออกจาก {qwh_c} (ทำลายทิ้ง/ตัดชำรุด)"
+        elif op == "damaged_claim":
+            flow_txt = f"พักไว้ใน {qwh_c} (รอเคลม)"
+        else:
+            flow_txt = f"อยู่ใน {qwh_c} (กำลังตรวจเช็ค)"
+        return [flex.approval_result_card(
+            lbl,
+            f"{item_id} · โดย {actor_name}",
+            [
+                ("สินค้า", f"{updated.get('sku') or '-'} x{updated.get('qty') or 0}"),
+                ("การย้ายคลัง", flow_txt),
+                ("สถานะใหม่", str(db.RMA_STATUS_TH.get(updated.get("status"), updated.get("status")))),
+            ],
+            color=flex.DANGER if op == "scrap" else flex.BRAND,
+        )]
+
+    if kind == "ocr":
+        cur = await db.get_ocr_scan(item_id)
+        if not cur:
+            return [flex.text_message(f"⚠️ ไม่พบรายการสแกน {item_id}")]
+        if expected_status and cur.get("status") != expected_status:
+            return [flex.text_message(f"ℹ️ รายการสแกน {item_id} ถูกดำเนินการไปแล้ว (สถานะปัจจุบัน: {cur.get('status')})")]
+        try:
+            updated = await db.cancel_ocr_scan(item_id, actor, source="line", line_user_id=line_user_id)
+        except db.OcrScanError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] approval ocr:{item_id}:{op}", actor, line_user_id, None, f"approval_ocr_{op}")
+        return [flex.approval_result_card(
+            "❌ ยกเลิกรายการสแกนแล้ว",
+            f"{item_id} · โดย {actor_name}",
+            [("สถานะใหม่", str(updated.get("status") or "cancelled"))],
+            color=flex.DANGER,
+        )]
+
+    return [flex.text_message(invalid)]
+
+
+# ---------------------------- Persisted Document Wizard (PO, AR Customer/Invoice/Payment, Manual Accounting)
+def _dw_sig(secret: str, *parts: Any) -> str:
+    msg = "uo30-dw:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def doc_wiz_postback(secret: str, user_id: int, op: str, val: str = "", now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + DW_TTL_MINUTES * 60
+    fields: dict[str, Any] = {"act": "dw", "u": int(user_id), "e": exp, "o": op}
+    if val:
+        fields["v"] = val[:64]
+    fields["s"] = _dw_sig(secret, "dw", int(user_id), exp, op, val[:64])
+    return urlencode(fields)
+
+
+async def _dw_save(user_id: int, line_user_id: str | None, state: dict[str, Any]) -> None:
+    if not line_user_id:
+        return
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (int(user_id), line_user_id, json.dumps(state, ensure_ascii=False), DW_STATE_TYPE),
+    )
+
+
+async def _dw_clear(user_id: int, line_user_id: str | None) -> None:
+    if not line_user_id:
+        return
+    try:
+        await db.execute(
+            "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+            (int(user_id), line_user_id, "{}", DW_CLEAR_TYPE),
+        )
+    except Exception:
+        log.exception("doc wizard clear failed")
+
+
+async def _dw_load(user_id: int, line_user_id: str | None) -> dict[str, Any] | None:
+    if not line_user_id:
+        return None
+    try:
+        row = await db.fetch_one(
+            """
+            SELECT raw_query, response_type, user_id,
+                   created_at >= NOW() - make_interval(mins => %s) AS fresh
+            FROM chatbot_logs
+            WHERE line_user_id = %s AND response_type IN (%s, %s)
+            ORDER BY id DESC LIMIT 1
+            """,
+            (DW_TTL_MINUTES, line_user_id, DW_STATE_TYPE, DW_CLEAR_TYPE),
+        )
+    except Exception:
+        return None
+    if not row or row["response_type"] != DW_STATE_TYPE or not row["fresh"] or row["user_id"] != user_id:
+        return None
+    try:
+        st = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        return None
+    return st if isinstance(st, dict) and st.get("doc") and st.get("step") else None
+
+
+def _parse_money_token(tok: str) -> float | None:
+    cleaned = tok.replace(",", "").replace("฿", "").replace("บาท", "").strip()
+    try:
+        v = float(cleaned)
+        return round(v, 2) if v > 0 else None
+    except ValueError:
+        return None
+
+
+def _parse_ar_method(tok: str) -> str | None:
+    t = tok.strip().lower()
+    if t in ("โอน", "โอนเงิน", "bank", "transfer", "bank_transfer"):
+        return "bank_transfer"
+    if t in ("เงินสด", "สด", "cash"):
+        return "cash"
+    if t in ("เช็ค", "cheque", "check"):
+        return "cheque"
+    if t in ("อื่น", "อื่นๆ", "other"):
+        return "other"
+    return None
+
+
+# ---- 1. PO creation wizard (สร้าง PO)
+async def _po_render_step(st: dict[str, Any], user: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    cancel = doc_wiz_postback(sec, uid, "cancel")
+    step = st.get("step")
+    if step == "supplier":
+        sups = await db.list_suppliers(include_inactive=False)
+        qbtns = [
+            flex.uo30_btn(f"🏢 {sp['name'][:16]}", data=doc_wiz_postback(sec, uid, "po_sup", str(sp["supplier_id"])))
+            for sp in sups[:5]
+        ]
+        qbtns.append(flex.uo30_btn("⏭️ ข้ามผู้ขาย", data=doc_wiz_postback(sec, uid, "po_sup", "_skip")))
+        return [flex.doc_wizard_card(
+            "📦 สร้างใบสั่งซื้อ (PO)",
+            "ขั้นตอนที่ 1/3 · เลือกซัพพลายเออร์",
+            "กดเลือกซัพพลายเออร์ด้านล่าง หรือพิมพ์ชื่อซัพพลายเออร์ใหม่ (หรือพิมพ์  ข้าม)",
+            quick_buttons=qbtns,
+            cancel_data=cancel,
+        )]
+    if step == "warehouse":
+        whs = await db.list_warehouses()
+        qbtns = [
+            flex.uo30_btn(f"🏬 {w['code']} {w['name'][:12]}", data=doc_wiz_postback(sec, uid, "po_wh", str(w["code"])))
+            for w in whs[:6]
+        ]
+        return [flex.doc_wizard_card(
+            "📦 สร้างใบสั่งซื้อ (PO)",
+            "ขั้นตอนที่ 2/3 · เลือกคลังรับสินค้า",
+            "กดเลือกคลังปลายทาง หรือพิมพ์รหัสคลัง เช่น  WH-01",
+            rows=[("ผู้ขาย", str(st.get("supplier_name") or "-"))],
+            quick_buttons=qbtns,
+            cancel_data=cancel,
+        )]
+    # step == "items"
+    items = st.get("items") or []
+    rows: list[tuple[str, str]] = [
+        ("ผู้ขาย", str(st.get("supplier_name") or "-")),
+        ("คลังรับเข้า", str(st.get("warehouse_code") or "WH-01")),
+    ]
+    if st.get("eta_date"):
+        rows.append(("กำหนดเข้า", str(st["eta_date"])))
+    if st.get("note"):
+        rows.append(("หมายเหตุ", str(st["note"])))
+    for idx, it in enumerate(items[:5], 1):
+        c_txt = f" @{float(it['unit_cost']):,.2f}" if it.get("unit_cost") is not None else ""
+        rows.append((f"#{idx} {it['sku']}", f"x{it['qty']}{c_txt}"))
+    if len(items) > 5:
+        rows.append(("เพิ่มเติม", f"อีก {len(items) - 5} รายการ"))
+    prim = (
+        flex.uo30_btn(f"✅ สร้าง PO ({len(items)} รายการ)", data=doc_wiz_postback(sec, uid, "po_done"), style="primary")
+        if items else None
+    )
+    return [flex.doc_wizard_card(
+        "📦 สร้างใบสั่งซื้อ (PO)",
+        f"ขั้นตอนที่ 3/3 · เพิ่มรายการสินค้า ({len(items)} รายการ)",
+        "พิมพ์  <SKU> <จำนวน> [ต้นทุนต่อหน่วย]  เช่น  SKU-101 10 250\n"
+        "เพิ่มเติมได้:  eta YYYY-MM-DD  ·  หมายเหตุ ...  ·  ลบ 1\n"
+        "เมื่อครบแล้วกดปุ่ม ✅ สร้าง PO หรือพิมพ์  เสร็จ",
+        rows=rows,
+        primary_button=prim,
+        cancel_data=cancel,
+    )]
+
+
+async def _po_finalize(st: dict[str, Any], user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    items = st.get("items") or []
+    if not items:
+        return [flex.text_message("⚠️ กรุณาเพิ่มสินค้าอย่างน้อย 1 รายการก่อนสร้าง PO ครับ")]
+    fields: dict[str, Any] = {
+        "warehouse_code": st.get("warehouse_code") or "WH-01",
+        "items": [{"sku": i["sku"], "ordered_qty": int(i["qty"]), "unit_cost": i.get("unit_cost")} for i in items],
+    }
+    if st.get("supplier_id"):
+        fields["supplier_id"] = st["supplier_id"]
+    elif st.get("supplier_name"):
+        fields["supplier_name"] = st["supplier_name"]
+    if st.get("eta_date"):
+        fields["eta_date"] = st["eta_date"]
+    if st.get("note"):
+        fields["note"] = st["note"]
+    try:
+        po = await db.create_po(fields, user, source="line")
+    except db.PoError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _dw_clear(user["id"], line_user_id)
+    pid = str(po["po_id"])
+    await _log(f"[doc wizard] created PO {pid}", user, line_user_id, None, "po_created_line")
+    sec, uid = s.action_signing_secret, int(user["id"])
+    rows = [
+        ("ผู้ขาย", str(po.get("supplier_name") or "-")),
+        ("คลังรับเข้า", f"{po.get('warehouse_code')} ({po.get('warehouse_name') or '-'})"),
+        ("จำนวนรายการ", f"{len(po.get('items') or [])} รายการ"),
+        ("กำหนดเข้า", str(po.get("eta_date") or "-")),
+        ("สถานะ", str(db.PO_STATUS_TH.get(po.get("status"), po.get("status")))),
+    ]
+    btns = [
+        flex.uo30_btn("✅ อนุมัติสั่งซื้อ", data=approval_postback(sec, uid, "po", pid, "order", "draft"),
+                      style="primary", display_text=f"อนุมัติสั่งซื้อ {pid}"),
+        flex.uo30_btn("❌ ยกเลิก PO", data=approval_postback(sec, uid, "po", pid, "cancel", "draft"),
+                      style="link", color=flex.DANGER, display_text=f"ยกเลิก {pid}"),
+    ]
+    return [flex.doc_created_card(
+        "✅ สร้างใบสั่งซื้อ (ร่าง) แล้ว",
+        f"{pid} · กดอนุมัติสั่งซื้อด้านล่างได้เลย",
+        rows,
+        buttons=btns,
+        web_url=_web_url(s, "/admin/po"),
+        web_label="📄 เปิดหน้า PO",
+    )]
+
+
+async def po_wizard_start(initial_supplier: str | None, raw: str, user: dict[str, Any],
+                          line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not _is_active_admin(user):
+        await _log(raw, user, line_user_id, None, "po_create_forbidden")
+        return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาสร้าง PO ในแชตส่วนตัวกับบอทครับ")]
+    st: dict[str, Any] = {"doc": "po", "step": "supplier", "items": []}
+    if initial_supplier and initial_supplier.strip():
+        st["supplier_name"] = initial_supplier.strip()[:200]
+        st["step"] = "warehouse"
+    await _dw_save(int(user["id"]), line_user_id, st)
+    await _log(raw, user, line_user_id, None, "po_create_start")
+    return await _po_render_step(st, user, s)
+
+
+# ---- 2. Supplier creation (สร้างซัพพลายเออร์)
+async def supplier_create_messages(rest: str | None, raw: str, user: dict[str, Any],
+                                   line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not _is_active_admin(user):
+        await _log(raw, user, line_user_id, None, "supplier_create_forbidden")
+        return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
+    text_arg = (rest or "").strip()
+    if not text_arg:
+        st = {"doc": "supplier", "step": "name"}
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return [flex.doc_wizard_card(
+            "🏢 สร้างซัพพลายเออร์ใหม่",
+            "ระบุข้อมูลผู้ขาย",
+            "พิมพ์ชื่อซัพพลายเออร์ หรือใส่รายละเอียดคั่นด้วย |\nเช่น  บจก.เอบีซี | 0812345678 | เครดิต 30",
+            cancel_data=doc_wiz_postback(s.action_signing_secret, int(user["id"]), "cancel"),
+        )]
+    return await _supplier_save_from_text(text_arg, user, line_user_id, s)
+
+
+async def _supplier_save_from_text(text_arg: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    parts = [p.strip() for p in text_arg.split("|")]
+    fields: dict[str, Any] = {"name": parts[0]}
+    if len(parts) >= 2 and parts[1]:
+        fields["phone"] = parts[1]
+    if len(parts) >= 3 and parts[2]:
+        fields["note"] = parts[2]
+    try:
+        sp = await db.save_supplier(fields, user)
+    except db.PoError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _dw_clear(user["id"], line_user_id)
+    await _log(f"[line] created supplier {sp['supplier_id']}", user, line_user_id, None, "supplier_created_line")
+    return [flex.doc_created_card(
+        "✅ เพิ่มซัพพลายเออร์แล้ว",
+        f"{sp['supplier_id']} · {sp['name']}",
+        [("เบอร์โทร", str(sp.get("phone") or "-")), ("หมายเหตุ", str(sp.get("note") or "-"))],
+        buttons=[flex.uo30_btn("📦 สร้าง PO ทันที", text=f"สร้าง PO {sp['name']}", style="primary")],
+        web_url=_web_url(s, "/admin/po"),
+        web_label="📄 เปิดหน้า PO",
+    )]
+
+
+# ---- 3. AR Customer creation (สร้างลูกค้า)
+async def ar_customer_create_messages(rest: str | None, raw: str, user: dict[str, Any],
+                                      line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not ar_caps(user)["canManage"]:
+        await _log(raw, user, line_user_id, None, "ar_customer_forbidden")
+        return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+    text_arg = (rest or "").strip()
+    if not text_arg:
+        st = {"doc": "ar_customer", "step": "name"}
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return [flex.doc_wizard_card(
+            "🏢 สร้างลูกค้าโครงการใหม่",
+            "ระบุข้อมูลลูกค้า",
+            "พิมพ์ชื่อบริษัทลูกค้า หรือใส่รายละเอียดคั่นด้วย |\nเช่น  บจก.สมชาย | โครงการเอ | 0812345678 | 30",
+            cancel_data=doc_wiz_postback(s.action_signing_secret, int(user["id"]), "cancel"),
+        )]
+    return await _ar_customer_save_from_text(text_arg, user, line_user_id, s)
+
+
+async def _ar_customer_save_from_text(text_arg: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    parts = [p.strip() for p in text_arg.split("|")]
+    fields: dict[str, Any] = {"company_name": parts[0]}
+    if len(parts) >= 2 and parts[1]:
+        fields["project_name"] = parts[1]
+    if len(parts) >= 3 and parts[2]:
+        fields["phone"] = parts[2]
+    if len(parts) >= 4 and parts[3]:
+        digits = re.sub(r"[^0-9]", "", parts[3])
+        if digits:
+            fields["payment_terms_days"] = int(digits)
+    try:
+        cust = await db.save_customer(fields, user)
+    except db.ArError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _dw_clear(user["id"], line_user_id)
+    await _log(f"[line] created customer {cust['customer_id']}", user, line_user_id, None, "ar_customer_created_line")
+    return [flex.doc_created_card(
+        "✅ สร้างลูกค้าโครงการแล้ว",
+        f"{cust['customer_id']} · {cust['company_name']}",
+        [
+            ("โครงการ", str(cust.get("project_name") or "-")),
+            ("เบอร์โทร", str(cust.get("phone") or "-")),
+            ("เครดิตเทอม", f"{int(cust.get('payment_terms_days') or 30)} วัน"),
+        ],
+        buttons=[flex.uo30_btn("🧾 สร้างใบแจ้งหนี้", text=f"สร้างใบแจ้งหนี้ {cust['customer_id']}", style="primary")],
+        web_url=_web_url(s, "/admin/ar"),
+        web_label="📄 เปิดหน้าลูกหนี้",
+    )]
+
+
+# ---- 4. AR Invoice creation wizard (สร้างใบแจ้งหนี้)
+async def _ar_inv_render_step(st: dict[str, Any], user: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    cancel = doc_wiz_postback(sec, uid, "cancel")
+    if st.get("step") == "customer":
+        snap = await db.ar_snapshot()
+        custs = [c for c in (snap.get("customers") or []) if c.get("is_active", True)]
+        qbtns = [
+            flex.uo30_btn(f"🏢 {str(c.get('company_name') or c['customer_id'])[:16]}",
+                          data=doc_wiz_postback(sec, uid, "inv_cust", str(c["customer_id"])))
+            for c in custs[:6]
+        ]
+        return [flex.doc_wizard_card(
+            "🧾 สร้างใบแจ้งหนี้ลูกหนี้",
+            "ขั้นตอนที่ 1/2 · เลือกลูกค้า",
+            "กดเลือกลูกค้าโครงการด้านล่าง หรือพิมพ์ชื่อบริษัท/รหัสลูกค้า (ถ้ายังไม่มีในระบบ บอทจะสร้างลูกค้าใหม่ให้ทันที)",
+            quick_buttons=qbtns,
+            cancel_data=cancel,
+        )]
+    return [flex.doc_wizard_card(
+        "🧾 สร้างใบแจ้งหนี้ลูกหนี้",
+        "ขั้นตอนที่ 2/2 · ระบุยอดเงินและรายละเอียด",
+        "พิมพ์  <ยอดเงิน> [เลขที่บิล] [วันครบกำหนด YYYY-MM-DD] [หมายเหตุ]\n"
+        "เช่น  25000 INV-2026-001 2027-01-25 งวดที่ 1\n"
+        "หรือพิมพ์แค่ยอดเงิน เช่น  25000  (ระบบคำนวณวันครบกำหนดตามเครดิตเทอมให้อัตโนมัติ)",
+        rows=[("ลูกค้า", f"{st.get('customer_name')} ({st.get('customer_id')})")],
+        cancel_data=cancel,
+    )]
+
+
+async def _ar_inv_resolve_customer(query: str, user: dict[str, Any]) -> dict[str, Any]:
+    q = query.strip()
+    snap = await db.ar_snapshot()
+    custs = [c for c in (snap.get("customers") or []) if c.get("is_active", True)]
+    for c in custs:
+        if str(c.get("customer_id") or "").upper() == q.upper():
+            return c
+    for c in custs:
+        if str(c.get("company_name") or "").strip().lower() == q.lower():
+            return c
+    for c in custs:
+        if q.lower() in str(c.get("company_name") or "").lower():
+            return c
+    # Auto-create new customer so user never gets blocked in LINE chat
+    return await db.save_customer({"company_name": q[:200]}, user)
+
+
+async def ar_invoice_wizard_start(initial: str | None, raw: str, user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not ar_caps(user)["canManage"]:
+        await _log(raw, user, line_user_id, None, "ar_invoice_forbidden")
+        return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาสร้างใบแจ้งหนี้ในแชตส่วนตัวกับบอทครับ")]
+    st: dict[str, Any] = {"doc": "ar_invoice", "step": "customer"}
+    if initial and initial.strip():
+        try:
+            cust = await _ar_inv_resolve_customer(initial.strip(), user)
+            st["customer_id"] = cust["customer_id"]
+            st["customer_name"] = cust["company_name"]
+            st["step"] = "details"
+        except db.ArError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+    await _dw_save(int(user["id"]), line_user_id, st)
+    await _log(raw, user, line_user_id, None, "ar_invoice_start")
+    return await _ar_inv_render_step(st, user, s)
+
+
+# ---- 5. AR Payment wizard (รับชำระ)
+async def _ar_pay_render_step(st: dict[str, Any], user: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    sec, uid = s.action_signing_secret, int(user["id"])
+    cancel = doc_wiz_postback(sec, uid, "cancel")
+    if st.get("step") == "invoice":
+        snap = await db.ar_snapshot()
+        open_invs = [i for i in (snap.get("invoices") or []) if i.get("status") in ("unpaid", "partial")]
+        if not open_invs:
+            await _dw_clear(user["id"], st.get("_line_user_id"))
+            return [flex.text_message("🎉 ไม่มีบิลลูกหนี้ค้างชำระในระบบครับ")]
+        qbtns = [
+            flex.uo30_btn(
+                f"{str(i.get('invoice_no') or i['invoice_id'])[:10]} ({float(i['remaining']):,.0f})",
+                data=doc_wiz_postback(sec, uid, "pay_inv", str(i["invoice_id"])),
+            )
+            for i in open_invs[:6]
+        ]
+        return [flex.doc_wizard_card(
+            "💳 บันทึกรับชำระลูกหนี้",
+            "ขั้นตอนที่ 1/2 · เลือกบิลที่รับชำระ",
+            "กดเลือกบิลค้างชำระด้านล่าง หรือพิมพ์รหัสบิล / เลขที่บิล",
+            quick_buttons=qbtns,
+            cancel_data=cancel,
+        )]
+    rem = float(st.get("remaining") or 0)
+    full_btn = flex.uo30_btn(
+        f"✅ ชำระเต็มจำนวน ({rem:,.2f})",
+        data=doc_wiz_postback(sec, uid, "pay_full", str(st.get("invoice_id") or "")),
+        style="primary",
+    )
+    return [flex.doc_wizard_card(
+        "💳 บันทึกรับชำระลูกหนี้",
+        "ขั้นตอนที่ 2/2 · ระบุยอดรับชำระ",
+        "กดปุ่ม ✅ ชำระเต็มจำนวน ด้านล่าง หรือพิมพ์  <ยอดเงิน> [โอน|เงินสด|เช็ค] [เลขอ้างอิง]\nเช่น  5000 โอน KBANK-001",
+        rows=[
+            ("บิล", str(st.get("invoice_no") or st.get("invoice_id"))),
+            ("ลูกค้า", str(st.get("company_name") or "-")),
+            ("ยอดคงค้าง", f"{rem:,.2f} บาท"),
+        ],
+        primary_button=full_btn,
+        cancel_data=cancel,
+    )]
+
+
+async def _ar_pay_commit(invoice_id: str, amount: float, method: str, bank_ref: str | None, note: str | None,
+                         user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    try:
+        inv = await db.record_ar_payment(invoice_id, {
+            "amount": amount,
+            "method": method,
+            "bank_ref": bank_ref,
+            "note": note,
+        }, user)
+    except db.ArError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _dw_clear(user["id"], line_user_id)
+    pay = inv.get("_payment") or {}
+    await _log(f"[line] ar payment {pay.get('payment_id')} on {inv['invoice_id']} {amount}", user, line_user_id, None, "ar_payment_line")
+    return [flex.doc_created_card(
+        "✅ บันทึกรับชำระแล้ว",
+        f"{pay.get('payment_id') or '-'} · บิล {inv.get('invoice_no') or inv['invoice_id']}",
+        [
+            ("ลูกค้า", str(inv.get("company_name") or "-")),
+            ("ยอดรับชำระ", f"{float(amount):,.2f} บาท"),
+            ("วิธีชำระ", str(db.AR_METHOD_TH.get(method, method))),
+            ("คงเหลือค้างชำระ", f"{float(inv.get('remaining') or 0):,.2f} บาท"),
+            ("สถานะบิล", str(inv.get("status_label") or inv.get("status"))),
+        ],
+        buttons=[flex.uo30_btn("📊 ดูสรุปลูกหนี้", text="ลูกหนี้")],
+        web_url=_web_url(s, "/admin/ar"),
+        web_label="📄 เปิดหน้าลูกหนี้",
+    )]
+
+
+async def ar_payment_wizard_start(rest: str | None, raw: str, user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not ar_caps(user)["canManage"]:
+        await _log(raw, user, line_user_id, None, "ar_payment_forbidden")
+        return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาบันทึกรับชำระในแชตส่วนตัวกับบอทครับ")]
+    toks = (rest or "").strip().split()
+    if len(toks) >= 2:
+        # Direct 1-line: รับชำระ <INV-...> <amount> [method] [ref]
+        key = toks[0].strip()
+        amt = _parse_money_token(toks[1])
+        if amt is None:
+            return [flex.text_message("⚠️ ยอดรับชำระต้องเป็นตัวเลขมากกว่า 0 เช่น  รับชำระ INV-261225-AB12 5000 โอน")]
+        snap = await db.ar_snapshot()
+        inv = next(
+            (i for i in (snap.get("invoices") or [])
+             if str(i.get("invoice_id") or "").upper() == key.upper()
+             or str(i.get("invoice_no") or "").upper() == key.upper()),
+            None,
+        )
+        if not inv:
+            return [flex.text_message(f"⚠️ ไม่พบบิล \"{key}\"")]
+        method = "bank_transfer"
+        ref_toks = toks[2:]
+        if ref_toks:
+            m = _parse_ar_method(ref_toks[0])
+            if m:
+                method = m
+                ref_toks = ref_toks[1:]
+        bank_ref = " ".join(ref_toks)[:100] or None
+        return await _ar_pay_commit(str(inv["invoice_id"]), amt, method, bank_ref, None, user, line_user_id, s)
+
+    st: dict[str, Any] = {"doc": "ar_payment", "step": "invoice", "_line_user_id": line_user_id}
+    if len(toks) == 1:
+        key = toks[0].strip()
+        snap = await db.ar_snapshot()
+        inv = next(
+            (i for i in (snap.get("invoices") or [])
+             if str(i.get("invoice_id") or "").upper() == key.upper()
+             or str(i.get("invoice_no") or "").upper() == key.upper()),
+            None,
+        )
+        if inv and inv.get("status") in ("unpaid", "partial"):
+            st.update({
+                "step": "amount",
+                "invoice_id": inv["invoice_id"],
+                "invoice_no": inv.get("invoice_no"),
+                "company_name": inv.get("company_name"),
+                "remaining": inv.get("remaining"),
+            })
+    await _dw_save(int(user["id"]), line_user_id, st)
+    await _log(raw, user, line_user_id, None, "ar_payment_start")
+    return await _ar_pay_render_step(st, user, s)
+
+
+# ---- 6. Manual Accounting Entry (บันทึกรายรับ / บันทึกรายจ่าย)
+async def _acct_save_direct(direction: str, body_text: str, user: dict[str, Any],
+                            line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    toks = body_text.strip().split()
+    if not toks:
+        return [flex.text_message("⚠️ กรุณาระบุยอดเงินและรายละเอียด เช่น  บันทึกรายรับ 15000 ขายสินค้าหน้าร้าน")]
+    amt = _parse_money_token(toks[0])
+    if amt is None:
+        return [flex.text_message("⚠️ ยอดเงินต้องเป็นตัวเลขมากกว่า 0 เช่น  บันทึกรายจ่าย 850 ค่าน้ำมันรถส่งของ")]
+    desc = " ".join(toks[1:]).strip() or ("รายรับทั่วไป" if direction == "income" else "รายจ่ายทั่วไป")
+    ref_no = None
+    m_ref = re.search(r"(?:เลขที่|ref)[:=]?([A-Za-z0-9._/-]{2,40})", desc, flags=re.IGNORECASE)
+    if m_ref:
+        ref_no = m_ref.group(1)
+    from datetime import datetime, timedelta, timezone
+    import uuid
+
+    today_bkk = datetime.now(timezone(timedelta(hours=7))).date().isoformat()
+    scan_key = "MAN-" + uuid.uuid4().hex[:10].upper()
+    fields = {
+        "direction": direction,
+        "doc_type": "manual_income" if direction == "income" else "manual_expense",
+        "party_name": desc[:120],
+        "ref_no": ref_no,
+        "doc_date": today_bkk,
+        "subtotal": amt,
+        "vat": 0.0,
+        "total": amt,
+        "note": desc[:300],
+    }
+    entry, _created = await db.create_accounting_entry(scan_key, fields, user, source="line", line_user_id=line_user_id)
+    await _dw_clear(user["id"], line_user_id)
+    await _log(f"[line] manual accounting {entry['entry_id']} {direction} {amt}", user, line_user_id, None, "acct_manual_line")
+    lbl = "💰 บันทึกรายรับแล้ว" if direction == "income" else "💸 บันทึกรายจ่ายแล้ว"
+    return [flex.doc_created_card(
+        lbl,
+        f"{entry['entry_id']} · วันที่ {today_bkk}",
+        [
+            ("ประเภท", "รายรับ" if direction == "income" else "รายจ่าย"),
+            ("ยอดเงิน", f"{amt:,.2f} บาท"),
+            ("รายละเอียด", desc[:80]),
+            ("เลขที่อ้างอิง", str(ref_no or "-")),
+        ],
+        buttons=[flex.uo30_btn("📊 สรุปบัญชีวันนี้", text="สรุปบัญชี")],
+        web_url=_web_url(s, "/admin/ocr"),
+        web_label="📄 เปิดหน้าบัญชี",
+    )]
+
+
+async def acct_create_messages(query: str | None, raw: str, user: dict[str, Any],
+                               line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    if not await db.can_manage_ocr(user):
+        await _log(raw, user, line_user_id, None, "acct_create_forbidden")
+        return [flex.text_message("⛔ " + OCR_FORBIDDEN_MSG)]
+    q = str(query or "expense|")
+    direction, _, rest = q.partition("|")
+    direction = "income" if direction == "income" else "expense"
+    if rest.strip():
+        return await _acct_save_direct(direction, rest.strip(), user, line_user_id, s)
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาพิมพ์ยอดเงินและรายละเอียดต่อท้ายคำสั่ง เช่น  บันทึกรายรับ 15000 ขายหน้าร้าน")]
+    st = {"doc": "acct", "step": "details", "direction": direction}
+    await _dw_save(int(user["id"]), line_user_id, st)
+    title = "💰 บันทึกรายรับ (บัญชีบริษัท)" if direction == "income" else "💸 บันทึกรายจ่าย (บัญชีบริษัท)"
+    ex = "15000 ขายสินค้าหน้าร้าน" if direction == "income" else "850 ค่าน้ำมันรถส่งของ"
+    return [flex.doc_wizard_card(
+        title,
+        "ระบุยอดเงินและรายละเอียด",
+        f"พิมพ์  <ยอดเงิน> <รายละเอียด> [เลขที่:...]\nเช่น  {ex}",
+        cancel_data=doc_wiz_postback(s.action_signing_secret, int(user["id"]), "cancel"),
+    )]
+
+
+# ---- Unified Document Wizard Text & Postback Handlers
+async def doc_wizard_text(text: str, st: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                          s: Settings) -> list[dict[str, Any]] | None:
+    raw = " ".join(text.translate(THAI_DIGITS).split())
+    low = raw.lower()
+    if low in DW_CANCEL_WORDS:
+        await _dw_clear(user["id"], line_user_id)
+        await _log(text, user, line_user_id, None, "doc_wizard_cancelled")
+        return [flex.text_message("❌ ยกเลิกการสร้างเอกสารแล้วครับ")]
+
+    doc = st.get("doc")
+    step = st.get("step")
+
+    if doc == "supplier" and step == "name":
+        return await _supplier_save_from_text(raw, user, line_user_id, s)
+
+    if doc == "ar_customer" and step == "name":
+        return await _ar_customer_save_from_text(raw, user, line_user_id, s)
+
+    if doc == "acct" and step == "details":
+        return await _acct_save_direct(str(st.get("direction") or "expense"), raw, user, line_user_id, s)
+
+    if doc == "po":
+        if step == "supplier":
+            if low not in DW_SKIP_WORDS:
+                st["supplier_name"] = raw[:200]
+            st["step"] = "warehouse"
+            await _dw_save(int(user["id"]), line_user_id, st)
+            return await _po_render_step(st, user, s)
+        if step == "warehouse":
+            wh_code = normalize_warehouse(raw.split()[0]) or raw.split()[0].upper()
+            wh = await db.get_warehouse_by_code(wh_code)
+            if not wh:
+                return [flex.text_message(f"⚠️ ไม่พบคลัง \"{raw}\" กรุณากดปุ่มเลือกคลังหรือพิมพ์เช่น  WH-01")]
+            st["warehouse_code"] = wh["code"]
+            st["step"] = "items"
+            await _dw_save(int(user["id"]), line_user_id, st)
+            return await _po_render_step(st, user, s)
+        if step == "items":
+            if low in DW_DONE_WORDS:
+                return await _po_finalize(st, user, line_user_id, s)
+            if low.startswith("eta ") or low.startswith("กำหนดเข้า "):
+                st["eta_date"] = raw.split(None, 1)[1].strip()[:10]
+                await _dw_save(int(user["id"]), line_user_id, st)
+                return await _po_render_step(st, user, s)
+            if low.startswith("หมายเหตุ ") or low.startswith("note "):
+                st["note"] = raw.split(None, 1)[1].strip()[:500]
+                await _dw_save(int(user["id"]), line_user_id, st)
+                return await _po_render_step(st, user, s)
+            if low.startswith("ลบ ") and raw.split()[1].isdigit():
+                idx = int(raw.split()[1]) - 1
+                items = list(st.get("items") or [])
+                if 0 <= idx < len(items):
+                    items.pop(idx)
+                    st["items"] = items
+                    await _dw_save(int(user["id"]), line_user_id, st)
+                return await _po_render_step(st, user, s)
+            toks = raw.split()
+            if len(toks) >= 2 and toks[1].isdigit() and int(toks[1]) > 0:
+                prod = await db.find_product_exact(toks[0]) or await db.get_product_by_sku(toks[0])
+                if not prod:
+                    return [flex.text_message(f"⚠️ ไม่พบสินค้า \"{toks[0]}\" กรุณาตรวจสอบรหัส SKU")]
+                unit_cost = _parse_money_token(toks[2]) if len(toks) >= 3 else None
+                items = list(st.get("items") or [])
+                items.append({"sku": prod["sku"], "name": prod.get("name"), "qty": int(toks[1]), "unit_cost": unit_cost})
+                st["items"] = items
+                await _dw_save(int(user["id"]), line_user_id, st)
+                return await _po_render_step(st, user, s)
+            return [flex.text_message("⚠️ รูปแบบเพิ่มสินค้า:  <SKU> <จำนวน> [ต้นทุนต่อหน่วย]  เช่น  SKU-101 10 250  หรือพิมพ์  เสร็จ")]
+
+    if doc == "ar_invoice":
+        if step == "customer":
+            try:
+                cust = await _ar_inv_resolve_customer(raw, user)
+            except db.ArError as exc:
+                return [flex.text_message("⚠️ " + exc.message)]
+            st["customer_id"] = cust["customer_id"]
+            st["customer_name"] = cust["company_name"]
+            st["step"] = "details"
+            await _dw_save(int(user["id"]), line_user_id, st)
+            return await _ar_inv_render_step(st, user, s)
+        if step == "details":
+            toks = raw.split()
+            amt = _parse_money_token(toks[0]) if toks else None
+            if amt is None:
+                return [flex.text_message("⚠️ กรุณาระบุยอดเงินเป็นตัวเลขมากกว่า 0 เช่น  25000 INV-001 2027-01-25")]
+            inv_no = None
+            due_date = None
+            note_parts: list[str] = []
+            for t in toks[1:]:
+                if due_date is None and re.fullmatch(r"d{4}-d{2}-d{2}", t):
+                    due_date = t
+                elif inv_no is None and not note_parts and re.fullmatch(r"[A-Za-z0-9._/-]{2,40}", t):
+                    inv_no = t
+                else:
+                    note_parts.append(t)
+            fields: dict[str, Any] = {
+                "customer_id": st["customer_id"],
+                "amount": amt,
+                "invoice_no": inv_no,
+                "due_date": due_date,
+                "note": " ".join(note_parts) or None,
+            }
+            try:
+                inv = await db.create_ar_invoice(fields, user)
+            except db.ArError as exc:
+                return [flex.text_message("⚠️ " + exc.message)]
+            await _dw_clear(user["id"], line_user_id)
+            await _log(f"[line] created ar invoice {inv['invoice_id']}", user, line_user_id, None, "ar_invoice_created_line")
+            sec, uid = s.action_signing_secret, int(user["id"])
+            return [flex.doc_created_card(
+                "✅ สร้างใบแจ้งหนี้แล้ว",
+                f"{inv.get('invoice_no') or inv['invoice_id']} · {inv.get('company_name') or st.get('customer_name')}",
+                [
+                    ("รหัสบิล", str(inv["invoice_id"])),
+                    ("ยอดบิล", f"{float(inv.get('amount') or 0):,.2f} บาท"),
+                    ("วันที่ออกบิล", str(inv.get("issue_date") or "-")),
+                    ("วันครบกำหนด", str(inv.get("due_date") or "-")),
+                    ("สถานะ", str(inv.get("status_label") or inv.get("status"))),
+                ],
+                buttons=[
+                    flex.uo30_btn("💳 บันทึกรับชำระ", data=doc_wiz_postback(sec, uid, "pay_inv", str(inv["invoice_id"])),
+                                  style="primary", display_text=f"รับชำระ {inv['invoice_id']}"),
+                    flex.uo30_btn("📊 ดูสรุปลูกหนี้", text="ลูกหนี้"),
+                ],
+                web_url=_web_url(s, "/admin/ar"),
+                web_label="📄 เปิดหน้าลูกหนี้",
+            )]
+
+    if doc == "ar_payment":
+        if step == "invoice":
+            snap = await db.ar_snapshot()
+            inv = next(
+                (i for i in (snap.get("invoices") or [])
+                 if str(i.get("invoice_id") or "").upper() == raw.upper()
+                 or str(i.get("invoice_no") or "").upper() == raw.upper()),
+                None,
+            )
+            if not inv or inv.get("status") not in ("unpaid", "partial"):
+                return [flex.text_message(f"⚠️ ไม่พบบิลค้างชำระ \"{raw}\" กรุณากดเลือกจากปุ่มหรือพิมพ์รหัสบิลให้ถูกต้อง")]
+            st.update({
+                "step": "amount",
+                "invoice_id": inv["invoice_id"],
+                "invoice_no": inv.get("invoice_no"),
+                "company_name": inv.get("company_name"),
+                "remaining": inv.get("remaining"),
+            })
+            await _dw_save(int(user["id"]), line_user_id, st)
+            return await _ar_pay_render_step(st, user, s)
+        if step == "amount":
+            toks = raw.split()
+            amt = _parse_money_token(toks[0]) if toks else None
+            if amt is None:
+                return [flex.text_message("⚠️ ยอดรับชำระต้องเป็นตัวเลขมากกว่า 0 เช่น  5000 โอน KBANK-001")]
+            method = "bank_transfer"
+            ref_toks = toks[1:]
+            if ref_toks:
+                m = _parse_ar_method(ref_toks[0])
+                if m:
+                    method = m
+                    ref_toks = ref_toks[1:]
+            bank_ref = " ".join(ref_toks)[:100] or None
+            return await _ar_pay_commit(str(st["invoice_id"]), amt, method, bank_ref, None, user, line_user_id, s)
+
+    return None
+
+
+async def handle_doc_wiz_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                  line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "⚠️ ปุ่มนี้ไม่ถูกต้อง กรุณาเริ่มคำสั่งใหม่อีกครั้ง"
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    op = (params.get("o") or [""])[0]
+    val = (params.get("v") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not op:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _dw_sig(s.action_signing_secret, act, uid, exp, op, val)):
+        return [flex.text_message(invalid)]
+    if uid != user["id"]:
+        return [flex.text_message("⛔ ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว กรุณาเริ่มคำสั่งใหม่อีกครั้ง")]
+
+    if op == "cancel":
+        await _dw_clear(user["id"], line_user_id)
+        return [flex.text_message("❌ ยกเลิกการสร้างเอกสารแล้วครับ")]
+
+    if op == "pay_inv":
+        if not ar_caps(user)["canManage"]:
+            return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+        snap = await db.ar_snapshot()
+        inv = next((i for i in (snap.get("invoices") or []) if str(i.get("invoice_id")) == val), None)
+        if not inv or inv.get("status") not in ("unpaid", "partial"):
+            return [flex.text_message("⚠️ บิลนี้ชำระครบแล้วหรือไม่พบในระบบ")]
+        st = {
+            "doc": "ar_payment",
+            "step": "amount",
+            "invoice_id": inv["invoice_id"],
+            "invoice_no": inv.get("invoice_no"),
+            "company_name": inv.get("company_name"),
+            "remaining": inv.get("remaining"),
+        }
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return await _ar_pay_render_step(st, user, s)
+
+    if op == "pay_full":
+        if not ar_caps(user)["canManage"]:
+            return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+        snap = await db.ar_snapshot()
+        inv = next((i for i in (snap.get("invoices") or []) if str(i.get("invoice_id")) == val), None)
+        if not inv or inv.get("status") not in ("unpaid", "partial"):
+            return [flex.text_message("⚠️ บิลนี้ชำระครบแล้วหรือไม่พบในระบบ")]
+        return await _ar_pay_commit(str(inv["invoice_id"]), float(inv["remaining"]), "bank_transfer", None, "ชำระเต็มจำนวนผ่าน LINE", user, line_user_id, s)
+
+    st = await _dw_load(user["id"], line_user_id)
+    if not st:
+        return [flex.text_message("⌛ เซสชันสร้างเอกสารหมดอายุแล้ว กรุณาพิมพ์คำสั่งใหม่อีกครั้ง")]
+
+    if op == "po_sup" and st.get("doc") == "po":
+        if not _is_active_admin(user):
+            return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
+        if val != "_skip":
+            sp = await db.get_supplier(val)
+            if sp:
+                st["supplier_id"] = sp["supplier_id"]
+                st["supplier_name"] = sp["name"]
+        st["step"] = "warehouse"
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return await _po_render_step(st, user, s)
+
+    if op == "po_wh" and st.get("doc") == "po":
+        if not _is_active_admin(user):
+            return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
+        st["warehouse_code"] = val
+        st["step"] = "items"
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return await _po_render_step(st, user, s)
+
+    if op == "po_done" and st.get("doc") == "po":
+        if not _is_active_admin(user):
+            return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
+        return await _po_finalize(st, user, line_user_id, s)
+
+    if op == "inv_cust" and st.get("doc") == "ar_invoice":
+        if not ar_caps(user)["canManage"]:
+            return [flex.text_message("⛔ " + AR_ADMIN_ONLY_MSG)]
+        snap = await db.ar_snapshot()
+        cust = next((c for c in (snap.get("customers") or []) if str(c.get("customer_id")) == val), None)
+        if not cust:
+            return [flex.text_message("⚠️ ไม่พบลูกค้านี้")]
+        st["customer_id"] = cust["customer_id"]
+        st["customer_name"] = cust["company_name"]
+        st["step"] = "details"
+        await _dw_save(int(user["id"]), line_user_id, st)
+        return await _ar_inv_render_step(st, user, s)
+
+    return [flex.text_message(invalid)]
 
 
 app = create_app()

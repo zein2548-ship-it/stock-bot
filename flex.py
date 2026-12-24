@@ -1,6 +1,8 @@
 """LINE Flex Message builders (Thai labels)."""
 from __future__ import annotations
 
+import json
+
 from decimal import Decimal
 from typing import Any
 from urllib.parse import urlencode
@@ -1790,6 +1792,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "📌 จองโครงการ: จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]",
         "🔓 ปลดจอง: ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT> · ดูรายการ: รายการจอง",
         "📤 แชร์สเปกให้ลูกค้า: สเปก <SKU>  หรือ  แชร์ <SKU>",
+        "📦 รายงานสินค้าตามหมวด: พิมพ์  รายงานสินค้าตามหมวด  ·  รายงานสินค้า <ชื่อหมวด>  ·  รายงานสินค้า สต็อกต่ำ",
     ], "buttons": [("📌 รายการจอง", "รายการจอง")]},
     {"title": "3️⃣ แพ็กและติดตามจัดส่ง", "lines": [
         "🚚 ดูรายการ: พิมพ์  แพ็ก  หรือ  รายการส่ง",
@@ -1808,7 +1811,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "📋 นับสต็อก: พิมพ์  นับสต็อก · เปิดรอบ: เปิดนับ <WH-01>",
         "🔢 บันทึกยอดนับ: นับ <ST-... หรือ WH-01> <SKU> <จำนวน> (แจ้ง ตรง/ขาด/เกิน)",
         "✅ ส่งอนุมัติ <ST-...> แล้วผู้ดูแลระบบอนุมัติบนเว็บ /admin/stocktake",
-        "🛒 ของกำลังเข้า/ใบสั่งซื้อ: พิมพ์  ของกำลังเข้า  หรือ  po · รับสินค้า: รับpo <PO-...> [SKU] [จำนวน] แล้วกดยืนยัน",
+        "🛒 ใบสั่งซื้อ PO: พิมพ์  ของกำลังเข้า / po  · สร้างใหม่:  สร้าง PO  · รับของ:  รับpo <PO-...> [SKU] [จำนวน]",
         "💰 ต้นทุน/กำไร เห็นเฉพาะผู้มีสิทธิ์ ดูต้นทุน/กำไร · หน้าเว็บ /admin/po",
     ], "buttons": [("↩️ รับคืน", "รับคืน"), ("🛒 ของกำลังเข้า", "ของกำลังเข้า")]},
     {"title": "4️⃣ สแกนใบเสร็จ/สลิป/PO & บัญชี", "lines": [
@@ -1817,16 +1820,16 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "✅ ตรวจเลขที่เอกสาร วันที่ ยอดรวม VAT และ SKU ที่จับคู่ ก่อนกดยืนยัน",
         "💰 บันทึกรายรับ-รายจ่าย · 📥 รับเข้าสต็อก · ✂️ ตัดสต็อก · 🚚 สร้างงานจัดส่ง · ❌ ยกเลิก",
         "✏️ แก้ไขข้อมูลก่อนยืนยันได้ที่หน้าเว็บ /admin/ocr",
-        "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  หรือ  สรุปบัญชี เดือนนี้ · รายการสแกน",
+        "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  · บันทึกตรง:  บันทึกรายรับ <ยอด> <รายละเอียด>  /  บันทึกรายจ่าย <ยอด> <รายละเอียด>",
         "🔑 ถ้ายังไม่ได้ใส่ GEMINI_API_KEY / OPENAI_API_KEY ให้กรอกเองที่ /admin/ocr",
     ], "buttons": [("🧾 สแกนเอกสาร", "สแกนเอกสาร"), ("📊 สรุปบัญชี", "สรุปบัญชี")]},
     {"title": "6️⃣ ลูกค้าโครงการ / ลูกหนี้ & นำเข้าข้อมูล", "lines": [
         "💼 บิลค้างชำระ: พิมพ์  บิลค้างชำระ  หรือ  ลูกหนี้  หรือ  ar  (admin และฝ่ายขาย)",
-        "📊 สรุปอายุหนี้: ยังไม่ครบกำหนด · ใกล้ครบกำหนด 7 วัน · เกิน 1–30 · 31–60 · > 60 วัน",
-        "🧾 ลูกค้าโครงการ วงเงินเครดิต บิลรายงวด และรับชำระ: หน้าเว็บ /admin/ar (บันทึกได้เฉพาะ admin)",
+        "📊 รายงานลูกหนี้คงเหลือ: พิมพ์  รายงานลูกหนี้  ·  ลูกหนี้คงเหลือ  ·  รายงานลูกหนี้ เกินกำหนด  (อายุหนี้ 1–30/31–60/61–90/>90 วัน)",
+        "🧾 ทำในแชต (admin):  สร้างลูกค้า <ชื่อ>  ·  สร้างใบแจ้งหนี้  ·  รับชำระ <รหัสบิล> <ยอด>  (หรือ /admin/ar)",
         "📥 นำเข้าสินค้า CSV/Excel: /admin/products → นำเข้า CSV/Excel → ตรวจสอบก่อน → ยืนยัน (admin)",
         "💾 สำรองข้อมูลทั้งหมด (.zip): /admin/audit → สำรองข้อมูลทั้งหมด (admin, ไม่มีรหัสผ่าน/คีย์ลับ)",
-    ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ")]},
+    ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ"), ("📊 รายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ")]},
     {"title": "7️⃣ ใบเสนอราคา (มีรูปสินค้า)", "lines": [
         "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  หรือ  เสนอราคา  หรือ  quote  (admin และฝ่ายขาย)",
         "➕ สร้างในแชต LINE: พิมพ์  สร้างใบเสนอราคา  (หรือ  ออกใบเสนอราคา / new quote) แล้วทำตามขั้นตอน: ลูกค้า → เพิ่มสินค้า → ออกใบเสนอราคา",
@@ -1834,7 +1837,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
         "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
         "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
-        "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... ทาง LINE (ยกเลิก/เปลี่ยนลิงก์ได้ทุกเมื่อ)",
+        "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... · ศูนย์อนุมัติแอดมิน: พิมพ์  รออนุมัติ",
     ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา")]},
 ]
 
@@ -1895,7 +1898,13 @@ def rma_bubble(r: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
                  color=RMA_STATUS_COLOR.get(st, DARK)),
         ]},
         _txt(f"{r.get('sku')} · {_short_text(r.get('product_name'), 40)}", size="sm", weight="bold", margin="sm"),
-        _txt(f"จำนวน: {r.get('qty')} {unit} · {r.get('warehouse_code') or ''}", size="sm", margin="xs"),
+        _txt(f"จำนวน: {r.get('qty')} {unit} · ปลายทาง {r.get('warehouse_code') or '-'}", size="sm", margin="xs"),
+        _txt(
+            f"คลังพัก: {r.get('quarantine_warehouse_code') or 'WH-RTN'} (รอตรวจ {r.get('quarantine_qty', r.get('qty', 0))} {unit})"
+            if st in ("open", "inspecting")
+            else f"คลังพัก: {r.get('quarantine_warehouse_code') or 'WH-RTN'} · จัดการแล้ว {r.get('disposed_qty', r.get('qty', 0))} {unit}",
+            size="xs", color="#B45309" if st in ("open", "inspecting") else MUTED, margin="xs",
+        ),
         _txt(f"เอกสาร: {r.get('ref_no') or '-'}", size="sm", margin="xs"),
         _txt(f"เหตุผล: {RMA_REASON_TH.get(r.get('reason'), r.get('reason') or '-')}", size="sm", margin="xs"),
     ]
@@ -1911,7 +1920,7 @@ def rma_bubble(r: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
     body.append(_txt(f"📷 รูปหลักฐาน {n_ph} รูป · อัปเดต {_bangkok_time(r.get('updated_at'))}", size="xs",
                      color=MUTED, margin="sm"))
     if st in ("open", "inspecting"):
-        body.append(_txt("ของคืน/ชำรุดถูกแยกไว้ ไม่นับเป็นสต็อกขายได้ จนกว่าจะปิดเคสแบบ 'คืนเข้าสต็อก'",
+        body.append(_txt("สินค้าอยู่ในคลังพัก (WH-RTN) แยกจากสต็อกขายได้ จนกว่าจะอนุมัติโอนไปสต๊อกขาย",
                          size="xxs", color=MUTED, margin="xs"))
     bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
                               "body": {"type": "box", "layout": "vertical", "contents": body}}
@@ -1927,6 +1936,47 @@ def rma_card(r: dict[str, Any], buttons: list[dict[str, Any]] | None = None,
              headline: str | None = None) -> dict[str, Any]:
     return _flex(f"เคสรับคืน {r.get('rma_id')} · {RMA_STATUS_TH.get(r.get('status'), '')}",
                  rma_bubble(r, buttons, headline))
+
+
+def rma_quarantine_carousel(data: dict[str, Any], buttons_by_id: dict[str, list[dict[str, Any]]] | None = None,
+                            summary_buttons: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    """Summary + pending inspection cards for WH-RTN (คลังพักสินค้า)."""
+    buttons_by_id = buttons_by_id or {}
+    wh = data.get("warehouse") or {}
+    wh_code = wh.get("code") or "WH-RTN"
+    wh_name = wh.get("name") or "คลังพักสินค้า (รอตรวจสอบ)"
+    inv_items = list(data.get("items") or [])
+    pending = list(data.get("pending_cases") or [])
+    head: list[dict[str, Any]] = [
+        _txt(f"📦 {wh_name}", weight="bold", size="md", color="#B45309"),
+        _txt(f"รหัสคลัง: {wh_code} (แยกจากสต็อกขายได้)", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "sm"},
+        _txt(f"คงค้างในคลังพัก: {data.get('total_skus', 0)} SKU · {data.get('total_qty', 0)} ชิ้น",
+             size="sm", weight="bold", margin="sm"),
+        _txt(f"เคสรอตรวจ/จัดการ: {data.get('pending_count', 0)} เคส · พักรอเคลม: {data.get('claim_count', 0)} เคส",
+             size="xs", color=MUTED, margin="xs"),
+    ]
+    if inv_items:
+        head.append({"type": "separator", "margin": "sm"})
+        for it in inv_items[:6]:
+            head.append(_txt(
+                f"• {it.get('sku')} · {_short_text(it.get('product_name'), 26)} ({it.get('on_hand_qty')} {it.get('unit') or 'ชิ้น'})",
+                size="xs", margin="xs",
+            ))
+        if len(inv_items) > 6:
+            head.append(_txt(f"… และอีก {len(inv_items) - 6} รายการ", size="xxs", color=MUTED, margin="xs"))
+    else:
+        head.append(_txt("ไม่มีสินค้าค้างในคลังพักขณะนี้", size="sm", color=MUTED, margin="md"))
+    sum_bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+                                  "body": {"type": "box", "layout": "vertical", "contents": head}}
+    if summary_buttons:
+        sum_bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm",
+                                "contents": list(summary_buttons)[:4]}
+    bubbles = [sum_bubble]
+    for r in pending[:8]:
+        bubbles.append(rma_bubble(r, buttons_by_id.get(str(r.get("rma_id")))))
+    return _flex(f"คลังพักสินค้า ({wh_code}): คงค้าง {data.get('total_qty', 0)} ชิ้น",
+                 {"type": "carousel", "contents": bubbles})
 
 
 def rma_list_carousel(items: list[dict[str, Any]], summary: dict[str, int], counts: dict[str, int],
@@ -2150,6 +2200,312 @@ def ar_aging_card(summary: dict[str, Any], invoices: list[dict[str, Any]], web_u
     return _flex(f"💼 บิลค้างชำระรวม {_ar_money(summary.get('outstanding_total'))} บาท", bubble)
 
 
+# ------------------------------------------------------------------ UO-32: AR Outstanding Balance Report card
+AR_REPORT_BUCKET_TH = {
+    "current": "ยังไม่ครบกำหนด",
+    "overdue_1_30": "เกินกำหนด 1–30 วัน",
+    "overdue_31_60": "เกินกำหนด 31–60 วัน",
+    "overdue_61_90": "เกินกำหนด 61–90 วัน",
+    "overdue_91_plus": "เกินกำหนด > 90 วัน",
+}
+AR_REPORT_BUCKET_COLOR = {
+    "current": "#059669",
+    "overdue_1_30": "#EA580C",
+    "overdue_31_60": "#DC2626",
+    "overdue_61_90": "#B91C1C",
+    "overdue_91_plus": "#7F1D1D",
+}
+
+
+def ar_outstanding_report_card(
+    report: dict[str, Any],
+    *,
+    web_url: str | None = None,
+    can_manage: bool = False,
+    filter_label: str | None = None,
+) -> dict[str, Any]:
+    summary = report.get("summary") or {}
+    customers = report.get("customers") or []
+    buckets = summary.get("buckets") or {}
+    filters = report.get("filters") or {}
+    overdue_only = bool(filters.get("overdue_only"))
+
+    title = "📊 รายงานลูกหนี้คงเหลือ"
+    if filter_label:
+        title += f" ({_short_text(filter_label, 24)})"
+
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="md", color=BRAND),
+        _txt(f"ข้อมูล ณ วันที่ {_ar_day_th(summary.get('today'))} (เวลาไทย)", size="xxs", color=MUTED),
+        {"type": "separator", "margin": "md"},
+        _kv_row("ยอดลูกหนี้คงเหลือรวม", _ar_money(summary.get("outstanding_total")) + " บาท", bold=True),
+        _kv_row("เกินกำหนดชำระ", _ar_money(summary.get("overdue_total")) + " บาท", color="#DC2626"),
+        _kv_row("ยังไม่ครบกำหนด", _ar_money(summary.get("current_total")) + " บาท", color="#059669"),
+        _kv_row(
+            "บิลค้าง / ลูกหนี้",
+            f"{int(summary.get('invoice_count') or 0)} บิล · {int(summary.get('customer_count') or 0)} ราย",
+        ),
+        {"type": "separator", "margin": "md"},
+        _txt("แยกตามอายุหนี้ (Aging)", size="xs", weight="bold", margin="md", color=MUTED),
+    ]
+
+    for b in ("current", "overdue_1_30", "overdue_31_60", "overdue_61_90", "overdue_91_plus"):
+        x = buckets.get(b) or {}
+        body.append(_kv_row(
+            AR_REPORT_BUCKET_TH[b],
+            f"{int(x.get('count') or 0)} บิล · {_ar_money(x.get('amount'))}",
+            color=AR_REPORT_BUCKET_COLOR[b],
+        ))
+
+    body.append({"type": "separator", "margin": "md"})
+    if not customers:
+        empty_msg = "✅ ไม่พบลูกหนี้เกินกำหนดชำระ" if overdue_only else "✅ ไม่มียอดลูกหนี้คงเหลือ"
+        body.append(_txt(empty_msg, size="sm", margin="md", color="#059669"))
+    else:
+        body.append(_txt("แยกตามลูกค้า (เรียงยอดค้างสูงสุด)", size="xs", weight="bold", margin="md", color=MUTED))
+        max_rows = 8
+        for idx, c in enumerate(customers[:max_rows]):
+            who = str(c.get("company_name") or c.get("customer_id") or "-")
+            if c.get("project_name"):
+                who += f" / {c['project_name']}"
+            who = _short_text(who, 56)
+            over_amt = float(c.get("overdue_total") or 0)
+            over_txt = f" · เกินกำหนด {_ar_money(over_amt)}" if over_amt > 0.004 else ""
+            oldest = _ar_day_th(c.get("oldest_due_date")) if c.get("oldest_due_date") else "-"
+            warn = " ⚠️" if c.get("over_credit") else ""
+            body.append(_txt(f"{idx + 1}. {who}{warn}", size="xs", weight="bold", margin="sm"))
+            body.append(_txt(
+                f"   คงเหลือ {_ar_money(c.get('outstanding_total'))} บาท · {int(c.get('invoice_count') or 0)} บิล{over_txt}",
+                size="xxs",
+                color="#DC2626" if over_amt > 0.004 else DARK,
+            ))
+            body.append(_txt(f"   ครบกำหนดเก่าสุด: {oldest}", size="xxs", color=MUTED))
+            if can_manage and idx < 3 and c.get("top_invoice_id"):
+                body.append({
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "margin": "xs",
+                    "action": {
+                        "type": "message",
+                        "label": f"💳 รับชำระ {str(c['top_invoice_id'])[:26]}",
+                        "text": f"รับชำระ {c['top_invoice_id']}",
+                    },
+                })
+        if len(customers) > max_rows:
+            body.append(_txt(
+                f"… และอีก {len(customers) - max_rows} ราย ดูทั้งหมดหรือส่งออก Excel บนเว็บ",
+                size="xxs", color=MUTED, margin="sm",
+            ))
+
+    footer: list[dict[str, Any]] = []
+    if overdue_only:
+        footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": "📊 ดูลูกหนี้คงเหลือทั้งหมด", "text": "รายงานลูกหนี้คงเหลือ"},
+        })
+    else:
+        footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": "⚠️ เฉพาะเกินกำหนดชำระ", "text": "รายงานลูกหนี้ เกินกำหนด"},
+        })
+    web_btn = _ocr_btn("📊 เปิดรายงาน / ส่งออก CSV·Excel", uri=web_url, style="primary", color=BRAND)
+    if web_btn:
+        footer.append(web_btn)
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    alt = f"📊 รายงานลูกหนี้คงเหลือ {_ar_money(summary.get('outstanding_total'))} บาท ({int(summary.get('customer_count') or 0)} ราย)"
+    return _flex(alt, bubble)
+
+# ------------------------------------------------------------------ UO-33: Product Report Grouped by Category
+def _cat_qty(v: Any) -> str:
+    try:
+        return f"{int(v or 0):,}"
+    except Exception:
+        return "0"
+
+
+def product_category_report_card(
+    report: dict[str, Any],
+    *,
+    web_url: str | None = None,
+    filter_label: str | None = None,
+) -> dict[str, Any]:
+    """LINE Flex card/carousel for Full Product Report Grouped by Category (< 30KB guaranteed)."""
+    summary = report.get("summary") or {}
+    categories = report.get("categories") or []
+    filters = report.get("filters") or {}
+    low_only = bool(filters.get("low_stock_only"))
+    cat_filter = str(filters.get("category") or "").strip()
+    can_view_cost = bool(summary.get("can_view_cost"))
+    wh_scoped = bool(summary.get("warehouse_scoped"))
+    total_quarantine = int(summary.get("total_quarantine_qty") or 0)
+    total_low = int(summary.get("low_stock_count") or 0)
+
+    title = "📦 รายงานสินค้าตามหมวดหมู่"
+    if filter_label:
+        title += f" ({_short_text(filter_label, 24)})"
+
+    sub = f"ข้อมูล ณ วันที่ {_ar_day_th(summary.get('today'))} (เวลาไทย)"
+    if wh_scoped:
+        sub += " · เฉพาะคลังที่ได้รับมอบหมาย"
+
+    sum_body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="md", color=BRAND),
+        _txt(sub, size="xxs", color=MUTED),
+        {"type": "separator", "margin": "md"},
+        _kv_row("หมวดหมู่ทั้งหมด", f"{_cat_qty(summary.get('category_count'))} หมวด", bold=True),
+        _kv_row("จำนวนสินค้า (SKU)", f"{_cat_qty(summary.get('sku_count'))} รายการ", bold=True),
+        _kv_row("สต็อกขายได้รวม", f"{_cat_qty(summary.get('total_sellable_qty'))} หน่วย", color="#059669", bold=True),
+        _kv_row(
+            "สินค้าสต็อกต่ำ",
+            f"{_cat_qty(total_low)} รายการ",
+            color="#DC2626" if total_low > 0 else "#059669",
+        ),
+        _kv_row("มูลค่าขายรวม", _ar_money(summary.get("total_sale_value")) + " บาท"),
+    ]
+    if can_view_cost and "total_cost_value" in summary:
+        sum_body.append(_kv_row("มูลค่าต้นทุนรวม", _ar_money(summary.get("total_cost_value")) + " บาท", color="#7C3AED"))
+    if total_quarantine > 0:
+        sum_body.append(_kv_row(
+            "คลังพักรับคืน (WH-RTN)",
+            f"{_cat_qty(total_quarantine)} หน่วย (แยกจากสต็อกขาย)",
+            color="#D97706",
+        ))
+
+    sum_body.append({"type": "separator", "margin": "md"})
+    if not categories:
+        empty_txt = "✅ ไม่พบสินค้าสต็อกต่ำ" if low_only else "ไม่พบสินค้าตามเงื่อนไขที่เลือก"
+        sum_body.append(_txt(empty_txt, size="sm", margin="md", color=MUTED))
+    else:
+        sum_body.append(_txt("สรุปรายหมวดหมู่ (เลื่อนขวาเพื่อดูรายละเอียด)", size="xs", weight="bold", margin="md", color=MUTED))
+        for idx, c in enumerate(categories[:8]):
+            cname = _short_text(str(c.get("category_name") or "ไม่มีหมวดหมู่"), 36)
+            low_tag = f" · ต่ำ {int(c.get('low_stock_count') or 0)}" if int(c.get("low_stock_count") or 0) > 0 else ""
+            sum_body.append(_kv_row(
+                f"{idx + 1}. {cname}",
+                f"{_cat_qty(c.get('sku_count'))} SKU · {_cat_qty(c.get('total_sellable_qty'))}{low_tag}",
+            ))
+        if len(categories) > 8:
+            sum_body.append(_txt(
+                f"… และอีก {len(categories) - 8} หมวด ดูทั้งหมดหรือส่งออก Excel บนเว็บ",
+                size="xxs", color=MUTED, margin="sm",
+            ))
+
+    sum_footer: list[dict[str, Any]] = []
+    if low_only or cat_filter:
+        sum_footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": "📦 ดูสินค้าทั้งหมดทุกหมวด", "text": "รายงานสินค้าตามหมวด"},
+        })
+    else:
+        sum_footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": "⚠️ เฉพาะสินค้าสต็อกต่ำ", "text": "รายงานสินค้า สต็อกต่ำ"},
+        })
+    web_btn = _ocr_btn("📊 เปิดรายงาน / ส่งออก CSV·Excel", uri=web_url, style="primary", color=BRAND)
+    if web_btn:
+        sum_footer.append(web_btn)
+
+    summary_bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": sum_body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": sum_footer},
+    }
+
+    single_cat_mode = len(categories) == 1
+    max_cat_bubbles = 1 if single_cat_mode else 8
+    max_items_per_cat = 10 if single_cat_mode else 5
+
+    cat_bubbles: list[dict[str, Any]] = []
+    for c in categories[:max_cat_bubbles]:
+        cname_raw = str(c.get("category_name") or "ไม่มีหมวดหมู่")
+        cname = _short_text(cname_raw, 42)
+        c_low = int(c.get("low_stock_count") or 0)
+        c_q = int(c.get("total_quarantine_qty") or 0)
+        c_body: list[dict[str, Any]] = [
+            _txt(f"📁 {cname}", weight="bold", size="md", color=BRAND),
+            _txt(
+                f"{_cat_qty(c.get('sku_count'))} SKU · ขายได้ {_cat_qty(c.get('total_sellable_qty'))} หน่วย"
+                + (f" · ⚠️ ต่ำ {c_low}" if c_low > 0 else ""),
+                size="xs", color="#DC2626" if c_low > 0 else DARK,
+            ),
+            _txt(
+                f"มูลค่าขาย {_ar_money(c.get('total_sale_value'))} บาท"
+                + (f" · ทุน {_ar_money(c.get('total_cost_value'))}" if (can_view_cost and "total_cost_value" in c) else "")
+                + (f" · พักคืน {_cat_qty(c_q)}" if c_q > 0 else ""),
+                size="xxs", color=MUTED,
+            ),
+            {"type": "separator", "margin": "sm"},
+        ]
+        prods = c.get("products") or []
+        for p in prods[:max_items_per_cat]:
+            sku = _short_text(str(p.get("sku") or "-"), 20)
+            pname = _short_text(str(p.get("name") or "-"), 32)
+            unit = _short_text(str(p.get("unit") or "ชิ้น"), 10)
+            qty = int(p.get("sellable_qty") or 0)
+            pq = int(p.get("quarantine_qty") or 0)
+            is_low = bool(p.get("is_low_stock"))
+            c_body.append(_txt(f"• {sku} · {pname}", size="xs", weight="bold", margin="sm"))
+            detail = f"  ขายได้ {_cat_qty(qty)} {unit} · ราคา {_ar_money(p.get('sale_price'))} บ."
+            if is_low:
+                detail += " ⚠️"
+            if pq > 0:
+                detail += f" · พักคืน {_cat_qty(pq)}"
+            if can_view_cost and p.get("avg_cost") is not None:
+                detail += f" · ทุน {_ar_money(p.get('avg_cost'))}"
+            c_body.append(_txt(detail, size="xxs", color="#DC2626" if is_low else DARK))
+
+        if len(prods) > max_items_per_cat:
+            c_body.append(_txt(
+                f"… และอีก {len(prods) - max_items_per_cat} รายการในหมวดนี้",
+                size="xxs", color=MUTED, margin="sm",
+            ))
+
+        c_footer: list[dict[str, Any]] = []
+        if not single_cat_mode:
+            btn_label = _short_text(f"🔍 ดูหมวด {cname_raw}", 38)
+            c_footer.append({
+                "type": "button", "style": "secondary", "height": "sm",
+                "action": {"type": "message", "label": btn_label, "text": f"รายงานสินค้า {cname_raw[:80]}"},
+            })
+        elif web_btn:
+            c_footer.append(web_btn)
+
+        cb: dict[str, Any] = {
+            "type": "bubble",
+            "size": "mega",
+            "body": {"type": "box", "layout": "vertical", "contents": c_body},
+        }
+        if c_footer:
+            cb["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": c_footer}
+        cat_bubbles.append(cb)
+
+    alt = (
+        f"📦 รายงานสินค้าตามหมวดหมู่ {_cat_qty(summary.get('category_count'))} หมวด · "
+        f"{_cat_qty(summary.get('sku_count'))} SKU · ขายได้ {_cat_qty(summary.get('total_sellable_qty'))} หน่วย"
+    )
+
+    if not cat_bubbles:
+        return _flex(alt, summary_bubble)
+
+    bubbles = [summary_bubble] + cat_bubbles
+    msg = _flex(alt, {"type": "carousel", "contents": bubbles})
+    # Strict < 30KB LINE Flex size guard: trim trailing category bubbles if needed.
+    while len(bubbles) > 1 and len(json.dumps(msg, ensure_ascii=False).encode("utf-8")) > 28000:
+        bubbles.pop()
+        contents = {"type": "carousel", "contents": bubbles} if len(bubbles) > 1 else bubbles[0]
+        msg = _flex(alt, contents)
+    return msg
+
+
+
 # ------------------------------------------------------------------ UO-24: quotation summary card
 def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_url: str | None,
                        is_admin: bool = False) -> dict[str, Any]:
@@ -2320,6 +2676,8 @@ def special_expense_menu_card(user: dict[str, Any], start_date_th: str,
     if is_admin:
         footer.append({"type": "button", "style": "secondary", "height": "sm",
                        "action": {"type": "message", "label": "👥 สรุปรายคน (แอดมิน)", "text": "สรุปเบิกรายคนเดือนนี้"}})
+        footer.append({"type": "button", "style": "primary", "color": "#0F766E", "height": "sm",
+                       "action": {"type": "message", "label": "📋 รออนุมัติ (แอดมิน)", "text": "รออนุมัติ"}})
     if web_url and web_url.startswith("https://"):
         lbl = "🌐 จัดการเบิก (เว็บแอดมิน)" if is_admin else "🌐 ดู/ส่งออกรายการของฉัน"
         footer.append({"type": "button", "style": "link", "height": "sm",
@@ -2417,7 +2775,8 @@ def expense_confirm_card(
 def expense_claim_card(claim: dict[str, Any], *, headline: str = "✅ บันทึกเบิกค่าใช้จ่ายแล้ว",
                        cancel_data: str | None = None,
                        start_date: str | None = None,
-                       start_date_th: str | None = None) -> dict[str, Any]:
+                       start_date_th: str | None = None,
+                       admin_actions: list[dict[str, Any]] | None = None) -> dict[str, Any]:
     """Receipt card for a saved personal expense claim."""
     cat = str(claim.get("category") or "other")
     st = str(claim.get("status") or "pending")
@@ -2446,6 +2805,10 @@ def expense_claim_card(claim: dict[str, Any], *, headline: str = "✅ บัน�
         {"type": "button", "style": "secondary", "height": "sm",
          "action": {"type": "message", "label": "⭐ เมนูพิเศษ", "text": "เมนูพิเศษ"}},
     ]
+    if admin_actions:
+        for b in admin_actions:
+            if b:
+                footer.insert(0, b)
     if cancel_data and st == "pending":
         footer.append({"type": "button", "style": "link", "height": "sm", "color": DANGER,
                        "action": {"type": "postback", "label": "❌ ยกเลิกรายการนี้", "data": cancel_data}})
@@ -2868,6 +3231,10 @@ def quote_created_card(q: dict[str, Any], buttons: dict[str, str], web_url: str 
         _qw_btn("📄 เปิดดู/พิมพ์ PDF", uri=web_url) if web_url else None,
         (_qw_btn("📨 ทำเครื่องหมายส่งแล้ว", data=buttons.get("sent"))
          if q.get("status") == "draft" and buttons.get("sent") else None),
+        (_qw_btn("✅ อนุมัติใบเสนอราคา", data=buttons.get("approve"), style="primary")
+         if q.get("status") in ("draft", "sent") and buttons.get("approve") else None),
+        (uo30_btn("❌ ไม่อนุมัติใบเสนอราคา", data=buttons.get("reject"), style="link", color=DANGER)
+         if q.get("status") in ("draft", "sent") and buttons.get("reject") else None),
         _qw_btn("📑 รายการใบเสนอราคา", text="ใบเสนอราคา"),
         _qw_btn("➕ สร้างใบเสนอราคาใหม่", text="สร้างใบเสนอราคา"),
     ]
@@ -2875,3 +3242,215 @@ def quote_created_card(q: dict[str, Any], buttons: dict[str, str], web_url: str 
                                                          "contents": body},
               "footer": _qw_footer(footer)}
     return _flex(f"✅ ใบเสนอราคา {q.get('quote_no')}", bubble)
+
+
+# ================================================================== UO-30: Admin approval queue & LINE doc wizards
+def uo30_btn(label: str, *, data: str | None = None, text: str | None = None, uri: str | None = None,
+             style: str = "secondary", color: str | None = None, display_text: str | None = None) -> dict[str, Any]:
+    lbl = _short_text(label, 20)
+    if uri:
+        act: dict[str, Any] = {"type": "uri", "label": lbl, "uri": uri}
+    elif data:
+        act = {"type": "postback", "label": lbl, "data": data}
+        if display_text:
+            act["displayText"] = _short_text(display_text, 60)
+    else:
+        act = {"type": "message", "label": lbl, "text": text or label}
+    b: dict[str, Any] = {"type": "button", "style": style, "height": "sm", "action": act}
+    if color:
+        b["color"] = color
+    elif style == "primary":
+        b["color"] = BRAND
+    return b
+
+
+def approval_summary_card(
+    counts: dict[str, int],
+    total: int,
+    filter_key: str = "all",
+    filter_buttons: list[dict[str, Any]] | None = None,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Summary bubble for the centralized LINE Admin Approval Center (รออนุมัติ)."""
+    labels = [
+        ("expense_pending", "🧾 เบิกค่าใช้จ่าย (รออนุมัติ)"),
+        ("expense_reimburse", "💰 เบิกค่าใช้จ่าย (รอจ่ายคืน)"),
+        ("quote", "📄 ใบเสนอราคา (ร่าง/ส่งแล้ว)"),
+        ("po", "📦 ใบสั่งซื้อ PO (ร่าง)"),
+        ("stocktake", "🧮 รอบตรวจนับสต็อก (รออนุมัติ)"),
+        ("rma", "↩️ รับคืนสินค้า RMA (รอตรวจ/ปิด)"),
+        ("ocr", "🔍 สแกนเอกสาร OCR (รอตรวจ)"),
+    ]
+    if total == 0:
+        body: list[dict[str, Any]] = [
+            _txt("📋 ศูนย์อนุมัติ (แอดมิน)", weight="bold", size="lg", color=BRAND),
+            {"type": "separator", "margin": "md"},
+            _txt("🎉 ไม่มีรายการรออนุมัติในขณะนี้", size="sm", weight="bold", color="#059669", margin="md"),
+            _txt("ทุกรายการเบิกค่าใช้จ่าย ใบเสนอราคา PO รอบนับสต็อก รับคืน และสแกนเอกสารเรียบร้อยแล้ว",
+                 size="xs", color=MUTED, margin="xs"),
+        ]
+    else:
+        body = [
+            _txt("📋 ศูนย์อนุมัติ (แอดมิน)", weight="bold", size="lg", color=BRAND),
+            _txt(f"พบรายการรอดำเนินการทั้งหมด {total} รายการ", size="sm", weight="bold", color=DARK, margin="xs"),
+            {"type": "separator", "margin": "md"},
+        ]
+        for key, lbl in labels:
+            n = int(counts.get(key) or 0)
+            if n > 0:
+                body.append(_kv_row(lbl, f"{n} รายการ", bold=True, color=BRAND if n > 0 else MUTED))
+        if filter_key and filter_key != "all":
+            body.append(_txt(f"กำลังแสดงเฉพาะหมวด: {filter_key}", size="xxs", color="#0284C7", margin="sm"))
+        body.append(_txt("กดปุ่มด้านล่างในการ์ดแต่ละรายการเพื่ออนุมัติหรือปฏิเสธได้ทันที",
+                         size="xxs", color=MUTED, margin="sm"))
+
+    footer: list[dict[str, Any]] = []
+    if filter_buttons:
+        for b in filter_buttons[:6]:
+            if b:
+                footer.append(b)
+    footer.append(uo30_btn("🔄 รีเฟรชคิวรออนุมัติ", text="รออนุมัติ"))
+    if web_url and web_url.startswith("https://"):
+        footer.append(uo30_btn("🌐 เปิดหน้าจัดการเบิก", uri=web_url, style="link"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"📋 ศูนย์อนุมัติ ({total} รายการ)", bubble)
+
+
+def approval_queue_carousel(items: list[dict[str, Any]], max_bytes: int = 28500) -> dict[str, Any] | None:
+    """Actionable carousel of pending approval items, strictly guarded under 30KB UTF-8."""
+    import json
+
+    bubbles: list[dict[str, Any]] = []
+    for it in items[:8]:
+        body: list[dict[str, Any]] = [
+            _txt(_short_text(str(it.get("badge") or "รออนุมัติ"), 32),
+                 size="xxs", weight="bold", color=str(it.get("badge_color") or BRAND)),
+            _txt(_short_text(str(it.get("title") or "-"), 50),
+                 size="md", weight="bold", color=DARK, margin="xs"),
+        ]
+        if it.get("subtitle"):
+            body.append(_txt(_short_text(str(it["subtitle"]), 70), size="xs", color=MUTED, margin="xs"))
+        body.append({"type": "separator", "margin": "sm"})
+        for k, v in (it.get("rows") or [])[:5]:
+            body.append(_kv_row(_short_text(str(k), 22), _short_text(str(v), 60)))
+        btns = [b for b in (it.get("buttons") or [])[:4] if b]
+        bub: dict[str, Any] = {
+            "type": "bubble",
+            "size": "kilo",
+            "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body},
+        }
+        if btns:
+            bub["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": btns}
+        bubbles.append(bub)
+
+    if not bubbles:
+        return None
+
+    # Enforce strict < 30KB Flex payload budget
+    while len(bubbles) > 1:
+        cand = _flex(f"📋 รายการรออนุมัติ ({len(bubbles)} รายการ)", {"type": "carousel", "contents": bubbles})
+        if len(json.dumps(cand, ensure_ascii=False).encode("utf-8")) <= max_bytes:
+            return cand
+        bubbles.pop()
+    return _flex("📋 รายการรออนุมัติ (1 รายการ)", {"type": "carousel", "contents": bubbles})
+
+
+def approval_result_card(
+    title: str,
+    subtitle: str,
+    rows: list[tuple[str, str]],
+    *,
+    color: str = BRAND,
+    extra_buttons: list[dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        _txt(_short_text(title, 60), weight="bold", size="md", color=color),
+        _txt(_short_text(subtitle, 80), size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    for k, v in rows[:6]:
+        body.append(_kv_row(_short_text(k, 24), _short_text(v, 70)))
+    footer: list[dict[str, Any]] = [b for b in (extra_buttons or []) if b]
+    footer.append(uo30_btn("📋 ดูคิวรออนุมัติต่อ", text="รออนุมัติ", style="primary"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(_short_text(title, 60), bubble)
+
+
+def doc_wizard_card(
+    title: str,
+    step_label: str,
+    hint: str,
+    *,
+    rows: list[tuple[str, str]] | None = None,
+    quick_buttons: list[dict[str, Any]] | None = None,
+    primary_button: dict[str, Any] | None = None,
+    cancel_data: str | None = None,
+) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        _txt(_short_text(title, 60), weight="bold", size="lg", color=BRAND),
+        _txt(_short_text(step_label, 60), size="xs", weight="bold", color="#0284C7", margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    for k, v in (rows or [])[:8]:
+        body.append(_kv_row(_short_text(k, 24), _short_text(v, 70)))
+    if rows:
+        body.append({"type": "separator", "margin": "md"})
+    body.append(_txt(hint, size="xs", color=DARK, margin="sm"))
+
+    footer: list[dict[str, Any]] = []
+    if primary_button:
+        footer.append(primary_button)
+    for b in (quick_buttons or [])[:6]:
+        if b:
+            footer.append(b)
+    if cancel_data:
+        footer.append(uo30_btn("❌ ยกเลิก", data=cancel_data, style="link", color=DANGER))
+    else:
+        footer.append(uo30_btn("❌ ยกเลิก", text="ยกเลิก", style="link", color=DANGER))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(_short_text(f"{title} ({step_label})", 80), bubble)
+
+
+def doc_created_card(
+    title: str,
+    subtitle: str,
+    rows: list[tuple[str, str]],
+    *,
+    buttons: list[dict[str, Any]] | None = None,
+    web_url: str | None = None,
+    web_label: str = "📄 เปิดบนเว็บ",
+) -> dict[str, Any]:
+    body: list[dict[str, Any]] = [
+        _txt(_short_text(title, 60), weight="bold", size="lg", color=BRAND),
+        _txt(_short_text(subtitle, 80), size="xs", weight="bold", color=DARK, margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    for k, v in rows[:10]:
+        body.append(_kv_row(_short_text(k, 24), _short_text(v, 80)))
+    footer: list[dict[str, Any]] = [b for b in (buttons or []) if b]
+    if web_url and web_url.startswith("https://"):
+        footer.append(uo30_btn(web_label, uri=web_url, style="link"))
+    footer.append(uo30_btn("☰ เมนู", text="เมนู"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(_short_text(title, 60), bubble)

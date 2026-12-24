@@ -383,7 +383,9 @@
         var top = el("div", "actions"); top.style.marginTop = "8px"; top.appendChild(badge(r)); box.appendChild(top);
         var g = el("div", "kv"); g.style.marginTop = "10px";
         kv(g, "เอกสาร", r.ref_no); kv(g, "สินค้า", r.sku + " · " + (r.product_name || ""));
-        kv(g, "จำนวน", r.qty + " " + (r.unit || "")); kv(g, "คลัง", (r.warehouse_name || "") + " (" + r.warehouse_code + ")");
+        kv(g, "จำนวนรับคืน", r.qty + " " + (r.unit || ""));
+        kv(g, "คลังพักรอตรวจ", (r.quarantine_warehouse_name || "คลังพักสินค้า (รอตรวจสอบ)") + " (" + (r.quarantine_warehouse_code || "WH-RTN") + ") · คงเหลือ " + (r.quarantine_qty !== undefined ? r.quarantine_qty : r.qty) + " " + (r.unit || ""));
+        kv(g, "คลังขายปลายทาง", (r.warehouse_name || "") + " (" + r.warehouse_code + ")");
         kv(g, "เหตุผล", r.reason_label); kv(g, "ลูกค้า/โครงการ", r.party_name); kv(g, "หมายเหตุ", r.note);
         kv(g, "ผู้เปิดเคส", r.created_by); kv(g, "สร้างเมื่อ", r.created_at_display);
         if (r.resolution) { kv(g, "ผลปิดเคส", r.resolution_label); kv(g, "หมายเหตุปิดเคส", r.resolution_note); }
@@ -413,9 +415,14 @@
         var active = r.status === "open" || r.status === "inspecting";
         if (active && caps.canManage) {
           box.appendChild(el("h3", "", "⚙️ ดำเนินการ")).style.fontSize = "15px";
+          var qrem = (r.quarantine_qty !== undefined && r.quarantine_qty !== null) ? r.quarantine_qty : r.qty;
+          var ql = el("label", "", "จำนวนที่จัดการรอบนี้ (คงเหลือในคลังพัก " + qrem + " " + (r.unit || "") + ")"); ql.htmlFor = "dQty"; box.appendChild(ql);
+          var qi = el("input"); qi.id = "dQty"; qi.type = "number"; qi.min = "1"; qi.max = String(qrem); qi.value = String(qrem); box.appendChild(qi);
+          var wl = el("label", "", "คลังขายปลายทาง (กรณีโอนไปสต๊อกขาย)"); wl.htmlFor = "dTargetWh"; box.appendChild(wl);
+          var ws = el("select"); ws.id = "dTargetWh"; fillWh(ws); if (r.warehouse_code) ws.value = r.warehouse_code; box.appendChild(ws);
           var nl = el("label", "", "หมายเหตุการดำเนินการ"); nl.htmlFor = "dNote"; box.appendChild(nl);
           var ni = el("input"); ni.id = "dNote"; ni.maxLength = 500; box.appendChild(ni);
-          var warn = el("div", "banner warn", "⚠️ การเลือกคืนเข้าสต็อกจะบวกยอดขายได้จริงทันที"); warn.style.marginTop = "10px"; box.appendChild(warn);
+          var warn = el("div", "banner warn", "⚠️ สินค้าอยู่ในคลังพักสินค้า (WH-RTN) การเลือกโอนไปสต๊อกขายจะโอนยอดเข้าคลังขายปลายทางทันที"); warn.style.marginTop = "10px"; box.appendChild(warn);
           var acts = el("div", "actions");
           function ab(label, cls, action, confirmText) {
             var b = el("button", "btn " + cls, label); b.type = "button"; b.dataset.action = action;
@@ -452,8 +459,14 @@
       }
       async function doAction(action) {
         var note = $("dNote") ? $("dNote").value.trim() : "";
+        var body = { action: action, note: note || null };
+        if (action !== "inspecting" && action !== "cancel") {
+          var qv = $("dQty") ? parseInt($("dQty").value, 10) : NaN;
+          if (!isNaN(qv) && qv > 0) body.qty = qv;
+          if (action === "restock" && $("dTargetWh") && $("dTargetWh").value) body.target_warehouse_code = $("dTargetWh").value;
+        }
         try {
-          var d = await api("/api/admin/rma/" + encodeURIComponent(state.current.rma_id) + "/action", { method: "POST", body: { action: action, note: note || null } });
+          var d = await api("/api/admin/rma/" + encodeURIComponent(state.current.rma_id) + "/action", { method: "POST", body: body });
           state.current = d.rma; renderDetail();
           toast(action === "restock" ? "คืนเข้าสต็อกขายได้แล้ว" : "บันทึกแล้ว", "ok"); loadList();
         } catch (err) { handleErr(err, "dError"); loadList(); }

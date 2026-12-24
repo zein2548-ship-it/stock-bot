@@ -93,6 +93,24 @@
     .creditbar.over span { background: var(--danger); }
     .amt { font-weight: 800; }
     @media (max-width: 600px) { .topbar h1 { font-size: 16px; flex-basis: 100%; } .sum .val { font-size: 15px; } .sumcards { grid-template-columns: repeat(2, 1fr); } }
+      .rep-table-wrap { overflow-x: auto; }
+    .rep-table { width: 100%; border-collapse: collapse; font-size: 13px; background: #fff; }
+    .rep-table th, .rep-table td { border-bottom: 1px solid var(--border, #e2e8f0); padding: 8px 10px; text-align: left; white-space: nowrap; }
+    .rep-table th { background: #f8fafc; font-weight: 700; color: #334155; }
+    .rep-table td.num, .rep-table th.num { text-align: right; font-variant-numeric: tabular-nums; }
+    .rep-table tr.total-row td { font-weight: 700; background: #f1f5f9; border-top: 2px solid #cbd5e1; }
+    .rep-buckets { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+    .rep-bcard { border: 1px solid var(--border, #e2e8f0); border-radius: 10px; padding: 10px 12px; background: #fff; }
+    .rep-bcard .lbl { font-size: 12px; color: #64748b; }
+    .rep-bcard .val { font-size: 18px; font-weight: 700; margin-top: 2px; }
+    .rep-bcard .sub { font-size: 11px; color: #64748b; margin-top: 2px; }
+    .badge-over { display: inline-block; padding: 2px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #fef2f2; color: #dc2626; }
+    .badge-ok { display: inline-block; padding: 2px 6px; border-radius: 999px; font-size: 11px; font-weight: 600; background: #ecfdf5; color: #059669; }
+    @media print {
+      .topbar, .adminnav, .tabs, .no-print, #invTab, #custTab, #permNotice { display: none !important; }
+      #reportTab { display: block !important; }
+      body { background: #fff !important; }
+    }
   </style>
 </head>
 <body>
@@ -163,6 +181,7 @@
         <div class="tabs" role="tablist">
           <button type="button" class="tab active" id="tabInv" data-tab="inv">🧾 บิล/ลูกหนี้ (AR)</button>
           <button type="button" class="tab" id="tabCust" data-tab="cust">🏢 ลูกค้าโครงการ (CRM)</button>
+          <button type="button" class="tab" id="tabReport" data-tab="report">📊 รายงานลูกหนี้คงเหลือ</button>
         </div>
 
         <div id="invTab">
@@ -228,6 +247,45 @@
           <div class="toolbar"><div><label for="cqBox">ค้นหาลูกค้าโครงการ</label><input id="cqBox" type="search" placeholder="บริษัท / โครงการ / ผู้ติดต่อ / รหัส" /></div></div>
           <div id="custList"></div>
           <div id="custEmpty" class="empty" hidden>ยังไม่มีลูกค้าโครงการ</div>
+        </div>
+
+        <div id="reportTab" hidden>
+          <div class="panel">
+            <h2>📊 รายงานลูกหนี้คงเหลือ (AR Outstanding Report) <span class="hint" id="repToday"></span></h2>
+            <div class="toolbar no-print">
+              <div><label for="rOverdue">ตัวกรอง</label>
+                <select id="rOverdue"><option value="0">ลูกหนี้คงเหลือทั้งหมด</option><option value="1">เฉพาะเกินกำหนดชำระ</option></select></div>
+              <div><label for="rQ">ค้นหาลูกค้า / โครงการ / เลขบิล</label>
+                <input id="rQ" type="search" placeholder="ชื่อบริษัท / โครงการ / เลขบิล" /></div>
+            </div>
+            <div class="actions no-print" style="margin-bottom:12px">
+              <button id="repCsv" type="button" class="btn small">📥 ส่งออก CSV</button>
+              <button id="repXlsx" type="button" class="btn small">📥 ส่งออก Excel</button>
+              <button id="repPrint" type="button" class="btn small">🖨️ พิมพ์รายงาน</button>
+            </div>
+            <div class="rep-buckets" id="repBuckets"></div>
+            <div class="rep-table-wrap">
+              <table class="rep-table" id="repTable">
+                <thead>
+                  <tr>
+                    <th>ลูกค้า / โครงการ</th>
+                    <th class="num">บิลค้าง</th>
+                    <th class="num">ยังไม่ครบกำหนด</th>
+                    <th class="num">1–30 วัน</th>
+                    <th class="num">31–60 วัน</th>
+                    <th class="num">61–90 วัน</th>
+                    <th class="num">&gt; 90 วัน</th>
+                    <th class="num">รวมเกินกำหนด</th>
+                    <th class="num">คงเหลือรวม</th>
+                    <th>ครบกำหนดเก่าสุด</th>
+                    <th>วงเงิน</th>
+                  </tr>
+                </thead>
+                <tbody id="repBody"></tbody>
+              </table>
+            </div>
+            <div id="repEmpty" class="empty" hidden>✅ ไม่พบยอดลูกหนี้คงเหลือตามเงื่อนไข</div>
+          </div>
         </div>
       </div>
     </main>
@@ -549,7 +607,95 @@
         } catch (err) { handleErr(err, "payError"); }
         $("pSave").disabled = false;
       }
-      async function refreshAll() { await loadCustomers(); await loadInvoices(); }
+      async function loadReport() {
+        var p = new URLSearchParams();
+        if ($("rOverdue").value === "1") p.set("overdue_only", "true");
+        if ($("rQ").value.trim()) p.set("q", $("rQ").value.trim());
+        p.set("format", "json");
+        var d = await api("/api/admin/ar/outstanding-report?" + p.toString());
+        renderReport(d.report || {});
+      }
+      function renderReport(rep) {
+        var s = rep.summary || {};
+        var bs = s.buckets || {};
+        $("repToday").textContent = s.today ? ("ณ วันที่ " + s.today + " (เวลาไทย)") : "";
+        var bWrap = $("repBuckets"); clear(bWrap);
+        var bDefs = [
+          ["current", "ยังไม่ครบกำหนด", "#059669"],
+          ["overdue_1_30", "เกินกำหนด 1–30 วัน", "#EA580C"],
+          ["overdue_31_60", "เกินกำหนด 31–60 วัน", "#DC2626"],
+          ["overdue_61_90", "เกินกำหนด 61–90 วัน", "#B91C1C"],
+          ["overdue_91_plus", "เกินกำหนด > 90 วัน", "#7F1D1D"],
+        ];
+        bDefs.forEach(function (def) {
+          var b = bs[def[0]] || { count: 0, amount: 0 };
+          var card = el("div", "rep-bcard");
+          card.appendChild(el("div", "lbl", def[1]));
+          var v = el("div", "val", money(b.amount) + " ฿");
+          v.style.color = def[2];
+          card.appendChild(v);
+          card.appendChild(el("div", "sub", (b.count || 0) + " บิล"));
+          bWrap.appendChild(card);
+        });
+        var tb = $("repBody"); clear(tb);
+        var rows = rep.customers || [];
+        $("repEmpty").hidden = rows.length > 0;
+        $("repTable").hidden = rows.length === 0;
+        if (!rows.length) return;
+        rows.forEach(function (c) {
+          var tr = el("tr");
+          var name = c.company_name || c.customer_id || "-";
+          if (c.project_name) name += " / " + c.project_name;
+          tr.appendChild(el("td", "", name));
+          tr.appendChild(el("td", "num", String(c.invoice_count || 0)));
+          var cb = c.buckets || {};
+          tr.appendChild(el("td", "num", money(cb.current || 0)));
+          tr.appendChild(el("td", "num", money(cb.overdue_1_30 || 0)));
+          tr.appendChild(el("td", "num", money(cb.overdue_31_60 || 0)));
+          tr.appendChild(el("td", "num", money(cb.overdue_61_90 || 0)));
+          tr.appendChild(el("td", "num", money(cb.overdue_91_plus || 0)));
+          var tdOver = el("td", "num", money(c.overdue_total || 0));
+          if (Number(c.overdue_total || 0) > 0) tdOver.style.color = "#DC2626";
+          tr.appendChild(tdOver);
+          var tdTot = el("td", "num", money(c.outstanding_total || 0));
+          tdTot.style.fontWeight = "700";
+          tr.appendChild(tdTot);
+          tr.appendChild(el("td", "", c.oldest_due_date || "-"));
+          var tdCr = el("td");
+          tdCr.appendChild(el("span", c.over_credit ? "badge-over" : "badge-ok", c.over_credit ? "เกินวงเงิน" : "ปกติ"));
+          tr.appendChild(tdCr);
+          tb.appendChild(tr);
+        });
+        var ttr = el("tr", "total-row");
+        ttr.appendChild(el("td", "", "รวมทั้งหมด (" + (s.customer_count || 0) + " ราย)"));
+        ttr.appendChild(el("td", "num", String(s.invoice_count || 0)));
+        ttr.appendChild(el("td", "num", money((bs.current || {}).amount || 0)));
+        ttr.appendChild(el("td", "num", money((bs.overdue_1_30 || {}).amount || 0)));
+        ttr.appendChild(el("td", "num", money((bs.overdue_31_60 || {}).amount || 0)));
+        ttr.appendChild(el("td", "num", money((bs.overdue_61_90 || {}).amount || 0)));
+        ttr.appendChild(el("td", "num", money((bs.overdue_91_plus || {}).amount || 0)));
+        ttr.appendChild(el("td", "num", money(s.overdue_total || 0)));
+        ttr.appendChild(el("td", "num", money(s.outstanding_total || 0)));
+        ttr.appendChild(el("td", "", ""));
+        ttr.appendChild(el("td", "", ""));
+        tb.appendChild(ttr);
+      }
+      function downloadReport(fmt) {
+        var p = new URLSearchParams();
+        p.set("format", fmt);
+        if ($("rOverdue").value === "1") p.set("overdue_only", "true");
+        if ($("rQ").value.trim()) p.set("q", $("rQ").value.trim());
+        window.location.href = "/api/admin/ar/outstanding-report?" + p.toString();
+      }
+      function setTab(tab) {
+        ["inv", "cust", "report"].forEach(function (k) {
+          var btn = $(k === "inv" ? "tabInv" : (k === "cust" ? "tabCust" : "tabReport"));
+          var pane = $(k === "inv" ? "invTab" : (k === "cust" ? "custTab" : "reportTab"));
+          if (btn) btn.classList.toggle("active", tab === k);
+          if (pane) pane.hidden = tab !== k;
+        });
+      }
+      async function refreshAll() { await loadCustomers(); await loadInvoices(); await loadReport(); }
       function download(fmt) {
         var p = new URLSearchParams(); p.set("format", fmt); p.set("bucket", $("fBucket").value); p.set("status", $("fStatus").value);
         if ($("fCust").value) p.set("customer_id", $("fCust").value);
@@ -591,12 +737,16 @@
         var x = state.ocr.find(function (o) { return o.scan_id === $("pOcr").value; });
         if (x) { if (x.total !== null && x.total !== undefined) $("pAmount").value = Math.min(Number(x.total), Number(state.payInv.remaining)); if (x.bank_ref) $("pRef").value = x.bank_ref; $("pMethod").value = "bank_transfer"; }
       });
-      [$("tabInv"), $("tabCust")].forEach(function (b) {
-        b.addEventListener("click", function () {
-          $("tabInv").classList.toggle("active", b.dataset.tab === "inv"); $("tabCust").classList.toggle("active", b.dataset.tab === "cust");
-          $("invTab").hidden = b.dataset.tab !== "inv"; $("custTab").hidden = b.dataset.tab !== "cust";
-        });
+      [$("tabInv"), $("tabCust"), $("tabReport")].forEach(function (b) {
+        b.addEventListener("click", function () { setTab(b.dataset.tab); });
       });
+      $("rOverdue").addEventListener("change", function () { loadReport().catch(function (e) { handleErr(e); }); });
+      var rqt = null;
+      $("rQ").addEventListener("input", function () { clearTimeout(rqt); rqt = setTimeout(function () { loadReport().catch(function (e) { handleErr(e); }); }, 350); });
+      $("repCsv").addEventListener("click", function () { downloadReport("csv"); });
+      $("repXlsx").addEventListener("click", function () { downloadReport("xlsx"); });
+      $("repPrint").addEventListener("click", function () { window.print(); });
+      if (new URLSearchParams(window.location.search).get("tab") === "report") setTab("report");
       [$("fBucket"), $("fStatus"), $("fCust")].forEach(function (s) { s.addEventListener("change", loadInvoices); });
       var qt = null; $("qBox").addEventListener("input", function () { clearTimeout(qt); qt = setTimeout(loadInvoices, 350); });
       $("cqBox").addEventListener("input", renderCustomers);
