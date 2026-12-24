@@ -59,7 +59,13 @@
     .sign .dt { color: #6b7280; margin-top: 4px; }
     .foot-note { margin-top: 14px; text-align: center; color: #9ca3af; font-size: 11px; }
     .stamp { display: inline-block; margin-top: 6px; padding: 2px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; background: #ffedd5; color: #9a3412; }
-    @media (max-width: 720px) {
+    /* UO-28: fixed column proportions so รหัส / รายการสินค้า gets the largest share */
+    table.items { table-layout: fixed; }
+    table.items th, table.items td { overflow-wrap: anywhere; word-break: break-word; }
+    table.items td.r { overflow-wrap: normal; word-break: normal; }
+    .thumb { width: 56px; height: 56px; }
+
+    @media screen and (max-width: 720px) {
       .paper { margin: 0; padding: 14px 10px; box-shadow: none; }
       .ph { flex-direction: column; }
       .ph-right { text-align: left; }
@@ -67,11 +73,17 @@
       .doc-meta td { text-align: left; padding-left: 0; padding-right: 10px; }
       .parties, .bottom { grid-template-columns: 1fr; }
       .signs { grid-template-columns: 1fr; gap: 18px; }
-      table.items thead { display: none; }
+      table.items thead, table.items colgroup { display: none; }
       table.items, table.items tbody, table.items tr, table.items td { display: block; width: 100%; }
       table.items tr { border: 1px solid #d6dde7; border-radius: 8px; margin-bottom: 8px; padding: 6px; display: grid; grid-template-columns: 76px 1fr; gap: 4px 8px; }
       table.items td { border: 0; padding: 2px; background: transparent !important; text-align: left !important; }
       table.items td.img { grid-row: span 6; }
+      /* UO-29: on phones the # cell sits in the 76px column, so the name cell landed there too —
+         place the image left, # + details right, and give the item name the full card width */
+      table.items td.img { grid-column: 1; grid-row: 1 / span 2; align-self: start; }
+      table.items td:first-child { grid-column: 2; grid-row: 1; }
+      table.items td:first-child::before { content: "#"; color: #6b7280; font-size: 11px; font-weight: 600; }
+      table.items tr > td:nth-child(3) { grid-column: 1 / -1; }
       table.items td[data-l]::before { content: attr(data-l) ": "; color: #6b7280; font-size: 11px; font-weight: 600; }
     }
     @media print {
@@ -88,13 +100,12 @@
       table.items tbody { display: table-row-group; }
       table.items thead { display: table-header-group; }
       table.items tr { display: table-row; border: 0; padding: 0; margin: 0; }
-      table.items { width: 100% !important; table-layout: auto; }
-      table.items td, table.items th { display: table-cell; width: auto !important; }
-      table.items td.imgcell, table.items td.img { width: 70px !important; }
+      table.items { width: 100% !important; table-layout: fixed; }
+      table.items td, table.items th { display: table-cell; }
       table.items td[data-l]::before { display: none; }
       table.items tr, .signs, .bottom, .parties { page-break-inside: avoid; break-inside: avoid; }
       table.items th, table.totals tr.grand td, .box h3, .baht { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      .thumb { width: 48px; height: 48px; }
+      .thumb { width: 46px; height: 46px; }
       table.items td { padding: 4px; }
       .ph { padding-bottom: 8px; }
       .logo { width: 64px; height: 64px; }
@@ -138,7 +149,11 @@
         <div class="box"><h3>รายละเอียด / DETAILS</h3><div class="in"><div class="kv" id="det"></div></div></div>
       </div>
       <table class="items">
-        <thead><tr><th style="width:34px">#</th><th style="width:78px">รูปสินค้า</th><th>รหัส / รายการสินค้า</th><th style="width:64px">จำนวน</th><th style="width:60px">หน่วย</th><th style="width:96px">ราคา/หน่วย</th><th style="width:84px">ส่วนลด</th><th style="width:104px">รวมเงิน</th></tr></thead>
+        <colgroup>
+          <col style="width:4%" /><col style="width:8%" /><col style="width:42%" /><col style="width:8%" />
+          <col style="width:7%" /><col style="width:11%" /><col style="width:9%" /><col style="width:11%" />
+        </colgroup>
+        <thead><tr><th>#</th><th>รูปสินค้า</th><th>รหัส / รายการสินค้า</th><th>จำนวน</th><th>หน่วย</th><th>ราคา/หน่วย</th><th>ส่วนลด</th><th>รวมเงิน</th></tr></thead>
         <tbody id="items"></tbody>
       </table>
       <div class="bottom">

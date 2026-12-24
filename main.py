@@ -2564,6 +2564,8 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
     if user is None:
         return [flex.login_prompt_card(s.liff_url)]
+    if line_user_id and await _ql_load(user["id"], line_user_id):
+        return await handle_quote_logo_image(message, user, line_user_id, s, line)
     if line_user_id:
         try:
             logi_pending = await db.get_pending_logistics_photo(line_user_id, user["id"])
@@ -2902,6 +2904,13 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     cmd = parse_message(text)
     user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
 
+    logo_waiting = False
+    if user is not None and line_user_id and cmd.kind != "quote_logo":
+        logo_waiting = await _ql_load(user["id"], line_user_id)
+        if logo_waiting:
+            # Any other text ends logo-upload mode; ยกเลิก / cancel gets a dedicated reply below.
+            await _ql_clear(user["id"], line_user_id)
+
     if (user is not None and line_user_id and cmd.kind not in ("search", "empty", "photo_done", "quote_create", "login")
             and await _qw_load(user["id"], line_user_id)):
         # Any other recognised command ends an open quotation draft and runs normally.
@@ -2990,6 +2999,13 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "ar_aging":
         return await ar_line_messages(text, user, line_user_id, s)
+
+    if cmd.kind == "quote_logo":
+        return await quote_logo_start(text, user, line_user_id, s)
+
+    if logo_waiting and cmd.kind == "photo_done" and text.strip().lower() in ("ยกเลิก", "cancel"):
+        await _log(text, user, line_user_id, None, "quote_logo_cancelled")
+        return [flex.text_message("❌ ยกเลิกการเปลี่ยนโลโก้แล้ว โลโก้ใบเสนอราคายังเป็นแบบเดิมครับ")]
 
     if cmd.kind == "quote_create":
         return await quote_wizard_start(cmd.query, text, user, line_user_id, s)
@@ -8727,7 +8743,8 @@ async def quote_line_messages(text: str, user: dict[str, Any], line_user_id: str
     for r in rows:
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     await _log(text, user, line_user_id, None, "quote_view")
-    return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"))]
+    is_admin = user.get("role") == "admin" and bool(user.get("is_active", True))
+    return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"), is_admin=is_admin)]
 
 
 
@@ -10003,6 +10020,150 @@ async def handle_quote_wiz_postback(pact: str, params: dict[str, list[str]], use
     if pact == "qwok":
         return await _qw_create(s, user, line_user_id, st)
     return []
+
+
+
+# ------------------------------------------------------------------ UO-29: change the quotation company logo via LINE chat
+QL_STATE_TYPE = "quote_logo_wait"
+QL_CLEAR_TYPE = "quote_logo_cleared"
+QL_TTL_MINUTES = 30
+QL_MAX_BYTES = 5 * 1024 * 1024
+QUOTE_LOGO_FORBIDDEN = "เปลี่ยนโลโก้ใบเสนอราคาได้เฉพาะผู้ดูแลระบบ (admin) ที่ผูกบัญชี LINE แล้วเท่านั้นครับ"
+
+
+def _quote_logo_admin(user: dict[str, Any] | None) -> bool:
+    return bool(user) and user.get("role") == "admin" and bool(user.get("is_active", True))
+
+
+async def _ql_save(user_id: int, line_user_id: str) -> None:
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, "[quote logo] waiting for image", QL_STATE_TYPE),
+    )
+
+
+async def _ql_clear(user_id: int, line_user_id: str | None) -> None:
+    if not line_user_id:
+        return
+    try:
+        await db.execute(
+            "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+            (user_id, line_user_id, "[quote logo] cleared", QL_CLEAR_TYPE),
+        )
+    except Exception:
+        log.exception("quote logo state clear failed")
+
+
+async def _ql_load(user_id: int, line_user_id: str | None) -> bool:
+    if not line_user_id:
+        return False
+    try:
+        row = await db.fetch_one(
+            """
+            SELECT response_type, user_id, created_at >= NOW() - make_interval(mins => %s) AS fresh
+            FROM chatbot_logs
+            WHERE line_user_id = %s AND response_type IN (%s, %s)
+            ORDER BY id DESC LIMIT 1
+            """,
+            (QL_TTL_MINUTES, line_user_id, QL_STATE_TYPE, QL_CLEAR_TYPE),
+        )
+    except Exception:
+        log.exception("quote logo state lookup failed")
+        return False
+    return bool(row and row["response_type"] == QL_STATE_TYPE and row["fresh"] and row["user_id"] == user_id)
+
+
+async def _ql_clear_competing(user: dict[str, Any], line_user_id: str) -> None:
+    """Drop other pending image modes / an open quotation draft so the next image becomes the logo."""
+    uid = int(user["id"])
+    for getter, clearer in (
+        ("get_pending_photo", "clear_pending_photo"),
+        ("get_pending_ocr", "clear_pending_ocr"),
+        ("get_pending_logistics_photo", "clear_pending_logistics_photo"),
+        ("get_pending_rma_photo", "clear_pending_rma_photo"),
+    ):
+        try:
+            if await getattr(db, getter)(line_user_id, uid):
+                await getattr(db, clearer)(uid, line_user_id)
+        except Exception:
+            log.exception("quote logo: clearing %s failed", getter)
+    try:
+        if await _qw_load(uid, line_user_id):
+            await _qw_clear(uid, line_user_id)
+    except Exception:
+        log.exception("quote logo: clearing quote draft failed")
+
+
+async def quote_logo_start(text: str, user: dict[str, Any], line_user_id: str | None,
+                           s: Settings) -> list[dict[str, Any]]:
+    if not _quote_logo_admin(user):
+        await _log(text, user, line_user_id, None, "quote_logo_forbidden")
+        return [flex.text_message("⛔ " + QUOTE_LOGO_FORBIDDEN)]
+    if not line_user_id:
+        return [flex.text_message("⚠️ กรุณาเปลี่ยนโลโก้ในแชตส่วนตัวกับบอทครับ")]
+    if not s.storage_upload_enabled:
+        await _log(text, user, line_user_id, None, "quote_logo_storage_off")
+        return [flex.text_message("⚠️ " + LINE_STORAGE_NOT_CONFIGURED
+                                  + "\nหรือใส่ลิงก์โลโก้ (https://...) ที่หน้าเว็บ /admin/quote → ข้อมูลบริษัทผู้ขาย")]
+    if s.supabase_url_problem:
+        return [flex.text_message("⚠️ " + s.supabase_url_problem)]
+    await _ql_clear_competing(user, line_user_id)
+    await _ql_save(int(user["id"]), line_user_id)
+    await _log(text, user, line_user_id, None, "quote_logo_start")
+    try:
+        current = (await quotes.get_profile()).get("logo_url") or None
+    except Exception:
+        current = None
+    return [flex.quote_logo_prompt_card(current)]
+
+
+async def handle_quote_logo_image(message: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                                  s: Settings, line: Any) -> list[dict[str, Any]]:
+    uid = int(user["id"])
+    if not _quote_logo_admin(user):
+        await _ql_clear(uid, line_user_id)
+        await _log("[image]", user, line_user_id, None, "quote_logo_forbidden")
+        return [flex.text_message("⛔ " + QUOTE_LOGO_FORBIDDEN)]
+    if not s.storage_upload_enabled:
+        return [flex.text_message("⚠️ " + LINE_STORAGE_NOT_CONFIGURED)]
+    if line is None:
+        return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่อีกครั้ง")]
+    limit = min(QL_MAX_BYTES, s.max_upload_bytes)
+    try:
+        data, _ctype = await line.get_message_content(str(message.get("id") or ""), max_bytes=limit)
+    except LineContentTooLarge:
+        await _log("[image]", user, line_user_id, None, "quote_logo_too_large")
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {limit // (1024 * 1024)} MB กรุณาส่งรูปที่เล็กลง "
+                                  "(โลโก้ยังไม่เปลี่ยน ระบบยังรอรูปโลโก้อยู่)")]
+    except LineApiError:
+        await _log("[image]", user, line_user_id, None, "quote_logo_download_failed")
+        return [flex.text_message("⚠️ ดาวน์โหลดรูปจาก LINE ไม่สำเร็จ กรุณาส่งรูปโลโก้ใหม่อีกครั้ง (โลโก้ยังไม่เปลี่ยน)")]
+    if len(data) > limit:
+        await _log("[image]", user, line_user_id, None, "quote_logo_too_large")
+        return [flex.text_message(f"⚠️ รูปใหญ่เกิน {limit // (1024 * 1024)} MB กรุณาส่งรูปที่เล็กลง "
+                                  "(โลโก้ยังไม่เปลี่ยน ระบบยังรอรูปโลโก้อยู่)")]
+    if storage.detect_image_type(data) is None:
+        await _log("[image]", user, line_user_id, None, "quote_logo_bad_format")
+        return [flex.text_message("⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP กรุณาส่งรูปโลโก้ใหม่ "
+                                  "(โลโก้ยังไม่เปลี่ยน ระบบยังรอรูปโลโก้อยู่) หรือพิมพ์ ยกเลิก")]
+    try:
+        url = await storage.upload_company_logo(s, data)
+    except storage.StorageError as exc:
+        await _log("[image]", user, line_user_id, None, "quote_logo_upload_failed")
+        return [flex.text_message("⚠️ " + exc.message + "\n(โลโก้ยังไม่เปลี่ยน ส่งรูปใหม่ได้เลย หรือพิมพ์ ยกเลิก)")]
+    try:
+        # Only logo_url is passed: save_profile merges into the current company profile.
+        prof = await quotes.save_profile({"logo_url": url}, user)
+    except quotes.QuoteError as exc:
+        await storage.delete_product_image_if_owned(s, url)
+        await _log("[image]", user, line_user_id, None, "quote_logo_save_failed")
+        return [flex.text_message("⚠️ บันทึกโลโก้ไม่สำเร็จ: " + exc.message + " (โลโก้ยังไม่เปลี่ยน)")]
+    except Exception:
+        await storage.delete_product_image_if_owned(s, url)
+        raise
+    await _ql_clear(uid, line_user_id)
+    await _log("[image]", user, line_user_id, None, "quote_logo_updated")
+    return [flex.quote_logo_done_card(prof.get("logo_url") or url, _web_url(s, "/admin/quote"))]
 
 
 app = create_app()

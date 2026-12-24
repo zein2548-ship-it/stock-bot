@@ -250,3 +250,43 @@ async def upload_rma_image(settings: Any, rma_id: str, data: bytes) -> tuple[str
         log.warning("supabase storage rma upload failed: status=%s", resp.status_code)
         raise StorageError(f"อัปโหลดรูปไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
     return public_url_prefix(settings) + enc_path, path
+
+
+# ------------------------------------------------------------------ UO-29: quotation company logo (LINE upload)
+def logo_storage_path(ext: str) -> str:
+    """Object path inside the bucket: logos/company-logo-<timestamp>-<rand8>.<ext>"""
+    ext = ext.lower().lstrip(".")
+    if ext not in ("jpg", "png", "webp"):
+        raise ValueError("unsupported extension")
+    return f"logos/company-logo-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
+
+
+async def upload_company_logo(settings: Any, data: bytes) -> str:
+    """Upload a company logo to the existing bucket under logos/. Returns the public https URL."""
+    detected = detect_image_type(data)
+    if not detected:
+        raise StorageError("ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+    mime, ext = detected
+    path = logo_storage_path(ext)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดโลโก้ไปยัง Supabase Storage ไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage logo upload failed: status=%s", resp.status_code)
+        if resp.status_code in (401, 403):
+            raise StorageError("อัปโหลดโลโก้ไม่สำเร็จ: Supabase ปฏิเสธสิทธิ์ กรุณาตรวจสอบ SUPABASE_SERVICE_ROLE_KEY")
+        if resp.status_code == 404:
+            raise StorageError(f"อัปโหลดโลโก้ไม่สำเร็จ: ไม่พบ bucket '{_bucket(settings)}' ใน Supabase Storage")
+        if resp.status_code == 413:
+            raise StorageError("อัปโหลดโลโก้ไม่สำเร็จ: ไฟล์ใหญ่เกินกว่าที่ Supabase Storage อนุญาต")
+        raise StorageError(f"อัปโหลดโลโก้ไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path

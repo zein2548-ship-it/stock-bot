@@ -128,6 +128,10 @@ def parse_message(text: str | None) -> Command:
     if low in AR_WORDS:
         return Command("ar_aging")
 
+    # UO-29: change the quotation company logo by sending an image in LINE (exact phrases only).
+    if low in QUOTE_LOGO_WORDS:
+        return Command("quote_logo")
+
     # UO-27: create quotation in LINE chat (checked before the plain ใบเสนอราคา summary).
     _u27 = _parse_quote_create(cleaned, low)
     if _u27 is not None:
@@ -764,6 +768,12 @@ def _parse_uo22(cleaned: str, low: str) -> Command | None:
 
 # ------------------------------------------------------------------ UO-23: AR aging
 QUOTE_WORDS = {"ใบเสนอราคา", "เสนอราคา", "quote", "quotes", "quotation", "ใบเสนอราคาล่าสุด"}
+
+# ------------------------------------------------------------------ UO-29: quotation company logo via LINE chat
+QUOTE_LOGO_WORDS = {"เปลี่ยนโลโก้", "ตั้งโลโก้", "อัปโหลดโลโก้", "อัพโหลดโลโก้", "แก้ไขโลโก้", "โลโก้ใบเสนอราคา",
+                   "เปลี่ยนโลโก้ใบเสนอราคา", "ตั้งโลโก้ใบเสนอราคา",
+                   "upload logo", "set logo", "change logo", "logo"}
+
 
 # ------------------------------------------------------------------ UO-27: create quotation in LINE chat
 QUOTE_CREATE_PREFIXES = ("สร้างใบเสนอราคา", "ออกใบเสนอราคา", "ทำใบเสนอราคา",

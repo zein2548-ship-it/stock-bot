@@ -1830,6 +1830,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
     {"title": "7️⃣ ใบเสนอราคา (มีรูปสินค้า)", "lines": [
         "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  หรือ  เสนอราคา  หรือ  quote  (admin และฝ่ายขาย)",
         "➕ สร้างในแชต LINE: พิมพ์  สร้างใบเสนอราคา  (หรือ  ออกใบเสนอราคา / new quote) แล้วทำตามขั้นตอน: ลูกค้า → เพิ่มสินค้า → ออกใบเสนอราคา",
+        "🖼️ เปลี่ยนโลโก้บริษัท: พิมพ์  เปลี่ยนโลโก้  (หรือ  อัปโหลดโลโก้ / logo) แล้วส่งรูปโลโก้ตามมา (admin เท่านั้น)",
         "แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
         "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
         "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
@@ -2150,7 +2151,8 @@ def ar_aging_card(summary: dict[str, Any], invoices: list[dict[str, Any]], web_u
 
 
 # ------------------------------------------------------------------ UO-24: quotation summary card
-def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_url: str | None) -> dict[str, Any]:
+def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_url: str | None,
+                       is_admin: bool = False) -> dict[str, Any]:
     total = sum(int(v or 0) for v in counts.values())
     body: list[dict[str, Any]] = [
         _txt("📄 ใบเสนอราคา", weight="bold", size="lg", color=BRAND),
@@ -2193,10 +2195,58 @@ def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_u
     if web_url and web_url.startswith("https://"):
         footer.append({"type": "button", "style": "secondary", "height": "sm",
                        "action": {"type": "uri", "label": "📄 เปิดหน้าใบเสนอราคา", "uri": web_url}})
+    if is_admin:
+        footer.append({"type": "button", "style": "secondary", "height": "sm",
+                       "action": {"type": "message", "label": "🖼️ เปลี่ยนโลโก้", "text": "เปลี่ยนโลโก้"}})
     footer.append({"type": "button", "style": "secondary", "height": "sm",
                    "action": {"type": "message", "label": "☰ เมนู", "text": "เมนู"}})
     bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     return _flex(f"📄 ใบเสนอราคา {total} ฉบับ", bubble)
+
+
+def quote_logo_prompt_card(current_logo: str | None = None) -> dict[str, Any]:
+    """UO-29: ask the admin to send the new company logo image."""
+    body: list[dict[str, Any]] = [
+        _txt("🖼️ เปลี่ยนโลโก้ใบเสนอราคา", weight="bold", size="lg", color=BRAND),
+        _txt("ส่งรูปโลโก้บริษัทมาในแชตได้เลยครับ (แนะนำ .png หรือ .jpg สัดส่วนสี่เหลี่ยมจัตุรัส) — พิมพ์ ยกเลิก เพื่อยกเลิก",
+             size="sm", color=DARK, margin="md", wrap=True),
+        _txt("รองรับ JPEG, PNG, WebP ขนาดไม่เกิน 5 MB · ระบบรอรูป 30 นาที", size="xxs", color=MUTED, margin="sm", wrap=True),
+    ]
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    cur = safe_https(current_logo)
+    if cur:
+        bubble["hero"] = {"type": "image", "url": cur, "size": "full", "aspectRatio": "2:1", "aspectMode": "fit",
+                          "backgroundColor": "#FFFFFF"}
+        body.append(_txt("ด้านบนคือโลโก้ปัจจุบัน", size="xxs", color=MUTED, margin="xs"))
+    bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": [
+        {"type": "button", "style": "secondary", "height": "sm",
+         "action": {"type": "message", "label": "❌ ยกเลิก", "text": "ยกเลิก"}},
+    ]}
+    return _flex("🖼️ ส่งรูปโลโก้บริษัทมาในแชตได้เลยครับ", bubble)
+
+
+def quote_logo_done_card(logo_url: str, web_url: str | None) -> dict[str, Any]:
+    """UO-29: confirmation after the quotation logo was updated."""
+    body: list[dict[str, Any]] = [
+        _txt("✅ อัปเดตโลโก้ใบเสนอราคาแล้ว", weight="bold", size="lg", color=BRAND, wrap=True),
+        _txt("โลโก้ใหม่จะแสดงอัตโนมัติบนหน้า /admin/quote และลิงก์ลูกค้า /quote/... (ทั้งใบเดิมและใบใหม่)",
+             size="sm", color=DARK, margin="md", wrap=True),
+    ]
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    hero = safe_https(logo_url)
+    if hero:
+        bubble["hero"] = {"type": "image", "url": hero, "size": "full", "aspectRatio": "2:1", "aspectMode": "fit",
+                          "backgroundColor": "#FFFFFF"}
+    footer: list[dict[str, Any]] = []
+    if web_url and web_url.startswith("https://"):
+        footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                       "action": {"type": "uri", "label": "📄 เปิดหน้าใบเสนอราคา", "uri": web_url}})
+    footer.append({"type": "button", "style": "secondary", "height": "sm",
+                   "action": {"type": "message", "label": "📑 ใบเสนอราคา", "text": "ใบเสนอราคา"}})
+    bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex("✅ อัปเดตโลโก้ใบเสนอราคาแล้ว", bubble)
 
 
 # ------------------------------------------------------------------ UO-26: Personal Expense & Special Menu Flex cards

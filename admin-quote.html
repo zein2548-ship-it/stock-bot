@@ -163,8 +163,32 @@
     .sign .dt { color: #6b7280; margin-top: 4px; }
     .foot-note { margin-top: 14px; text-align: center; color: #9ca3af; font-size: 11px; }
 
+    /* UO-28: wider working paper on desktop screens (print stays A4) */
+    @media screen and (min-width: 761px) {
+      .paper { max-width: 1080px; padding: 20px 22px; }
+    }
+    /* UO-28: fixed column proportions so รหัส / รายการสินค้า gets the largest share */
+    table.items { table-layout: fixed; }
+    table.items th, table.items td { overflow-wrap: anywhere; word-break: break-word; }
+    table.items input, table.items select, table.items textarea { min-width: 0; max-width: 100%; box-sizing: border-box; }
+    table.items .it-edit input, table.items .it-edit textarea { width: 100%; }
+    table.items td.line-total { white-space: nowrap; overflow-wrap: normal; word-break: normal; }
+    .imgcell .thumb { width: 56px; height: 56px; }
+    .disc { gap: 3px; }
+    .disc input { flex: 1 1 auto; width: auto; }
+    .disc select { width: 50px; padding-left: 3px; padding-right: 2px; }
+    .items-wrap { width: 100%; }
+    table.items input[type=number] { -moz-appearance: textfield; appearance: textfield; }
+    table.items input[type=number]::-webkit-outer-spin-button, table.items input[type=number]::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+    @media screen and (min-width: 761px) and (max-width: 1000px) {
+      table.items th, table.items td { padding-left: 3px; padding-right: 3px; }
+      table.items input, table.items select { padding-left: 3px; padding-right: 3px; }
+      .disc { flex-direction: column; }
+      .disc select { width: 100%; }
+    }
+
     /* mobile: stack item rows as cards */
-    @media (max-width: 760px) {
+    @media screen and (max-width: 760px) {
       .sumcards { grid-template-columns: repeat(3, 1fr); }
       .paper { padding: 14px 10px; }
       .ph { flex-direction: column; }
@@ -174,6 +198,7 @@
       .parties, .bottom { grid-template-columns: 1fr; }
       .signs { grid-template-columns: 1fr; gap: 18px; }
       table.items, table.items tbody, table.items tr, table.items td { display: block; width: 100%; }
+      table.items colgroup { display: none; }
       table.items thead { display: none; }
       table.items tr { border: 1px solid #d6dde7; border-radius: 8px; margin-bottom: 8px; padding: 6px; background: #fff; }
       table.items td { border: 0; padding: 4px 2px; }
@@ -181,7 +206,7 @@
       table.items td[data-l]::before { content: attr(data-l); display: block; color: #6b7280; font-size: 11px; font-weight: 600; }
       .m-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
     }
-    @media (max-width: 420px) { .grid2, .grid3, .fgrid { grid-template-columns: 1fr; } }
+    @media screen and (max-width: 420px) { .grid2, .grid3, .fgrid { grid-template-columns: 1fr; } }
 
     @media print {
       @page { size: A4 portrait; margin: 12mm; }
@@ -196,13 +221,16 @@
       table.items tbody { display: table-row-group; }
       table.items thead { display: table-header-group; }
       table.items tr { display: table-row; border: 0; padding: 0; margin: 0; }
-      table.items { width: 100% !important; table-layout: auto; }
-      table.items td, table.items th { display: table-cell; width: auto !important; }
-      table.items td.imgcell, table.items td.img { width: 70px !important; }
+      table.items { width: 100% !important; table-layout: fixed; }
+      table.items td, table.items th { display: table-cell; }
+      table.items col.col-ctl, table.items th.rowctl-h, table.items td.rowctl-cell { display: none !important; }
+      table.items col.col-ctl { width: 0 !important; }
+      table.items th.rowctl-h, table.items td.rowctl-cell { width: 0 !important; padding: 0 !important; border: 0 !important; }
+      table.items td.line-total { font-size: 11px; }
       table.items td[data-l]::before { display: none; }
       table.items tr, .signs, .bottom, .parties { page-break-inside: avoid; break-inside: avoid; }
       table.items th, table.totals tr.grand td, .box h3, .baht { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
-      .imgcell .thumb { width: 48px; height: 48px; }
+      .imgcell .thumb { width: 46px; height: 46px; }
       table.items td { padding: 4px; }
       .ph { padding-bottom: 8px; }
       .logo { width: 64px; height: 64px; }
@@ -390,14 +418,21 @@
             <div id="prodResults" class="results"></div>
           </div>
 
+          <div class="items-wrap">
           <table class="items" id="itemsTable">
+            <colgroup>
+              <col class="col-no" style="width:3.5%" /><col class="col-img" style="width:7.5%" /><col class="col-desc" style="width:39%" />
+              <col class="col-qty" style="width:7.5%" /><col class="col-unit" style="width:6.5%" /><col class="col-price" style="width:10.5%" />
+              <col class="col-disc" style="width:13%" /><col class="col-total" style="width:9.5%" /><col class="col-ctl" style="width:3%" />
+            </colgroup>
             <thead><tr>
-              <th style="width:34px">#</th><th style="width:78px">รูปสินค้า</th><th>รหัส / รายการสินค้า</th>
-              <th style="width:70px">จำนวน</th><th style="width:64px">หน่วย</th><th style="width:96px">ราคา/หน่วย</th>
-              <th style="width:118px">ส่วนลด</th><th style="width:104px">รวมเงิน</th><th class="rowctl-h" style="width:36px"></th>
+              <th>#</th><th>รูปสินค้า</th><th>รหัส / รายการสินค้า</th>
+              <th>จำนวน</th><th>หน่วย</th><th>ราคา/หน่วย</th>
+              <th>ส่วนลด</th><th>รวมเงิน</th><th class="rowctl-h"></th>
             </tr></thead>
             <tbody id="itemsBody"></tbody>
           </table>
+          </div>
           <div id="itemsEmpty" class="hint" style="text-align:center;margin-top:6px">ยังไม่มีรายการ — ค้นหาสินค้าด้านบน หรือเพิ่มรายการเอง</div>
 
           <div class="bottom">
@@ -756,7 +791,7 @@
         ds.addEventListener("change", function () { it.discount_type = ds.value; state.dirty = true; recalc(); });
         dw.appendChild(di); dw.appendChild(ds); tdDis.appendChild(dw); tr.appendChild(tdDis);
         var tdT = el("td", "r line-total"); tdT.setAttribute("data-l", "รวมเงิน"); tdT.style.fontWeight = "700"; tr.appendChild(tdT);
-        var tdC = el("td", "c");
+        var tdC = el("td", "c rowctl-cell");
         var rc = el("div", "rowctl");
         var up = el("button", "", "▲"); up.type = "button"; up.title = "เลื่อนขึ้น"; up.disabled = idx === 0;
         up.addEventListener("click", function () { move(idx, -1); });
