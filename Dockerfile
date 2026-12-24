@@ -12,7 +12,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 
 RUN mkdir -p app/static scripts sql && touch scripts/__init__.py
 COPY __init__.py config.py db.py flex.py line_client.py main.py parser.py security.py storage.py ./app/
-COPY liff-login.html admin-users.html admin-stock.html admin-products.html admin-audit.html ./app/static/
+COPY liff-login.html liff-scan.html admin-users.html admin-stock.html admin-products.html admin-audit.html ./app/static/
 COPY create_user.py ./scripts/
 COPY 001_schema.sql 002_seed_demo.sql ./sql/
 

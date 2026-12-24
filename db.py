@@ -86,9 +86,11 @@ LEFT JOIN LATERAL (
 async def find_product_exact(query: str) -> dict[str, Any] | None:
     """Exact match on SKU (case-insensitive) or barcode."""
     q = query.strip()
+    # UO-17: an exact barcode match wins over an exact SKU match
     return await fetch_one(
-        _PRODUCT_SELECT + " WHERE p.is_active AND (upper(p.sku) = upper(%s) OR p.barcode = %s) LIMIT 1",
-        (q, q),
+        _PRODUCT_SELECT + " WHERE p.is_active AND (upper(p.sku) = upper(%s) OR p.barcode = %s) "
+        "ORDER BY (p.barcode = %s) DESC NULLS LAST, p.id LIMIT 1",
+        (q, q, q),
     )
 
 
@@ -2421,3 +2423,28 @@ async def get_transfer_confirm(log_id: int) -> dict[str, Any] | None:
 async def mark_transfer_confirm(log_id: int, response_type: str) -> None:
     await execute("UPDATE chatbot_logs SET response_type = %s WHERE id = %s AND response_type = 'xfer_confirm'",
                   (response_type, int(log_id)))
+
+
+# ------------------------------------------------------------------ UO-17: LIFF barcode / QR scanner lookup
+async def find_product_for_scan(code: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Active product by exact barcode first, then case-insensitive exact SKU. Returns (product, matched_by)."""
+    q = (code or "").strip()
+    if not q:
+        return None, None
+    row = await fetch_one(_PRODUCT_SELECT + " WHERE p.is_active AND p.barcode = %s ORDER BY p.id LIMIT 1", (q,))
+    if row:
+        return row, "barcode"
+    row = await fetch_one(_PRODUCT_SELECT + " WHERE p.is_active AND upper(p.sku) = upper(%s) LIMIT 1", (q,))
+    if row:
+        return row, "sku"
+    return None, None
+
+
+async def scan_user_warehouse_flags(user_id: int) -> dict[str, dict[str, bool]]:
+    rows = await fetch_all(
+        "SELECT w.code, uw.can_deduct, uw.can_receive, uw.can_transfer FROM user_warehouses uw "
+        "JOIN warehouses w ON w.id = uw.warehouse_id WHERE uw.user_id = %s",
+        (int(user_id),),
+    )
+    return {r["code"]: {"can_receive": bool(r["can_receive"]), "can_deduct": bool(r["can_deduct"]),
+                        "can_transfer": bool(r["can_transfer"])} for r in rows}

@@ -833,6 +833,7 @@ def menu_card(
     can_lines: list[str],
     cannot_lines: list[str],
     buttons: list[tuple[str, str]],
+    uri_buttons: list[tuple[str, str]] | None = None,
 ) -> dict[str, Any]:
     role = user.get("role") or "viewer"
     role_label = {"admin": "admin", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูอย่างเดียว"}.get(role, role)
@@ -855,15 +856,18 @@ def menu_card(
     body += [_txt("• " + line, size="xs", margin="xs") for line in cannot_lines]
     bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
                               "body": {"type": "box", "layout": "vertical", "contents": body}}
-    if buttons:
-        bubble["footer"] = {
-            "type": "box", "layout": "vertical", "spacing": "sm",
-            "contents": [
-                {"type": "button", "style": "secondary", "height": "sm",
-                 "action": {"type": "message", "label": label[:20], "text": text}}
-                for label, text in buttons
-            ],
-        }
+    footer: list[dict[str, Any]] = []
+    for label, uri in uri_buttons or []:
+        if uri and str(uri).startswith("https://"):
+            footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                           "action": {"type": "uri", "label": label[:20], "uri": str(uri)}})
+    footer += [
+        {"type": "button", "style": "secondary", "height": "sm",
+         "action": {"type": "message", "label": label[:20], "text": text}}
+        for label, text in buttons
+    ]
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     return _flex(f"เมนูคำสั่งและสิทธิ์ของ {name}", bubble)
 
 

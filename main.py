@@ -83,6 +83,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.settings = s
         await db.open_pool(s.database_url, s.db_pool_min, s.db_pool_max)
         app.state.line = LineClient(s.line_channel_access_token)
+        _LINE_CLIENT["settings"] = s
         try:
             yield
         finally:
@@ -800,6 +801,224 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              "actors": facets_actors, "actions": AUDIT_ACTION_LABELS,
                              "timezone": "Asia/Bangkok (UTC+7)"},
                             headers={"Cache-Control": "no-store"})
+
+
+    # ---------------------------------------------------------- UO-17: mobile LIFF barcode / QR scanner
+    async def _scan_identity(request: Request, authorization: str | None) -> tuple[dict[str, Any] | None, str | None]:
+        """Resolve the caller: verified LIFF ID token (Bearer) first, else the web admin session cookie.
+        Returns (user, auth_mode) or (None, None)."""
+        s: Settings = request.app.state.settings
+        if authorization:
+            id_token = authorization[7:].strip() if authorization.lower().startswith("bearer ") else ""
+            claims = None
+            if id_token and len(id_token) <= 4096:
+                line: LineClient = request.app.state.line
+                claims = await line.verify_id_token(id_token, s.effective_liff_channel_id)
+            user = await db.get_user_by_line_id(str(claims["sub"])) if claims else None
+            if user is not None and user.get("is_active"):
+                return dict(user), "liff"
+            # LIFF token not linked to an active user: fall back to a web admin cookie if present
+        token = request.cookies.get(ADMIN_COOKIE)
+        if token and len(token) <= 256:
+            user = await db.get_web_session_user(hash_token(token))
+            if user is not None:
+                return dict(user), "cookie"
+        return None, None
+
+    async def require_scan_user(request: Request, authorization: str | None) -> tuple[dict[str, Any], str]:
+        user, mode = await _scan_identity(request, authorization)
+        if user is None or mode is None:
+            raise _admin_error(401, "กรุณาเข้าสู่ระบบก่อนใช้งานหน้าสแกน (ผ่าน LINE หรือหน้าเว็บแอดมิน)")
+        return user, mode
+
+    async def _scan_permissions(user: dict[str, Any]) -> dict[str, Any]:
+        role = user.get("role")
+        perms = await _product_perms(user)
+        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role == "warehouse" else {}
+        warehouses = []
+        for w in await db.list_warehouses():
+            if role == "admin":
+                f = {"can_receive": True, "can_deduct": True, "can_transfer": True}
+            elif role == "warehouse":
+                wf = flags.get(w["code"], {})
+                f = {"can_receive": bool(wf.get("can_receive")), "can_deduct": bool(wf.get("can_deduct")),
+                     "can_transfer": bool(wf.get("can_deduct") or wf.get("can_transfer"))}
+            else:
+                f = {"can_receive": False, "can_deduct": False, "can_transfer": False}
+            warehouses.append({"code": w["code"], "name": w["name"], **f})
+        stock_role = role in ("admin", "warehouse")
+        return {
+            "canReceive": stock_role and any(w["can_receive"] for w in warehouses),
+            "canDeduct": stock_role and any(w["can_deduct"] for w in warehouses),
+            "canAdjust": role == "admin",
+            "canTransfer": stock_role and any(w["can_transfer"] for w in warehouses),
+            "canEditProducts": bool(perms["can_edit_products"]),
+            "canDeleteProducts": bool(perms["can_delete_products"]),
+            "warehouses": warehouses,
+        }
+
+    def _scan_html(request: Request) -> HTMLResponse:
+        s: Settings = request.app.state.settings
+        html = (STATIC_DIR / "liff-scan.html").read_text(encoding="utf-8")
+        injected = json.dumps(s.liff_id or "").replace("</", "<\\/")
+        html = html.replace('"__LIFF_ID__"', injected)
+        return HTMLResponse(html, headers=LIFF_SCAN_PAGE_HEADERS)
+
+    @app.get("/liff/scan", response_class=HTMLResponse)
+    async def liff_scan_page(request: Request) -> HTMLResponse:
+        return _scan_html(request)
+
+    @app.get("/liff/login/scan", response_class=HTMLResponse)
+    async def liff_scan_page_under_login(request: Request) -> HTMLResponse:
+        # LIFF additional-path form: endpoint URL is /liff/login, so liff.line.me/<id>/scan lands here
+        return _scan_html(request)
+
+    @app.get("/api/liff/config")
+    async def liff_public_config(request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        return JSONResponse({"liffId": s.liff_id or "", "publicBaseUrl": s.public_base_url or "",
+                             "loginUrl": "/liff/login", "adminLoginUrl": "/admin/products"},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/scan/me")
+    async def scan_me(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        p = await _scan_permissions(user)
+        return JSONResponse({"ok": True, "authMode": mode,
+                             "user": {"id": user["id"], "username": user["username"],
+                                      "fullName": user.get("full_name"), "role": user["role"],
+                                      "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"])},
+                             "permissions": {k: v for k, v in p.items() if k != "warehouses"},
+                             "warehouses": p["warehouses"]}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/scan/lookup")
+    async def scan_lookup(request: Request, code: str | None = None,
+                          authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        q = (code or "").strip()
+        if not q:
+            raise _admin_error(400, "กรุณาระบุบาร์โค้ดหรือรหัสสินค้า (SKU)")
+        if len(q) > 128 or any(ord(ch) < 32 for ch in q):
+            raise _admin_error(400, "รหัสที่สแกนไม่ถูกต้อง")
+        p = await _scan_permissions(user)
+        product, matched_by = await db.find_product_for_scan(q)
+        if product is None:
+            return JSONResponse({"ok": False, "found": False, "code": q,
+                                 "detail": f"ไม่พบสินค้าที่ตรงกับ \"{q}\" (ค้นจากบาร์โค้ดและ SKU ของสินค้าที่ใช้งานอยู่)",
+                                 "canEditProducts": p["canEditProducts"]},
+                                status_code=404, headers={"Cache-Control": "no-store"})
+        pid = int(product["id"])
+        stock = await db.get_stock_by_warehouse(pid)
+        totals = await db.product_stock_totals(pid) or {}
+        total_available = int(totals.get("total_available") or 0)
+        total_on_hand = sum(int(r["on_hand_qty"]) for r in stock)
+        total_reserved = sum(int(r["reserved_qty"]) for r in stock)
+        min_level = int(product.get("min_stock_level") or 0)
+        image = flex.product_image(product)
+        price = product.get("sale_price")
+        body = {
+            "ok": True, "found": True, "code": q, "matchedBy": matched_by, "authMode": mode,
+            "product": {
+                "id": pid, "sku": product["sku"], "name": product["name"], "barcode": product.get("barcode"),
+                "brand": product.get("brand"), "unit": product.get("unit") or "ชิ้น",
+                "price": float(price) if price is not None else None,
+                "min_stock_level": min_level, "image_url": image,
+                "total_on_hand": total_on_hand, "total_reserved": total_reserved,
+                "total_available": total_available,
+                "low_stock": bool(min_level > 0 and total_available <= min_level),
+                "warehouses": [{"code": r["code"], "name": r["name"], "on_hand_qty": int(r["on_hand_qty"]),
+                                "reserved_qty": int(r["reserved_qty"]), "available_qty": int(r["available_qty"])}
+                               for r in stock],
+            },
+            "permissions": {k: v for k, v in p.items() if k != "warehouses"},
+            "warehouses": p["warehouses"],
+            "suggestedRef": {"receive": _scan_ref("IN"), "deduct": _scan_ref("OUT"), "transfer": _scan_ref("TR")},
+            "user": {"username": user["username"], "role": user["role"]},
+        }
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    async def _scan_mutation_user(request: Request, authorization: str | None) -> dict[str, Any]:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "cookie":
+            _check_admin_csrf(request)
+        return user
+
+    def _scan_fail(result: dict[str, Any], default: str) -> HTTPException:
+        msg = str(result.get("message") or default)
+        if result.get("forbidden") or "ไม่มีสิทธิ์" in msg or "เฉพาะผู้ดูแล" in msg:
+            status = 403
+        elif "ไม่พอ" in msg or "กำลังถูกประมวลผล" in msg:
+            status = 409
+        else:
+            status = 400
+        return _admin_error(status, msg)
+
+    def _scan_sku(v: Any) -> str:
+        sku = str(v or "").strip()
+        if not sku or len(sku) > 64:
+            raise _admin_error(400, "กรุณาระบุรหัสสินค้า (SKU)")
+        return sku
+
+    @app.post("/api/scan/stock/receive")
+    async def scan_stock_receive(payload: ScanReceiveRequest, request: Request,
+                                 authorization: str | None = Header(default=None)) -> JSONResponse:
+        me = await _scan_mutation_user(request, authorization)
+        sku, wh = _validate_sku_wh(_scan_sku(payload.sku), payload.warehouse_code)
+        qty = _validate_int(payload.qty, "จำนวนรับเข้า", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("scan-" + new_idempotency_key())
+        result = await db.receive_stock(int(me["id"]), sku, wh, qty, ref_no, note, key)
+        if not result.get("success"):
+            raise _scan_fail(result, "รับเข้าไม่สำเร็จ")
+        resp = _stock_result_response(result, key)
+        resp = await _with_low_stock(resp, result, sku, push=False)
+        return await _scan_attach_product(resp, sku)
+
+    @app.post("/api/scan/stock/deduct")
+    async def scan_stock_deduct(payload: ScanReceiveRequest, request: Request,
+                                authorization: str | None = Header(default=None)) -> JSONResponse:
+        me = await _scan_mutation_user(request, authorization)
+        sku, wh = _validate_sku_wh(_scan_sku(payload.sku), payload.warehouse_code)
+        qty = _validate_int(payload.qty, "จำนวนเบิกออก", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("scan-" + new_idempotency_key())
+        result = await db.deduct_stock(int(me["id"]), sku, wh, qty, ref_no, note, key)
+        if not result.get("success"):
+            raise _scan_fail(result, "เบิกออกไม่สำเร็จ")
+        body = {"ok": True, "message": result.get("message") or "เบิกสินค้าออกเรียบร้อย", "sku": sku,
+                "warehouse_code": wh, "ref_no": ref_no, "qty": qty,
+                "on_hand_after": result.get("on_hand_after"), "available_after": result.get("available_after"),
+                "already_done": bool(result.get("already_done")), "idempotency_key": key}
+        alerts = await low_stock_after_change(None, sku, push=not result.get("already_done"))
+        body["lowStockAlerts"] = [_alert_public(a) for a in alerts]
+        return await _scan_attach_product(JSONResponse(body, headers={"Cache-Control": "no-store"}), sku)
+
+    @app.post("/api/scan/stock/transfer")
+    async def scan_stock_transfer(payload: ScanTransferRequest, request: Request,
+                                  authorization: str | None = Header(default=None)) -> JSONResponse:
+        me = await _scan_mutation_user(request, authorization)
+        sku = _scan_sku(payload.sku)
+        src = str(payload.from_warehouse_code or "").strip()
+        dst = str(payload.to_warehouse_code or "").strip()
+        if not src or not dst or len(src) > 32 or len(dst) > 32:
+            raise _admin_error(400, "กรุณาระบุคลังต้นทางและคลังปลายทาง")
+        qty = _validate_int(payload.qty, "จำนวนโอนย้าย", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("scan-" + new_idempotency_key())
+        result = await db.transfer_stock(int(me["id"]), sku, src, dst, qty, ref_no, note, key, source="scan")
+        if not result.get("success"):
+            raise _scan_fail(result, "โอนย้ายไม่สำเร็จ")
+        alerts = await low_stock_after_change(result.get("product_id"), sku, push=not result.get("already_done"))
+        body = {"ok": True, "idempotency_key": key, "lowStockAlerts": [_alert_public(a) for a in alerts]}
+        for k in ("message", "sku", "qty", "ref_no", "from_code", "from_name", "to_code", "to_name", "from_before",
+                  "from_after", "to_before", "to_after", "from_available_after", "to_available_after",
+                  "movement_out_id", "movement_in_id"):
+            body[k] = result.get(k)
+        body["already_done"] = bool(result.get("already_done"))
+        return await _scan_attach_product(JSONResponse(body, headers={"Cache-Control": "no-store"}), sku)
 
 
     return app
@@ -2143,7 +2362,6 @@ class AdminImageUploadRequest(BaseModel):
     is_primary: bool = False
 
 
-app = create_app()
 
 # ------------------------------------------------------------------ LINE UX: photos carousel / movement report / menu card
 REPORT_DENIED_MSG = "รายงานเข้า-ออกดูได้เฉพาะผู้ดูแลระบบ (admin) และพนักงานคลังเท่านั้นครับ"
@@ -2430,7 +2648,11 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     if role == "admin" or (role == "warehouse" and assigned):
         buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
     buttons.append(("☰ เมนูนี้", "เมนู"))
-    return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons)]
+    can.append("สแกนบาร์โค้ด/QR ด้วยกล้องมือถือ: กดปุ่ม  📷 สแกนบาร์โค้ด/QR  ด้านล่าง")
+    scan_url = _scan_page_url()
+    uri_buttons = [("📷 สแกนบาร์โค้ด/QR", scan_url)] if scan_url else []
+    return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons,
+                           uri_buttons=uri_buttons)]
 
 
 # ------------------------------------------------------------------ LINE: delete photo button + confirmation
@@ -3632,3 +3854,91 @@ async def _with_low_stock(resp: JSONResponse, result: dict[str, Any], sku: str, 
     except Exception:
         log.exception("attach low stock alerts failed")
         return resp
+
+
+# ------------------------------------------------------------------ UO-17: scanner helpers
+LIFF_SCAN_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(self)",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://static.line-scdn.net https://unpkg.com; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' https: data: blob:; media-src 'self' blob: mediastream:; "
+        "connect-src 'self' https://api.line.me https://*.line.me https://*.line-scdn.net https://unpkg.com; "
+        "worker-src 'self' blob:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+    ),
+}
+
+
+def _scan_ref(prefix: str) -> str:
+    from datetime import datetime, timedelta, timezone
+
+    now = datetime.now(timezone(timedelta(hours=7)))
+    return f"SCAN-{prefix}-" + now.strftime("%y%m%d-%H%M%S") + "-" + new_idempotency_key()[:4].upper()
+
+
+async def _scan_attach_product(resp: JSONResponse, sku: str) -> JSONResponse:
+    """Add fresh per-warehouse balances to a successful scan mutation response (never fails the request)."""
+    try:
+        body = json.loads(resp.body)
+        product = await db.get_product_by_sku(sku)
+        if product:
+            stock = await db.get_stock_by_warehouse(int(product["id"]))
+            totals = await db.product_stock_totals(int(product["id"])) or {}
+            total_available = int(totals.get("total_available") or 0)
+            min_level = int(product.get("min_stock_level") or 0)
+            body["stock"] = {
+                "total_on_hand": sum(int(r["on_hand_qty"]) for r in stock),
+                "total_reserved": sum(int(r["reserved_qty"]) for r in stock),
+                "total_available": total_available,
+                "min_stock_level": min_level,
+                "low_stock": bool(min_level > 0 and total_available <= min_level),
+                "warehouses": [{"code": r["code"], "name": r["name"], "on_hand_qty": int(r["on_hand_qty"]),
+                                "reserved_qty": int(r["reserved_qty"]), "available_qty": int(r["available_qty"])}
+                               for r in stock],
+            }
+        return JSONResponse(body, status_code=resp.status_code, headers={"Cache-Control": "no-store"})
+    except Exception:
+        log.exception("attach scan stock failed")
+        return resp
+
+
+class ScanReceiveRequest(BaseModel):
+    sku: str = Field(min_length=1, max_length=64)
+    warehouse_code: str = Field(min_length=1, max_length=32)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=2000)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+class ScanTransferRequest(BaseModel):
+    sku: str = Field(min_length=1, max_length=64)
+    from_warehouse_code: str = Field(min_length=1, max_length=32)
+    to_warehouse_code: str = Field(min_length=1, max_length=32)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=200)
+    note: str | None = Field(default=None, max_length=2000)
+    idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+def _scan_page_url() -> str | None:
+    """LIFF URL of the scanner page. The LIFF endpoint URL is <base>/liff/login, so the additional
+    path '/scan' resolves to /liff/login/scan (also served). Falls back to the public base URL."""
+    s = _LINE_CLIENT.get("settings")
+    if s is None:
+        try:
+            s = get_settings()
+        except Exception:
+            return None
+    if getattr(s, "liff_id", ""):
+        return f"https://liff.line.me/{s.liff_id}/scan"
+    base = (getattr(s, "public_base_url", "") or "").rstrip("/")
+    return f"{base}/liff/scan" if base.startswith("https://") else None
+
+
+# UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined
+app = create_app()
