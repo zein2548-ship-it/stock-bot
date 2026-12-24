@@ -155,6 +155,9 @@ def parse_message(text: str | None) -> Command:
     _u33 = _parse_uo33(cleaned, low)
     if _u33 is not None:
         return _u33
+    _u34 = _parse_uo34(cleaned, low)
+    if _u34 is not None:
+        return _u34
 
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
@@ -1076,3 +1079,49 @@ def _parse_uo33(cleaned: str, low: str) -> Command | None:
             sub = tail[len(w):].strip()[:100]
             return Command("product_category_report", query=("low|" + sub) if sub else "low")
     return Command("product_category_report", query="cat|" + tail[:100])
+
+
+# ================================================================== UO-34: PromptPay QR (locked amount)
+PROMPTPAY_SETUP_PREFIXES = (
+    "ตั้งค่าพร้อมเพย์",
+    "ตั้งพร้อมเพย์",
+    "เปลี่ยนพร้อมเพย์",
+    "พร้อมเพย์ตั้งค่า",
+    "promptpay setup",
+    "promptpay config",
+)
+PROMPTPAY_QR_PREFIXES = (
+    "qr พร้อมเพย์",
+    "qrพร้อมเพย์",
+    "สร้าง qr พร้อมเพย์",
+    "สร้างqrพร้อมเพย์",
+    "สร้าง qr",
+    "สร้างqr",
+    "พร้อมเพย์",
+    "promptpay",
+)
+_PP_NUMERIC_START_RE = re.compile(r"^(?:\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})(?:\s*(?:บาท|฿|thb))?(?:\s+.*)?$", re.IGNORECASE)
+
+
+def _parse_uo34(cleaned: str, low: str) -> Command | None:
+    compact = re.sub(r"\s+", " ", low).strip()
+    if compact in ("ปิดพร้อมเพย์", "ปิดใช้งานพร้อมเพย์"):
+        return Command("promptpay_setup", query="off")
+    if compact in ("เปิดพร้อมเพย์", "เปิดใช้งานพร้อมเพย์"):
+        return Command("promptpay_setup", query="on")
+
+    rest = _match_doc_prefix(cleaned, low, PROMPTPAY_SETUP_PREFIXES)
+    if rest is not None:
+        return Command("promptpay_setup", query=rest.strip()[:200])
+
+    rest = _match_doc_prefix(cleaned, low, PROMPTPAY_QR_PREFIXES)
+    if rest is not None:
+        return Command("promptpay_qr", query=rest.strip()[:200])
+
+    # Bare "qr <amount> [note]": ONLY match when followed by a numeric amount so "qr SKU-101" is never hijacked
+    if low.startswith("qr "):
+        tail = cleaned[3:].strip()
+        if tail and _PP_NUMERIC_START_RE.match(tail):
+            return Command("promptpay_qr", query=tail[:200])
+
+    return None

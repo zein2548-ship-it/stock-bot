@@ -118,6 +118,17 @@
       .parties { margin-top: 8px; }
       .sign .line { height: 34px; }
     }
+    .pp-box { margin-top: 14px; border: 1.5px solid #003d6a; border-radius: 10px; padding: 12px 14px; display: flex; gap: 16px; align-items: center; background: #f8fbff; break-inside: avoid; }
+    .pp-qr { width: 132px; height: 132px; flex: 0 0 132px; background: #fff; border: 1px solid #d6dde7; border-radius: 8px; padding: 4px; }
+    .pp-qr svg { width: 100%; height: 100%; display: block; }
+    .pp-info { flex: 1 1 auto; min-width: 0; }
+    .pp-title { font-size: 14px; font-weight: 800; color: #003d6a; }
+    .pp-amt { font-size: 20px; font-weight: 900; color: #003d6a; margin: 2px 0; }
+    .pp-badge { display: inline-block; font-size: 11.5px; font-weight: 700; color: #15803d; background: #dcfce7; padding: 2px 8px; border-radius: 999px; margin-bottom: 4px; }
+    .pp-meta { font-size: 12.5px; color: #374151; margin-top: 2px; }
+    .pp-dl { display: inline-block; margin-top: 8px; font-size: 12px; font-weight: 700; color: #fff; background: #003d6a; text-decoration: none; padding: 6px 12px; border-radius: 8px; }
+    @media print { .pp-dl { display: none !important; } .pp-box { background: #fff; } }
+    @media (max-width: 560px) { .pp-box { flex-direction: column; text-align: center; } }
   </style>
 </head>
 <body>
@@ -159,6 +170,17 @@
       <div class="bottom">
         <div class="box"><h3>หมายเหตุ / เงื่อนไข</h3><div class="in"><div class="terms" id="notes"></div></div></div>
         <div><table class="totals"><tbody id="totals"></tbody></table><div class="baht" id="baht"></div></div>
+      </div>
+      <div id="ppBox" class="pp-box" hidden>
+        <div class="pp-qr" id="ppQr"></div>
+        <div class="pp-info">
+          <div class="pp-title">📱 ชำระเงินผ่านพร้อมเพย์ (Thai QR Payment)</div>
+          <div class="pp-amt" id="ppAmt"></div>
+          <div class="pp-badge">✅ ยอดเงินถูกใส่ให้อัตโนมัติ ไม่ต้องพิมพ์เอง</div>
+          <div class="pp-meta" id="ppName"></div>
+          <div class="pp-meta" id="ppId"></div>
+          <a id="ppDl" class="pp-dl" download="promptpay-qr.png" hidden>💾 บันทึกรูป QR</a>
+        </div>
       </div>
       <div class="signs" id="signs"></div>
       <div class="foot-note">ขอบคุณที่ให้ความไว้วางใจ</div>
@@ -240,6 +262,19 @@
         d.appendChild(el("div", "dt", "วันที่ ......../......../............"));
         $("signs").appendChild(d);
       });
+      var pp = q.promptpay;
+      if (pp && pp.enabled && pp.svg) {
+        $("ppQr").innerHTML = pp.svg;
+        $("ppAmt").textContent = (pp.amount_text || money(pp.amount)) + " บาท";
+        $("ppName").textContent = pp.promptpay_name ? ("ชื่อบัญชี: " + pp.promptpay_name) : "";
+        $("ppId").textContent = "พร้อมเพย์: " + (pp.promptpay_id_display || "") + (pp.target_type_label ? " (" + pp.target_type_label + ")" : "");
+        if (pp.png_path) {
+          $("ppDl").href = pp.png_path;
+          $("ppDl").download = "promptpay-" + (q.quote_no || "quote") + ".png";
+          $("ppDl").hidden = false;
+        }
+        $("ppBox").hidden = false;
+      }
       $("doc").hidden = false;
     }
     $("printBtn").addEventListener("click", function () { window.print(); });

@@ -341,6 +341,7 @@
           <button id="printBtn" type="button" class="btn small navy">🖨️ พิมพ์ / บันทึก PDF</button>
           <button id="dupBtn" type="button" class="btn small">📑 ทำสำเนา</button>
           <button id="shareBtn" type="button" class="btn small blue">🔗 ลิงก์ลูกค้า</button>
+          <button id="ppQrBtn" type="button" class="btn small" style="background:#003d6a;color:#fff;border-color:#003d6a">📱 QR พร้อมเพย์</button>
           <button id="oneCsv" type="button" class="btn small">📥 CSV</button>
           <button id="oneXlsx" type="button" class="btn small">📥 Excel</button>
           <button id="delBtn" type="button" class="btn small danger">🗑️ ลบ</button>
@@ -500,9 +501,37 @@
         <div><label for="pfDeliv">กำหนดส่งมอบเริ่มต้น</label><input id="pfDeliv" maxlength="500" /></div>
       </div>
       <label for="pfTerms">หมายเหตุ/เงื่อนไขเริ่มต้น</label><textarea id="pfTerms" maxlength="3000" rows="3"></textarea>
+      <div style="margin-top:12px;padding:10px 12px;border:1px solid #cbd5e1;border-radius:10px;background:#f8fbff">
+        <div style="font-weight:700;color:#003d6a;margin-bottom:6px">📱 ตั้งค่าพร้อมเพย์รับเงิน (QR ล็อกยอดอัตโนมัติ) <span id="pfPpHint" style="font-size:12px;font-weight:400;color:#6b7280"></span></div>
+        <div class="grid2">
+          <div><label for="pfPpId">เลขพร้อมเพย์ (เบอร์มือถือ 10 หลัก / เลข 13 หลัก / e-Wallet 15 หลัก)</label><input id="pfPpId" maxlength="30" placeholder="เช่น 0812345678 หรือ 0115560005354" /></div>
+          <div><label for="pfPpName">ชื่อบัญชีรับเงิน (ไม่ระบุจะใช้ชื่อบริษัท)</label><input id="pfPpName" maxlength="120" placeholder="ชื่อบัญชีพร้อมเพย์" /></div>
+        </div>
+        <label style="display:flex;align-items:center;gap:8px;margin-top:8px;font-weight:600;cursor:pointer">
+          <input id="pfPpEnabled" type="checkbox" style="width:auto;margin:0" /> เปิดใช้งาน QR พร้อมเพย์ล็อกยอด (แสดงในใบเสนอราคาและใบแจ้งหนี้)
+        </label>
+      </div>
       <div class="actions" style="justify-content:flex-end;margin-top:12px">
         <button id="profCancel" type="button" class="btn">ปิด</button>
         <button id="profSave" type="button" class="btn primary">บันทึกข้อมูลบริษัท</button>
+      </div>
+    </div>
+  </div>
+  <div id="ppQrModal" class="modal-bg" hidden>
+    <div class="modal" style="max-width:440px;text-align:center" role="dialog" aria-modal="true" aria-labelledby="ppQrTitle">
+      <h2 id="ppQrTitle" style="margin-top:0;color:#003d6a">📱 QR พร้อมเพย์ (ล็อกยอดอัตโนมัติ)</h2>
+      <div id="ppQrErr" class="banner" hidden></div>
+      <div id="ppQrBody" hidden>
+        <div id="ppQrAmt" style="font-size:24px;font-weight:900;color:#003d6a"></div>
+        <div style="font-size:12px;color:#15803d;font-weight:700;margin:4px 0 10px">✅ ยอดเงินถูกใส่ให้อัตโนมัติ ไม่ต้องพิมพ์เอง</div>
+        <div id="ppQrSvg" style="width:220px;height:220px;margin:0 auto;border:1px solid #d6dde7;border-radius:10px;padding:6px;background:#fff"></div>
+        <div id="ppQrMeta" style="font-size:13px;color:#374151;margin-top:10px;white-space:pre-line"></div>
+        <div class="actions" style="justify-content:center;margin-top:12px">
+          <a id="ppQrDl" class="btn small primary" download="promptpay-qr.png">💾 ดาวน์โหลด PNG</a>
+        </div>
+      </div>
+      <div class="actions" style="justify-content:flex-end;margin-top:12px">
+        <button id="ppQrClose" type="button" class="btn">ปิด</button>
       </div>
     </div>
   </div>
@@ -696,7 +725,7 @@
       $("editTitle").textContent = saved ? state.cur.quote_no : "ใบเสนอราคาใหม่";
       $("statusSel").disabled = !saved;
       $("statusSel").value = state.cur.stored_status || state.cur.status || "draft";
-      ["dupBtn", "shareBtn", "oneCsv", "oneXlsx", "delBtn"].forEach(function (id) { $(id).disabled = !saved; });
+      ["dupBtn", "shareBtn", "ppQrBtn", "oneCsv", "oneXlsx", "delBtn"].forEach(function (id) { $(id).disabled = !saved; });
       renderShare();
       renderProfile();
       renderItems();
@@ -1019,11 +1048,17 @@
     }
     async function saveProfile() {
       try {
-        var d = await api("/api/admin/quote/profile", { method: "PUT", body: {
+        var body = {
           company_name: $("pfName").value, company_name_en: $("pfNameEn").value, address: $("pfAddr").value, tax_id: $("pfTax").value,
           phone: $("pfPhone").value, email: $("pfEmail").value, website: $("pfWeb").value, logo_url: $("pfLogo").value,
           default_validity_days: $("pfDays").value, default_vat_mode: $("pfVat").value, signatory_name: $("pfSign").value,
-          default_payment_terms: $("pfPay").value, default_delivery_time: $("pfDeliv").value, default_terms: $("pfTerms").value } });
+          default_payment_terms: $("pfPay").value, default_delivery_time: $("pfDeliv").value, default_terms: $("pfTerms").value };
+        if (state.me && state.me.role === "admin") {
+          body.promptpay_id = $("pfPpId").value;
+          body.promptpay_name = $("pfPpName").value;
+          body.promptpay_enabled = $("pfPpEnabled").checked;
+        }
+        var d = await api("/api/admin/quote/profile", { method: "PUT", body: body });
         state.profile = d.profile;
         $("profileModal").hidden = true;
         renderProfile();
@@ -1130,6 +1165,22 @@
     $("profileBtn2").addEventListener("click", openProfile);
     $("profCancel").addEventListener("click", function () { $("profileModal").hidden = true; });
     $("profSave").addEventListener("click", saveProfile);
+    async function openQuotePromptPay() {
+      if (!state.cur || !state.cur.quote_id) return;
+      showBanner("ppQrErr", ""); $("ppQrBody").hidden = true; $("ppQrModal").hidden = false;
+      try {
+        var d = await api("/api/admin/quote/" + encodeURIComponent(state.cur.quote_id) + "/promptpay-qr");
+        $("ppQrTitle").textContent = "📱 QR พร้อมเพย์ · " + (d.quote_no || state.cur.quote_id);
+        $("ppQrAmt").textContent = (d.amount_text || money(d.amount)) + " บาท";
+        $("ppQrSvg").innerHTML = d.svg || "";
+        $("ppQrMeta").textContent = (d.promptpay_name ? ("บัญชี: " + d.promptpay_name + "\n") : "") + "พร้อมเพย์: " + (d.promptpay_id_display || "") + (d.target_type_label ? " (" + d.target_type_label + ")" : "");
+        $("ppQrDl").href = d.png_url || "#";
+        $("ppQrDl").download = "promptpay-" + (d.quote_no || state.cur.quote_id) + ".png";
+        $("ppQrBody").hidden = false;
+      } catch (e) { handleErr(e, "ppQrErr"); }
+    }
+    $("ppQrBtn").addEventListener("click", openQuotePromptPay);
+    $("ppQrClose").addEventListener("click", function () { $("ppQrModal").hidden = true; });
     window.addEventListener("beforeprint", function () { document.querySelectorAll(".printonly").forEach(function (n) { if (n.tagName !== "TD") n.style.display = ""; }); });
     boot();
   })();

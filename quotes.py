@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from . import db
+from . import db, promptpay
 
 QUOTE_EVENT = "quote_event"
 QUOTE_PROFILE_EVENT = "quote_profile"
@@ -25,9 +25,10 @@ BKK = timezone(timedelta(hours=7))
 
 PROFILE_LIMITS = {"company_name": 200, "company_name_en": 200, "address": 500, "tax_id": 30, "phone": 60,
                   "email": 200, "website": 200, "logo_url": 1000, "default_terms": 3000,
-                  "default_payment_terms": 500, "default_delivery_time": 500, "signatory_name": 200}
+                  "default_payment_terms": 500, "default_delivery_time": 500, "signatory_name": 200,
+                  "promptpay_id": 30, "promptpay_name": 120}
 PROFILE_DEFAULTS: dict[str, Any] = {k: "" for k in PROFILE_LIMITS}
-PROFILE_DEFAULTS.update({"default_validity_days": 30, "default_vat_mode": "exclude"})
+PROFILE_DEFAULTS.update({"default_validity_days": 30, "default_vat_mode": "exclude", "promptpay_enabled": True})
 
 
 class QuoteError(Exception):
@@ -296,7 +297,76 @@ PUBLIC_CUSTOMER_FIELDS = ("company_name", "project_name", "contact_name", "phone
 PROFILE_PUBLIC = ("company_name", "company_name_en", "address", "tax_id", "phone", "email", "website", "logo_url")
 
 
-async def public_view(q: dict[str, Any]) -> dict[str, Any]:
+def resolve_promptpay_config(
+    prof: dict[str, Any],
+    *,
+    env_id: str = "",
+    env_name: str = "",
+) -> dict[str, Any]:
+    """Resolve active PromptPay config from DB quote_profile with optional env fallback."""
+    db_id = str(prof.get("promptpay_id") or "").strip()
+    db_name = str(prof.get("promptpay_name") or "").strip()
+    db_enabled = bool(prof.get("promptpay_enabled", True))
+    company_name = str(prof.get("company_name") or "").strip()
+
+    raw_id = ""
+    raw_name = ""
+    source = "none"
+    enabled = db_enabled
+    if db_id:
+        raw_id = db_id
+        raw_name = db_name or company_name
+        source = "db"
+    elif env_id and env_id.strip() and db_enabled:
+        raw_id = env_id.strip()
+        raw_name = (env_name or "").strip() or db_name or company_name
+        source = "env"
+
+    if not raw_id:
+        return {
+            "configured": False,
+            "enabled": enabled,
+            "promptpay_id": "",
+            "promptpay_id_display": "",
+            "promptpay_id_masked": "",
+            "promptpay_name": db_name or company_name,
+            "target_type": "",
+            "target_type_label": "",
+            "source": source,
+        }
+    try:
+        digits, kind = promptpay.clean_promptpay_id(raw_id)
+    except promptpay.PromptPayError:
+        return {
+            "configured": False,
+            "enabled": False,
+            "promptpay_id": "",
+            "promptpay_id_display": "",
+            "promptpay_id_masked": "",
+            "promptpay_name": raw_name,
+            "target_type": "",
+            "target_type_label": "",
+            "source": source,
+        }
+    return {
+        "configured": bool(enabled),
+        "enabled": bool(enabled),
+        "promptpay_id": digits,
+        "promptpay_id_display": promptpay.format_promptpay_id(digits, masked=False),
+        "promptpay_id_masked": promptpay.format_promptpay_id(digits, masked=True),
+        "promptpay_name": raw_name,
+        "target_type": kind,
+        "target_type_label": promptpay.TARGET_TYPE_TH.get(kind, kind),
+        "source": source,
+    }
+
+
+async def public_view(
+    q: dict[str, Any],
+    *,
+    env_promptpay_id: str = "",
+    env_promptpay_name: str = "",
+) -> dict[str, Any]:
     v = view(q)
     out = {k: v.get(k) for k in PUBLIC_FIELDS}
     out["items"] = [{k: it.get(k) for k in PUBLIC_ITEM_FIELDS} for it in v.get("items") or []]
@@ -306,6 +376,27 @@ async def public_view(q: dict[str, Any]) -> dict[str, Any]:
     out["status"] = v["status"]
     out["status_label"] = v["status_label"]
     out["vat_mode_label"] = v["vat_mode_label"]
+    pp_cfg = resolve_promptpay_config(prof, env_id=env_promptpay_id, env_name=env_promptpay_name)
+    grand = float((v.get("totals") or {}).get("grand_total") or 0)
+    if pp_cfg["configured"] and grand > 0:
+        try:
+            payload = promptpay.build_promptpay_payload(pp_cfg["promptpay_id"], grand)
+            tok = str(q.get("share_token") or "")
+            out["promptpay"] = {
+                "enabled": True,
+                "amount": round(grand, 2),
+                "amount_text": f"{grand:,.2f}",
+                "promptpay_id_display": pp_cfg["promptpay_id_display"],
+                "promptpay_name": pp_cfg["promptpay_name"],
+                "target_type_label": pp_cfg["target_type_label"],
+                "payload": payload,
+                "svg": promptpay.render_qr_svg(payload),
+                "png_path": f"/api/public/quote/{tok}/promptpay-qr.png" if tok else None,
+            }
+        except promptpay.PromptPayError:
+            out["promptpay"] = None
+    else:
+        out["promptpay"] = None
     return out
 
 
@@ -340,6 +431,18 @@ async def save_profile(fields: dict[str, Any], actor: dict[str, Any]) -> dict[st
         if fields["default_vat_mode"] not in VAT_MODES:
             raise QuoteError("รูปแบบ VAT ไม่ถูกต้อง")
         prof["default_vat_mode"] = fields["default_vat_mode"]
+    if "promptpay_id" in fields:
+        raw_pp = str(fields.get("promptpay_id") or "").strip()
+        if raw_pp:
+            try:
+                digits, _ = promptpay.clean_promptpay_id(raw_pp)
+            except promptpay.PromptPayError as exc:
+                raise QuoteError(str(exc)) from exc
+            prof["promptpay_id"] = digits
+        else:
+            prof["promptpay_id"] = ""
+    if "promptpay_enabled" in fields:
+        prof["promptpay_enabled"] = bool(fields.get("promptpay_enabled"))
     prof["updated_at"] = _now()
     prof["updated_by"] = actor.get("username")
     async with db._get_pool().connection() as conn:

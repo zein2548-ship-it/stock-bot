@@ -137,6 +137,7 @@
       <div class="topbar-inner">
         <h1>💼 ลูกค้าโครงการ / ลูกหนี้ (AR)</h1>
         <span id="whoAmI" class="who"></span>
+        <button id="ppSetBtn" type="button" class="btn small" hidden>📱 ตั้งค่าพร้อมเพย์</button>
         <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
         <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
       </div>
@@ -313,6 +314,43 @@
     </div>
   </div>
 
+  <div id="ppQrBg" class="modal-bg" hidden>
+    <div class="modal" style="max-width:440px;text-align:center" role="dialog" aria-modal="true" aria-labelledby="ppQrTitle">
+      <h2 id="ppQrTitle" style="margin-top:0;color:#003d6a">📱 QR พร้อมเพย์ (ล็อกยอดอัตโนมัติ)</h2>
+      <div id="ppQrErr" class="banner" hidden></div>
+      <div id="ppQrBody" hidden>
+        <div id="ppQrCust" style="font-size:13px;color:#4b5563;margin-bottom:4px"></div>
+        <div id="ppQrAmt" style="font-size:24px;font-weight:900;color:#003d6a"></div>
+        <div style="font-size:12px;color:#15803d;font-weight:700;margin:4px 0 10px">✅ ยอดเงินถูกใส่ให้อัตโนมัติ ลูกค้าไม่ต้องพิมพ์เอง</div>
+        <div id="ppQrSvg" style="width:220px;height:220px;margin:0 auto;border:1px solid #d6dde7;border-radius:10px;padding:6px;background:#fff"></div>
+        <div id="ppQrMeta" style="font-size:13px;color:#374151;margin-top:10px;white-space:pre-line"></div>
+        <div class="actions no-print" style="justify-content:center;margin-top:12px">
+          <a id="ppQrDl" class="btn small primary" download="promptpay-qr.png">💾 ดาวน์โหลด PNG</a>
+          <button id="ppQrPrint" type="button" class="btn small">🖨️ พิมพ์</button>
+        </div>
+      </div>
+      <div class="actions no-print" style="justify-content:flex-end;margin-top:12px">
+        <button id="ppQrClose" type="button" class="btn">ปิด</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="ppSetBg" class="modal-bg" hidden>
+    <div class="modal" style="max-width:480px" role="dialog" aria-modal="true" aria-labelledby="ppSetTitle">
+      <h2 id="ppSetTitle" style="margin-top:0;color:#003d6a">⚙️ ตั้งค่าพร้อมเพย์รับเงิน</h2>
+      <div id="ppSetErr" class="banner" hidden></div>
+      <div style="margin-bottom:10px"><label for="arPpId">เลขพร้อมเพย์ (เบอร์มือถือ 10 หลัก / เลข 13 หลัก / e-Wallet 15 หลัก)</label><input id="arPpId" maxlength="30" placeholder="เช่น 0812345678 หรือ 0115560005354" /></div>
+      <div style="margin-bottom:10px"><label for="arPpName">ชื่อบัญชีรับเงิน</label><input id="arPpName" maxlength="120" placeholder="ชื่อบัญชีพร้อมเพย์" /></div>
+      <label style="display:flex;align-items:center;gap:8px;margin:8px 0 12px;font-weight:600;cursor:pointer">
+        <input id="arPpEnabled" type="checkbox" style="width:auto;margin:0" /> เปิดใช้งาน QR พร้อมเพย์ล็อกยอด
+      </label>
+      <div class="actions" style="justify-content:flex-end">
+        <button id="ppSetClose" type="button" class="btn">ปิด</button>
+        <button id="ppSetSave" type="button" class="btn primary">✅ บันทึกตั้งค่าพร้อมเพย์</button>
+      </div>
+    </div>
+  </div>
+
   <div id="custBg" class="modal-bg" hidden>
     <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cdTitle">
       <h2 id="cdTitle" style="margin-top:0">ลูกค้าโครงการ</h2>
@@ -471,8 +509,11 @@
           (v.payments || []).forEach(function (p) {
             c.appendChild(el("div", "hist", "💵 " + p.payment_id + " · " + dth(p.payment_date) + " · " + money(p.amount) + " บาท · " + (p.method_label || "") + (p.bank_ref ? " · อ้างอิง " + p.bank_ref : "") + (p.ocr_scan_id ? " · สลิป " + p.ocr_scan_id : "")));
           });
-          if (canManage() && (v.status === "unpaid" || v.status === "partial")) {
+          if (v.status === "unpaid" || v.status === "partial") {
             var a = el("div", "actions");
+            var bQr = el("button", "btn small", "📱 QR พร้อมเพย์"); bQr.type = "button"; bQr.style.background = "#003d6a"; bQr.style.color = "#fff"; bQr.style.borderColor = "#003d6a";
+            bQr.addEventListener("click", function () { openInvoiceQr(v); }); a.appendChild(bQr);
+            if (canManage()) {
             var b1 = el("button", "btn small primary", "💵 รับชำระ"); b1.type = "button"; b1.addEventListener("click", function () { openPay(v); }); a.appendChild(b1);
             if (Number(v.paid_amount) === 0) {
               var b2 = el("button", "btn small danger", "ยกเลิกบิล"); b2.type = "button";
@@ -482,6 +523,7 @@
                 catch (err) { handleErr(err); }
               });
               a.appendChild(b2);
+            }
             }
             c.appendChild(a);
           }
@@ -579,6 +621,47 @@
         } catch (err) { handleErr(err, "iError"); }
         $("iSave").disabled = false;
       }
+      async function openInvoiceQr(v) {
+        showBanner("ppQrErr", ""); $("ppQrBody").hidden = true; $("ppQrBg").hidden = false;
+        $("ppQrTitle").textContent = "📱 QR พร้อมเพย์ · " + (v.invoice_no || v.invoice_id);
+        try {
+          var d = await api("/api/admin/ar/invoices/" + encodeURIComponent(v.invoice_id) + "/promptpay-qr");
+          $("ppQrCust").textContent = d.company_name || v.company_name || "";
+          $("ppQrAmt").textContent = (d.amount_text || money(d.amount)) + " บาท";
+          $("ppQrSvg").innerHTML = d.svg || "";
+          $("ppQrMeta").textContent = (d.promptpay_name ? ("บัญชี: " + d.promptpay_name + "\n") : "") + "พร้อมเพย์: " + (d.promptpay_id_display || "") + (d.target_type_label ? " (" + d.target_type_label + ")" : "");
+          $("ppQrDl").href = d.png_url || "#";
+          $("ppQrDl").download = "promptpay-" + (d.invoice_no || v.invoice_id) + ".png";
+          $("ppQrBody").hidden = false;
+        } catch (err) { handleErr(err, "ppQrErr"); }
+      }
+      async function openPpSettings() {
+        showBanner("ppSetErr", ""); $("ppSetBg").hidden = false;
+        try {
+          var d = await api("/api/admin/promptpay/settings");
+          var s = d.settings || {};
+          $("arPpId").value = s.promptpay_id || "";
+          $("arPpName").value = s.promptpay_name || "";
+          $("arPpEnabled").checked = s.enabled !== false;
+        } catch (err) { handleErr(err, "ppSetErr"); }
+      }
+      async function savePpSettings() {
+        try {
+          await api("/api/admin/promptpay/settings", { method: "PUT", body: {
+            promptpay_id: $("arPpId").value,
+            promptpay_name: $("arPpName").value,
+            promptpay_enabled: $("arPpEnabled").checked
+          } });
+          $("ppSetBg").hidden = true;
+          toast("บันทึกตั้งค่าพร้อมเพย์แล้ว", "ok");
+        } catch (err) { handleErr(err, "ppSetErr"); }
+      }
+      $("ppQrClose").addEventListener("click", function () { $("ppQrBg").hidden = true; });
+      $("ppQrPrint").addEventListener("click", function () { window.print(); });
+      $("ppSetBtn").addEventListener("click", openPpSettings);
+      $("ppSetClose").addEventListener("click", function () { $("ppSetBg").hidden = true; });
+      $("ppSetSave").addEventListener("click", savePpSettings);
+
       async function openPay(v) {
         state.payInv = v; $("payTitle").textContent = "💵 บันทึกรับชำระ · " + v.invoice_id;
         $("payInfo").textContent = (v.company_name || "") + " · ยอดบิล " + money(v.amount) + " · คงค้าง " + money(v.remaining) + " บาท";
@@ -706,6 +789,7 @@
         try {
           await loadMe(); showDash();
           $("invFormPanel").hidden = !canManage(); $("custFormPanel").hidden = !canManage();
+          $("ppSetBtn").hidden = !state.isAdmin;
           if (!canManage()) showBanner("permNotice", "บัญชีนี้ดูลูกค้าโครงการและบิลลูกหนี้ได้อย่างเดียว (บันทึก/แก้ไข/รับชำระ ทำได้เฉพาะ admin)", "info");
           await refreshAll();
         } catch (err) {

@@ -56,6 +56,9 @@ class Settings(BaseSettings):
     ocr_provider: str = Field(default="auto", alias="OCR_PROVIDER")
     # Optional (UO-26): Effective start date for personal expense summaries (YYYY-MM-DD, Bangkok TZ).
     expense_start_date: str = Field(default="2026-12-24", alias="EXPENSE_START_DATE")
+    # Optional (UO-34): Fallback PromptPay receiving ID/name when not yet configured in DB.
+    promptpay_id: str = Field(default="", alias="PROMPTPAY_ID")
+    promptpay_name: str = Field(default="", alias="PROMPTPAY_NAME")
 
     @field_validator("public_base_url")
     @classmethod

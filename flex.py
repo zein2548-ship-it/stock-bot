@@ -1838,6 +1838,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
         "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
         "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... · ศูนย์อนุมัติแอดมิน: พิมพ์  รออนุมัติ",
+        "📱 QR พร้อมเพย์ล็อกยอด: พิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]  · ตั้งค่า (admin):  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>",
     ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา")]},
 ]
 
@@ -3228,6 +3229,7 @@ def quote_created_card(q: dict[str, Any], buttons: dict[str, str], web_url: str 
         body.append(_txt("📝 " + _short_text(q.get("notes"), 120), size="xxs", color=MUTED, margin="sm"))
     footer = [
         _qw_btn("🔗 สร้างลิงก์ส่งลูกค้า", data=buttons.get("share"), style="primary"),
+        (_qw_btn("📱 QR พร้อมเพย์", data=buttons.get("promptpay")) if buttons.get("promptpay") else None),
         _qw_btn("📄 เปิดดู/พิมพ์ PDF", uri=web_url) if web_url else None,
         (_qw_btn("📨 ทำเครื่องหมายส่งแล้ว", data=buttons.get("sent"))
          if q.get("status") == "draft" and buttons.get("sent") else None),
@@ -3454,3 +3456,125 @@ def doc_created_card(
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
     }
     return _flex(_short_text(title, 60), bubble)
+
+
+# ================================================================== UO-34: PromptPay QR (locked amount)
+def promptpay_qr_card(
+    *,
+    amount_text: str,
+    promptpay_id_display: str,
+    account_name: str = "",
+    target_type_label: str = "",
+    ref_label: str = "",
+    qr_image_url: str | None = None,
+    image_only_postback: str | None = None,
+    web_url: str | None = None,
+    web_label: str = "📄 เปิดหน้าเว็บ",
+) -> dict[str, Any]:
+    """LINE Flex card showing a PromptPay QR with locked exact THB amount."""
+    is_https = bool(qr_image_url and qr_image_url.lower().startswith("https://"))
+    body: list[dict[str, Any]] = [
+        _txt("📱 QR พร้อมเพย์ (ล็อกยอดอัตโนมัติ)", size="xs", weight="bold", color="#003D6A"),
+        _txt(f"{amount_text} บาท", size="xxl", weight="bold", color="#003D6A", margin="xs"),
+        _txt("✅ ยอดเงินใส่ให้อัตโนมัติ ลูกค้าไม่ต้องพิมพ์เอง", size="xs", color="#15803D", weight="bold", margin="xs"),
+        {"type": "separator", "margin": "md"},
+    ]
+    rows: list[tuple[str, str]] = []
+    if account_name:
+        rows.append(("บัญชีรับเงิน", account_name))
+    id_val = f"{promptpay_id_display} ({target_type_label})" if target_type_label else promptpay_id_display
+    rows.append(("พร้อมเพย์", id_val))
+    if ref_label:
+        rows.append(("อ้างอิง", ref_label))
+    for k, v in rows:
+        body.append({
+            "type": "box",
+            "layout": "baseline",
+            "spacing": "sm",
+            "margin": "sm",
+            "contents": [
+                _txt(k, size="xs", color=MUTED, flex=3),
+                _txt(_short_text(v, 90), size="sm", weight="bold", color="#111827", flex=7, wrap=True),
+            ],
+        })
+    if not is_https:
+        body.append(_txt(
+            "หมายเหตุ: ต้องตั้ง PUBLIC_BASE_URL เป็น https:// เพื่อให้ LINE แสดงรูป QR ได้",
+            size="xxs", color="#B45309", margin="md", wrap=True,
+        ))
+    else:
+        body.append(_txt("แตะที่รูป QR เพื่อเปิดภาพขนาดเต็มหรือบันทึกรูปส่งลูกค้า", size="xxs", color=MUTED, margin="md", wrap=True))
+
+    footer: list[dict[str, Any]] = []
+    if is_https and image_only_postback:
+        footer.append(uo30_btn(
+            "🖼️ ส่งรูป QR อย่างเดียว",
+            data=image_only_postback,
+            style="primary",
+            color="#003D6A",
+            display_text=f"ส่งรูป QR พร้อมเพย์ {amount_text} บาท",
+        ))
+    if web_url and web_url.lower().startswith("https://"):
+        footer.append(uo30_btn(web_label, uri=web_url, style="secondary"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if is_https and qr_image_url:
+        bubble["hero"] = {
+            "type": "image",
+            "url": qr_image_url,
+            "size": "full",
+            "aspectRatio": "1:1",
+            "aspectMode": "fit",
+            "backgroundColor": "#FFFFFF",
+            "action": {"type": "uri", "label": "เปิดรูป QR", "uri": qr_image_url},
+        }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    alt = f"📱 QR พร้อมเพย์ {amount_text} บาท" + (f" ({ref_label})" if ref_label else "")
+    return _flex(alt, bubble)
+
+
+def promptpay_setup_card(
+    cfg: dict[str, Any],
+    *,
+    title: str = "⚙️ ตั้งค่าพร้อมเพย์รับเงิน",
+    note: str | None = None,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Status / setup-guide card for PromptPay configuration."""
+    configured = bool(cfg.get("configured"))
+    enabled = bool(cfg.get("enabled"))
+    status_txt = "✅ เปิดใช้งานแล้ว" if configured else ("⏸️ ปิดใช้งานชั่วคราว" if cfg.get("promptpay_id") and not enabled else "⚠️ ยังไม่ได้ตั้งค่า")
+    status_col = "#15803D" if configured else "#B45309"
+    body: list[dict[str, Any]] = [
+        _txt(title, size="md", weight="bold", color="#003D6A"),
+        _txt(status_txt, size="sm", weight="bold", color=status_col, margin="xs"),
+    ]
+    if note:
+        body.append(_txt(note, size="xs", color="#374151", margin="sm", wrap=True))
+    body.append({"type": "separator", "margin": "md"})
+    if cfg.get("promptpay_id_display"):
+        body.append(_txt(f"เลขพร้อมเพย์: {cfg['promptpay_id_display']} ({cfg.get('target_type_label') or ''})", size="sm", weight="bold", margin="sm", wrap=True))
+    if cfg.get("promptpay_name"):
+        body.append(_txt(f"ชื่อบัญชี: {cfg['promptpay_name']}", size="sm", margin="xs", wrap=True))
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_txt("วิธีตั้งค่า (เฉพาะผู้ดูแลระบบ):", size="xs", weight="bold", color=MUTED, margin="sm"))
+    body.append(_txt("• ตั้งพร้อมเพย์ 0812345678 | ชื่อบัญชี", size="xs", color="#111827", margin="xs", wrap=True))
+    body.append(_txt("• ตั้งพร้อมเพย์ 0115560005354 | ชื่อบริษัท", size="xs", color="#111827", margin="xs", wrap=True))
+    body.append(_txt("• ปิดใช้งาน: ตั้งพร้อมเพย์ ปิด", size="xs", color="#111827", margin="xs", wrap=True))
+    body.append(_txt("วิธีสร้าง QR ล็อกยอด: พร้อมเพย์ 1500.50 [หมายเหตุ]", size="xs", color="#003D6A", weight="bold", margin="sm", wrap=True))
+    footer: list[dict[str, Any]] = []
+    if web_url and web_url.lower().startswith("https://"):
+        footer.append(uo30_btn("⚙️ ตั้งค่าบนหน้าเว็บ", uri=web_url, style="primary", color="#003D6A"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(title, bubble)

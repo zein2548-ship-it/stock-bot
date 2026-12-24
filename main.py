@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, imports, ocr, quotes, storage
+from app import db, exports, flex, imports, ocr, promptpay, quotes, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -2185,6 +2185,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     _register_uo23(app)
     _register_uo24(app)
     _register_uo26(app)
+    _register_uo34(app)
     return app
 
 
@@ -3165,6 +3166,11 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "product_category_report":
         return await product_category_line_messages(cmd, text, user, line_user_id, s)
 
+    if cmd.kind == "promptpay_setup":
+        return await promptpay_setup_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "promptpay_qr":
+        return await promptpay_qr_line_messages(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "quote_logo":
         return await quote_logo_start(text, user, line_user_id, s)
 
@@ -3423,6 +3429,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_approval_postback(pact, params, user, line_user_id, s)
     if pact in DW_ACTS:
         return await handle_doc_wiz_postback(pact, params, user, line_user_id, s)
+    if pact in PP_ACTS:
+        return await handle_promptpay_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -8947,6 +8955,11 @@ def _register_uo24(app: FastAPI) -> None:
     async def quote_profile_put(request: Request) -> JSONResponse:
         user = await _quote_writer(request)
         body = await _quote_body(request)
+        if not _is_active_admin(user):
+            cur_prof = await quotes.get_profile()
+            for pp_k in ("promptpay_id", "promptpay_name", "promptpay_enabled"):
+                if pp_k in body and body.get(pp_k) != cur_prof.get(pp_k):
+                    raise _admin_error(403, "เฉพาะผู้ดูแลระบบ (admin) เท่านั้นที่ตั้งค่าพร้อมเพย์ได้")
         try:
             prof = await quotes.save_profile(body, user)
         except quotes.QuoteError as exc:
@@ -9112,7 +9125,11 @@ def _register_uo24(app: FastAPI) -> None:
         if not state:
             return JSONResponse({"ok": False, "detail": "ไม่พบใบเสนอราคา หรือลิงก์ถูกยกเลิกแล้ว"}, status_code=404,
                                 headers=public_headers)
-        return JSONResponse({"ok": True, "quote": await quotes.public_view(state)}, headers=public_headers)
+        s = get_settings()
+        return JSONResponse(
+            {"ok": True, "quote": await quotes.public_view(state, env_promptpay_id=s.promptpay_id, env_promptpay_name=s.promptpay_name)},
+            headers=public_headers,
+        )
 
 
 # ---------------------------- UO-24 LINE
@@ -10131,7 +10148,11 @@ def _qw_fields(st: dict[str, Any]) -> dict[str, Any]:
 async def _qw_created_messages(s: Settings, user: dict[str, Any], q: dict[str, Any]) -> list[dict[str, Any]]:
     v = quotes.view(q)
     sec, uid, qid = s.action_signing_secret, int(user["id"]), str(q["quote_id"])
-    btns = {"share": quote_wiz_postback(sec, "qwsh", uid, qid), "sent": quote_wiz_postback(sec, "qwsn", uid, qid)}
+    btns = {
+        "share": quote_wiz_postback(sec, "qwsh", uid, qid),
+        "sent": quote_wiz_postback(sec, "qwsn", uid, qid),
+        "promptpay": promptpay_postback(sec, "ppq", uid, qid),
+    }
     if _is_active_admin(user) and q.get("status") in ("draft", "sent"):
         st_cur = str(q.get("status") or "draft")
         btns["approve"] = approval_postback(sec, uid, "qt", qid, "approve", st_cur)
@@ -11835,8 +11856,11 @@ async def doc_wizard_text(text: str, st: dict[str, Any], user: dict[str, Any], l
                     ("สถานะ", str(inv.get("status_label") or inv.get("status"))),
                 ],
                 buttons=[
+                    flex.uo30_btn("📱 QR พร้อมเพย์", data=promptpay_postback(sec, "ppi", uid, str(inv["invoice_id"])),
+                                  style="primary", color="#003D6A",
+                                  display_text=f"QR พร้อมเพย์ {inv.get('invoice_no') or inv['invoice_id']}"),
                     flex.uo30_btn("💳 บันทึกรับชำระ", data=doc_wiz_postback(sec, uid, "pay_inv", str(inv["invoice_id"])),
-                                  style="primary", display_text=f"รับชำระ {inv['invoice_id']}"),
+                                  display_text=f"รับชำระ {inv['invoice_id']}"),
                     flex.uo30_btn("📊 ดูสรุปลูกหนี้", text="ลูกหนี้"),
                 ],
                 web_url=_web_url(s, "/admin/ar"),
@@ -11972,6 +11996,446 @@ async def handle_doc_wiz_postback(act: str, params: dict[str, list[str]], user: 
         return await _ar_inv_render_step(st, user, s)
 
     return [flex.text_message(invalid)]
+
+
+
+# ================================================================== UO-34: PromptPay QR (locked amount)
+PP_ACTS = ("ppq", "ppi", "ppimg")
+PP_POSTBACK_TTL = 86400 * 7
+PP_FORBIDDEN_MSG = "สิทธิ์ไม่เพียงพอ — การสร้าง QR พร้อมเพย์ใช้งานได้เฉพาะผู้ดูแลระบบและฝ่ายขาย"
+PP_ADMIN_ONLY_MSG = "เฉพาะผู้ดูแลระบบ (admin) เท่านั้นที่ตั้งค่าพร้อมเพย์รับเงินได้"
+
+
+def _can_use_promptpay(user: dict[str, Any]) -> bool:
+    return bool(user.get("is_active", True)) and user.get("role") in ("admin", "sales")
+
+
+async def _get_promptpay_cfg(s: Settings) -> dict[str, Any]:
+    prof = await quotes.get_profile()
+    return quotes.resolve_promptpay_config(prof, env_id=s.promptpay_id, env_name=s.promptpay_name)
+
+
+def promptpay_postback(
+    secret: str,
+    act: str,
+    user_id: int,
+    target: str,
+    extra: str = "",
+    *,
+    now: int | None = None,
+) -> str:
+    ts = int(time.time()) if now is None else int(now)
+    tgt = str(target or "")[:64]
+    ext = str(extra or "")[:40]
+    msg = f"{act}|{user_id}|{tgt}|{ext}|{ts}".encode("utf-8")
+    sig = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:16]
+    params: dict[str, str] = {"act": act, "u": str(user_id), "t": tgt, "ts": str(ts), "s": sig}
+    if ext:
+        params["x"] = ext
+    return urlencode(params)
+
+
+def _verify_promptpay_postback(
+    secret: str,
+    act: str,
+    params: dict[str, list[str]],
+    user_id: int,
+) -> tuple[str, str] | None:
+    try:
+        uid = int((params.get("u") or [""])[0])
+        ts = int((params.get("ts") or [""])[0])
+    except ValueError:
+        return None
+    if uid != int(user_id):
+        return None
+    if abs(int(time.time()) - ts) > PP_POSTBACK_TTL:
+        return None
+    tgt = (params.get("t") or [""])[0]
+    ext = (params.get("x") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    msg = f"{act}|{uid}|{tgt}|{ext}|{ts}".encode("utf-8")
+    expected = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()[:16]
+    if not hmac.compare_digest(expected, sig):
+        return None
+    return tgt, ext
+
+
+def _promptpay_card_for_amount(
+    s: Settings,
+    user: dict[str, Any],
+    cfg: dict[str, Any],
+    amount: Any,
+    *,
+    ref_label: str = "",
+    web_path: str | None = None,
+    web_label: str = "📄 เปิดหน้าเว็บ",
+) -> dict[str, Any]:
+    amt_dec = promptpay.normalize_amount(amount)
+    amt_str = f"{amt_dec:.2f}"
+    amt_text = f"{float(amt_dec):,.2f}"
+    base = (s.public_base_url or "").rstrip("/")
+    qr_url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ref_label) if base else None
+    img_pb = promptpay_postback(s.action_signing_secret, "ppimg", int(user["id"]), amt_str, ref_label[:40])
+    return flex.promptpay_qr_card(
+        amount_text=amt_text,
+        promptpay_id_display=cfg["promptpay_id_display"],
+        account_name=cfg.get("promptpay_name") or "",
+        target_type_label=cfg.get("target_type_label") or "",
+        ref_label=ref_label,
+        qr_image_url=qr_url,
+        image_only_postback=img_pb,
+        web_url=_web_url(s, web_path) if web_path else None,
+        web_label=web_label,
+    )
+
+
+async def promptpay_setup_line_messages(
+    cmd: Command,
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    s: Settings,
+) -> list[dict[str, Any]]:
+    if not _is_active_admin(user):
+        await _log(text, user, line_user_id, None, "promptpay_setup_forbidden")
+        return [flex.text_message("⛔ " + PP_ADMIN_ONLY_MSG)]
+
+    raw = (cmd.query or "").strip()
+    if not raw:
+        cfg = await _get_promptpay_cfg(s)
+        return [flex.promptpay_setup_card(cfg, web_url=_web_url(s, "/admin/quote"))]
+
+    low = raw.lower()
+    if low in ("off", "ปิด", "ปิดใช้งาน", "disable"):
+        await quotes.save_profile({"promptpay_enabled": False}, user)
+        cfg = await _get_promptpay_cfg(s)
+        await _log(text, user, line_user_id, None, "promptpay_disabled")
+        return [flex.promptpay_setup_card(cfg, title="⏸️ ปิดใช้งาน QR พร้อมเพย์แล้ว", web_url=_web_url(s, "/admin/quote"))]
+
+    if low in ("on", "เปิด", "เปิดใช้งาน", "enable"):
+        await quotes.save_profile({"promptpay_enabled": True}, user)
+        cfg = await _get_promptpay_cfg(s)
+        await _log(text, user, line_user_id, None, "promptpay_enabled")
+        return [flex.promptpay_setup_card(cfg, title="✅ เปิดใช้งาน QR พร้อมเพย์แล้ว", web_url=_web_url(s, "/admin/quote"))]
+
+    # Parse "<id> | <name>" or "<id> <name>" or "<id>"
+    if "|" in raw:
+        left, right = raw.split("|", 1)
+        pp_id_raw = left.strip()
+        pp_name = right.strip()[:120]
+    else:
+        parts = raw.split(None, 1)
+        pp_id_raw = parts[0].strip()
+        pp_name = parts[1].strip()[:120] if len(parts) > 1 else ""
+
+    try:
+        digits, _ = promptpay.clean_promptpay_id(pp_id_raw)
+    except promptpay.PromptPayError as exc:
+        return [flex.text_message(f"⚠️ {exc}\nตัวอย่าง: ตั้งพร้อมเพย์ 0812345678 | ชื่อบัญชี")]
+
+    update: dict[str, Any] = {"promptpay_id": digits, "promptpay_enabled": True}
+    if pp_name:
+        update["promptpay_name"] = pp_name
+    try:
+        await quotes.save_profile(update, user)
+    except quotes.QuoteError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+
+    cfg = await _get_promptpay_cfg(s)
+    await _log(text, user, line_user_id, None, "promptpay_configured")
+    return [flex.promptpay_setup_card(
+        cfg,
+        title="✅ บันทึกพร้อมเพย์รับเงินแล้ว",
+        note="พร้อมใช้งานทันที ทั้งสั่งพิมพ์  พร้อมเพย์ <ยอด>  ใบเสนอราคา และใบแจ้งหนี้ลูกหนี้",
+        web_url=_web_url(s, "/admin/quote"),
+    )]
+
+
+async def promptpay_qr_line_messages(
+    cmd: Command,
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    s: Settings,
+) -> list[dict[str, Any]]:
+    if not _can_use_promptpay(user):
+        await _log(text, user, line_user_id, None, "promptpay_qr_forbidden")
+        return [flex.text_message("⛔ " + PP_FORBIDDEN_MSG)]
+
+    cfg = await _get_promptpay_cfg(s)
+    if not cfg["configured"]:
+        await _log(text, user, line_user_id, None, "promptpay_not_configured")
+        return [flex.promptpay_setup_card(
+            cfg,
+            title="⚠️ ยังไม่ได้ตั้งค่าพร้อมเพย์รับเงิน",
+            note="ผู้ดูแลระบบสามารถตั้งค่าได้ทันทีด้วยคำสั่งด้านล่าง หรือที่หน้าเว็บ /admin/quote",
+            web_url=_web_url(s, "/admin/quote"),
+        )]
+
+    raw = (cmd.query or "").strip()
+    if not raw:
+        return [flex.text_message(
+            "📱 วิธีสร้าง QR พร้อมเพย์แบบล็อกยอดอัตโนมัติ:\n"
+            "• พร้อมเพย์ 1500\n"
+            "• พร้อมเพย์ 1,500.50 มัดจำงาน\n"
+            "• qr 2500 ค่าสินค้า"
+        )]
+
+    # Extract leading numeric amount (optional trailing บาท/฿/THB) and optional note
+    m_amt = re.match(r"^(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:บาท|฿|thb)?(?:\s+(.*))?$", raw, re.IGNORECASE)
+    if not m_amt:
+        return [flex.text_message("⚠️ กรุณาระบุยอดเงินเป็นตัวเลข เช่น: พร้อมเพย์ 1500 หรือ พร้อมเพย์ 1,500.50 มัดจำ")]
+
+    try:
+        amt_dec = promptpay.normalize_amount(m_amt.group(1))
+    except promptpay.PromptPayError as exc:
+        return [flex.text_message("⚠️ " + str(exc))]
+
+    ref_label = (m_amt.group(2) or "").strip()[:80]
+    await _log(text, user, line_user_id, None, "promptpay_qr_generated")
+    return [_promptpay_card_for_amount(s, user, cfg, amt_dec, ref_label=ref_label)]
+
+
+async def handle_promptpay_postback(
+    pact: str,
+    params: dict[str, list[str]],
+    user: dict[str, Any],
+    line_user_id: str | None,
+    s: Settings,
+) -> list[dict[str, Any]]:
+    if not _can_use_promptpay(user):
+        return [flex.text_message("⛔ " + PP_FORBIDDEN_MSG)]
+
+    verified = _verify_promptpay_postback(s.action_signing_secret, pact, params, int(user["id"]))
+    if verified is None:
+        return [flex.text_message("⚠️ ปุ่มหมดอายุหรือไม่ถูกต้อง กรุณาสั่งสร้าง QR ใหม่อีกครั้ง")]
+    tgt, ext = verified
+
+    cfg = await _get_promptpay_cfg(s)
+    if not cfg["configured"]:
+        return [flex.promptpay_setup_card(
+            cfg,
+            title="⚠️ ยังไม่ได้ตั้งค่าพร้อมเพย์รับเงิน",
+            note="กรุณาให้ผู้ดูแลระบบตั้งค่าพร้อมเพย์ก่อนใช้งาน",
+            web_url=_web_url(s, "/admin/quote"),
+        )]
+
+    if pact == "ppimg":
+        try:
+            amt_dec = promptpay.normalize_amount(tgt)
+        except promptpay.PromptPayError:
+            return [flex.text_message("⚠️ ยอดเงินไม่ถูกต้อง")]
+        base = (s.public_base_url or "").rstrip("/")
+        if not base.lower().startswith("https://"):
+            return [flex.text_message("⚠️ ต้องตั้งค่า PUBLIC_BASE_URL เป็น https:// จึงจะส่งรูป QR ใน LINE ได้")]
+        url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ext)
+        await _log(f"[postback] ppimg {amt_dec:.2f}", user, line_user_id, None, "promptpay_qr_image_sent")
+        return [{"type": "image", "originalContentUrl": url, "previewImageUrl": url}]
+
+    if pact == "ppq":
+        try:
+            q = await quotes.get_quote(tgt)
+        except quotes.QuoteError:
+            return [flex.text_message("⚠️ ไม่พบใบเสนอราคานี้")]
+        v = quotes.view(q)
+        grand = float((v.get("totals") or {}).get("grand_total") or 0)
+        if grand <= 0:
+            return [flex.text_message("⚠️ ยอดรวมใบเสนอราคาเป็น 0 บาท ไม่สามารถสร้าง QR พร้อมเพย์ได้")]
+        ref = str(v.get("quote_no") or tgt)
+        await _log(f"[postback] ppq {ref}", user, line_user_id, None, "promptpay_qr_quote")
+        return [_promptpay_card_for_amount(
+            s, user, cfg, grand,
+            ref_label=f"ใบเสนอราคา {ref}",
+            web_path="/admin/quote",
+            web_label="📄 เปิดหน้าใบเสนอราคา",
+        )]
+
+    if pact == "ppi":
+        snap = await db.ar_snapshot()
+        inv = next((i for i in (snap.get("invoices") or []) if str(i.get("invoice_id")) == tgt), None)
+        if not inv:
+            return [flex.text_message("⚠️ ไม่พบใบแจ้งหนี้นี้")]
+        if inv.get("status") not in ("unpaid", "partial"):
+            return [flex.text_message(f"⚠️ บิล {inv.get('invoice_no') or tgt} ชำระครบหรือยกเลิกแล้ว ไม่ต้องสร้าง QR รับชำระ")]
+        rem = float(inv.get("remaining") or 0)
+        if rem <= 0:
+            return [flex.text_message("⚠️ ไม่มียอดค้างชำระสำหรับบิลนี้")]
+        ref = str(inv.get("invoice_no") or tgt)
+        cust = str(inv.get("company_name") or "").strip()
+        ref_label = f"บิล {ref}" + (f" · {cust}" if cust else "")
+        await _log(f"[postback] ppi {ref}", user, line_user_id, None, "promptpay_qr_invoice")
+        return [_promptpay_card_for_amount(
+            s, user, cfg, rem,
+            ref_label=ref_label[:80],
+            web_path="/admin/ar",
+            web_label="📄 เปิดหน้าลูกหนี้",
+        )]
+
+    return [flex.text_message("⚠️ คำสั่งปุ่มไม่ถูกต้อง")]
+
+
+def _register_uo34(app: FastAPI) -> None:
+    img_headers = {
+        "Cache-Control": "no-store",
+        "X-Content-Type-Options": "nosniff",
+        "Referrer-Policy": "no-referrer",
+    }
+
+    @app.get("/api/admin/promptpay/settings")
+    async def promptpay_settings_get(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        if not (quote_caps(user)["canView"] or ar_caps(user)["canView"]):
+            raise _admin_error(403, PP_FORBIDDEN_MSG)
+        s = get_settings()
+        cfg = await _get_promptpay_cfg(s)
+        out = dict(cfg)
+        out["can_edit"] = _is_active_admin(user)
+        return JSONResponse({"ok": True, "settings": out}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/promptpay/settings")
+    async def promptpay_settings_put(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        _check_admin_csrf(request)
+        if not _is_active_admin(user):
+            raise _admin_error(403, PP_ADMIN_ONLY_MSG)
+        body = await _quote_body(request)
+        fields: dict[str, Any] = {}
+        if "promptpay_id" in body:
+            fields["promptpay_id"] = body.get("promptpay_id")
+        if "promptpay_name" in body:
+            fields["promptpay_name"] = body.get("promptpay_name")
+        if "promptpay_enabled" in body:
+            fields["promptpay_enabled"] = bool(body.get("promptpay_enabled"))
+        try:
+            await quotes.save_profile(fields, user)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        s = get_settings()
+        cfg = await _get_promptpay_cfg(s)
+        out = dict(cfg)
+        out["can_edit"] = True
+        return JSONResponse({"ok": True, "settings": out}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/invoices/{invoice_id}/promptpay-qr")
+    async def ar_invoice_promptpay_qr(
+        invoice_id: str,
+        request: Request,
+        format: str = "json",
+    ) -> Response:
+        await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        inv = next((i for i in (snap.get("invoices") or []) if str(i.get("invoice_id")) == invoice_id), None)
+        if not inv:
+            raise _admin_error(404, "ไม่พบใบแจ้งหนี้นี้")
+        if inv.get("status") not in ("unpaid", "partial"):
+            raise _admin_error(409, "ใบแจ้งหนี้นี้ชำระครบหรือยกเลิกแล้ว ไม่สามารถสร้าง QR รับชำระได้")
+        rem = float(inv.get("remaining") or 0)
+        if rem <= 0:
+            raise _admin_error(409, "ไม่มียอดค้างชำระสำหรับใบแจ้งหนี้นี้")
+        s = get_settings()
+        cfg = await _get_promptpay_cfg(s)
+        if not cfg["configured"]:
+            raise _admin_error(400, "ยังไม่ได้ตั้งค่าพร้อมเพย์รับเงิน กรุณาตั้งค่าก่อนสร้าง QR")
+        payload = promptpay.build_promptpay_payload(cfg["promptpay_id"], rem)
+        fmt = (format or "json").lower()
+        if fmt == "png":
+            return Response(content=promptpay.render_qr_png(payload), media_type="image/png", headers=img_headers)
+        if fmt == "svg":
+            return Response(content=promptpay.render_qr_svg(payload), media_type="image/svg+xml", headers=img_headers)
+        return JSONResponse(
+            {
+                "ok": True,
+                "invoice_id": inv["invoice_id"],
+                "invoice_no": inv.get("invoice_no"),
+                "company_name": inv.get("company_name"),
+                "amount": round(rem, 2),
+                "amount_text": f"{rem:,.2f}",
+                "promptpay_id_display": cfg["promptpay_id_display"],
+                "promptpay_name": cfg["promptpay_name"],
+                "target_type_label": cfg["target_type_label"],
+                "payload": payload,
+                "svg": promptpay.render_qr_svg(payload),
+                "png_url": f"/api/admin/ar/invoices/{inv['invoice_id']}/promptpay-qr?format=png",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/admin/quote/{quote_id}/promptpay-qr")
+    async def admin_quote_promptpay_qr(
+        quote_id: str,
+        request: Request,
+        format: str = "json",
+    ) -> Response:
+        await _quote_user(request)
+        try:
+            q = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        v = quotes.view(q)
+        grand = float((v.get("totals") or {}).get("grand_total") or 0)
+        if grand <= 0:
+            raise _admin_error(400, "ยอดรวมใบเสนอราคาต้องมากกว่า 0 บาท")
+        s = get_settings()
+        cfg = await _get_promptpay_cfg(s)
+        if not cfg["configured"]:
+            raise _admin_error(400, "ยังไม่ได้ตั้งค่าพร้อมเพย์รับเงิน กรุณาตั้งค่าก่อนสร้าง QR")
+        payload = promptpay.build_promptpay_payload(cfg["promptpay_id"], grand)
+        fmt = (format or "json").lower()
+        if fmt == "png":
+            return Response(content=promptpay.render_qr_png(payload), media_type="image/png", headers=img_headers)
+        if fmt == "svg":
+            return Response(content=promptpay.render_qr_svg(payload), media_type="image/svg+xml", headers=img_headers)
+        return JSONResponse(
+            {
+                "ok": True,
+                "quote_id": v["quote_id"],
+                "quote_no": v.get("quote_no"),
+                "amount": round(grand, 2),
+                "amount_text": f"{grand:,.2f}",
+                "promptpay_id_display": cfg["promptpay_id_display"],
+                "promptpay_name": cfg["promptpay_name"],
+                "target_type_label": cfg["target_type_label"],
+                "payload": payload,
+                "svg": promptpay.render_qr_svg(payload),
+                "png_url": f"/api/admin/quote/{v['quote_id']}/promptpay-qr?format=png",
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/public/quote/{token}/promptpay-qr.png")
+    async def public_quote_promptpay_qr_png(token: str) -> Response:
+        state = await quotes.find_by_token(token)
+        if not state:
+            return Response(status_code=404, headers=img_headers)
+        v = quotes.view(state)
+        grand = float((v.get("totals") or {}).get("grand_total") or 0)
+        if grand <= 0:
+            return Response(status_code=404, headers=img_headers)
+        s = get_settings()
+        cfg = await _get_promptpay_cfg(s)
+        if not cfg["configured"]:
+            return Response(status_code=404, headers=img_headers)
+        payload = promptpay.build_promptpay_payload(cfg["promptpay_id"], grand)
+        return Response(content=promptpay.render_qr_png(payload), media_type="image/png", headers=img_headers)
+
+    @app.get("/api/public/promptpay-qr.png")
+    async def public_signed_promptpay_qr_png(
+        amt: str = "",
+        ref: str = "",
+        exp: int = 0,
+        sig: str = "",
+    ) -> Response:
+        s = get_settings()
+        if not promptpay.verify_promptpay_qr_params(s.action_signing_secret, amt, ref, exp, sig):
+            return JSONResponse({"ok": False, "detail": "ลิงก์ QR ไม่ถูกต้องหรือหมดอายุ"}, status_code=403, headers=img_headers)
+        cfg = await _get_promptpay_cfg(s)
+        if not cfg["configured"]:
+            return JSONResponse({"ok": False, "detail": "ยังไม่ได้ตั้งค่าพร้อมเพย์"}, status_code=404, headers=img_headers)
+        try:
+            payload = promptpay.build_promptpay_payload(cfg["promptpay_id"], amt)
+        except promptpay.PromptPayError:
+            return JSONResponse({"ok": False, "detail": "ยอดเงินไม่ถูกต้อง"}, status_code=400, headers=img_headers)
+        return Response(content=promptpay.render_qr_png(payload), media_type="image/png", headers=img_headers)
 
 
 app = create_app()
