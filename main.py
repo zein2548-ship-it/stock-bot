@@ -20,7 +20,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, ocr, storage
+from app import db, exports, flex, imports, ocr, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -2020,6 +2020,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
     _register_uo22(app)
+    _register_uo23(app)
     return app
 
 
@@ -2929,6 +2930,9 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await accounting_summary_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "ocr_list":
         return await ocr_list_messages(text, user, line_user_id, s)
+
+    if cmd.kind == "ar_aging":
+        return await ar_line_messages(text, user, line_user_id, s)
 
     if cmd.kind == "po_list":
         return await po_list_messages(cmd, text, user, line_user_id, s)
@@ -4797,6 +4801,12 @@ AUDIT_ACTION_LABELS = {
     "PO_RECEIVE": "📥 รับสินค้าจากใบสั่งซื้อ",
     "PO_CANCEL": "❌ ยกเลิกใบสั่งซื้อ",
     "COST_UPDATE": "💰 อัปเดตต้นทุนสินค้า",
+    "CUSTOMER_SAVE": "💼 บันทึกลูกค้าโครงการ",
+    "AR_INVOICE_CREATE": "🧾 สร้างบิลลูกหนี้",
+    "AR_PAYMENT": "💵 รับชำระบิลลูกหนี้",
+    "AR_INVOICE_CANCEL": "❌ ยกเลิกบิลลูกหนี้",
+    "BULK_IMPORT": "📥 นำเข้าสินค้า CSV/Excel",
+    "BACKUP_EXPORT": "💾 สำรองข้อมูลทั้งหมด",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -5182,6 +5192,57 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
             method = "ต้นทุนเฉลี่ยจากการรับ PO" if d.get("method") == "po_moving_avg" else "กำหนดเอง"
             details = f"อัปเดตต้นทุนสินค้า {d.get('sku') or ''} ({method}" + (
                 f" · {d.get('source_ref')}" if d.get("source_ref") else "") + ") · ตัวเลขต้นทุนถูกซ่อน"
+        elif rt == db.CUSTOMER_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "update"
+            cid = str(d.get("customer_id") or "-")
+            target = cid
+            sku = None
+            action = "CUSTOMER_SAVE"
+            verb = {"create": "เพิ่มลูกค้าโครงการ", "deactivate": "ปิดใช้งานลูกค้าโครงการ"}.get(ev, "แก้ไขลูกค้าโครงการ")
+            details = (f"{verb} {cid} · {d.get('company_name') or ''}"
+                       + (f" · โครงการ {d.get('project_name')}" if d.get("project_name") else "")
+                       + f" · วงเงินเครดิต {float(d.get('credit_limit') or 0):,.2f} บาท")
+        elif rt == db.AR_INVOICE_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or ""
+            if ev != "payment":  # the payment itself is logged as ar_payment_event
+                iid_ = str(d.get("invoice_id") or "-")
+                target = iid_
+                sku = None
+                base_txt = (f"{iid_} · ลูกค้า {d.get('customer_id')}"
+                            + (f" · เอกสาร {d.get('ref_no')}" if d.get("ref_no") else "")
+                            + (f" · {d.get('installment_label')}" if d.get("installment_label") else "")
+                            + f" · ยอด {float(d.get('amount') or 0):,.2f} บาท · ครบกำหนด {d.get('due_date') or '-'}")
+                if ev == "cancel":
+                    action = "AR_INVOICE_CANCEL"
+                    details = f"ยกเลิกบิลลูกหนี้ {base_txt}"
+                else:
+                    action = "AR_INVOICE_CREATE"
+                    details = f"สร้างบิลลูกหนี้ {base_txt}"
+        elif rt == db.AR_PAYMENT_EVENT:
+            d = data or {}
+            action = "AR_PAYMENT"
+            target = str(d.get("invoice_id") or "-")
+            sku = None
+            details = (f"รับชำระ {d.get('payment_id')} ของบิล {d.get('invoice_id')} · "
+                       f"{float(d.get('amount') or 0):,.2f} บาท · {db.AR_METHOD_TH.get(d.get('method'), d.get('method'))}"
+                       + (f" · อ้างอิง {d.get('bank_ref')}" if d.get("bank_ref") else "")
+                       + (f" · จากสลิป {d.get('ocr_scan_id')}" if d.get("ocr_scan_id") else ""))
+        elif rt == db.IMPORT_EVENT:
+            d = data or {}
+            action = "BULK_IMPORT"
+            target = str(d.get("filename") or "-")
+            sku = None
+            details = (f"นำเข้าสินค้าจากไฟล์ {d.get('filename') or '-'} · สร้างใหม่ {d.get('created', 0)} · "
+                       f"อัปเดต {d.get('updated', 0)} · ไม่เปลี่ยน {d.get('unchanged', 0)} · "
+                       f"ข้ามข้อผิดพลาด {d.get('errors', 0)} · อัปเดตต้นทุน {d.get('cost_updates', 0)} รายการ")
+        elif rt == db.BACKUP_EVENT:
+            d = data or {}
+            action = "BACKUP_EXPORT"
+            target = "backup"
+            sku = None
+            details = f"ดาวน์โหลดไฟล์สำรองข้อมูลทั้งหมด (.zip) · {d.get('files', '-')} ไฟล์ · ไม่รวมรหัสผ่าน/โทเคน/คีย์ลับ"
         elif rt == db.LOW_STOCK_ALERT_EVENT:
             action = "LOW_STOCK_ALERT"
             d = data or {}
@@ -7697,6 +7758,518 @@ async def handle_po_postback(act: str, params: dict[str, list[str]], user: dict[
     head = f"✅ รับสินค้าเข้าคลัง {st.get('warehouse_code')} จาก {pid}: {got}\nสถานะ: {db.PO_STATUS_TH.get(st.get('status'))}"
     return [flex.po_card(st, show_cost=await db.can_view_cost(live), headline=head)]
 
+
+
+
+# ================================================================== UO-23: B2B CRM / AR aging, bulk import, backup export
+AR_FORBIDDEN_MSG = "ข้อมูลลูกค้าโครงการและบิลค้างชำระ (ลูกหนี้) ดูได้เฉพาะผู้ดูแลระบบ (admin) และฝ่ายขาย"
+AR_ADMIN_ONLY_MSG = "บันทึก/แก้ไขข้อมูลลูกหนี้ (สร้างบิล รับชำระ ยกเลิกบิล จัดการลูกค้า) ได้เฉพาะผู้ดูแลระบบ (admin)"
+IMPORT_ADMIN_ONLY_MSG = "นำเข้าสินค้าจาก CSV/Excel ได้เฉพาะผู้ดูแลระบบ (admin)"
+BACKUP_ADMIN_ONLY_MSG = "สำรองข้อมูลทั้งหมดได้เฉพาะผู้ดูแลระบบ (admin)"
+IMPORT_PREVIEW_TTL = 15 * 60
+_IMPORT_PREVIEWS: dict[str, dict[str, Any]] = {}
+
+
+def ar_caps(user: dict[str, Any] | None) -> dict[str, bool]:
+    role = (user or {}).get("role")
+    active = bool(user) and bool(user.get("is_active", True))
+    return {"canView": active and role in ("admin", "sales"), "canManage": active and role == "admin"}
+
+
+async def _ar_view_user(request: Request) -> dict[str, Any]:
+    user = await _logistics_session_user(request)
+    if not ar_caps(user)["canView"]:
+        raise _admin_error(403, AR_FORBIDDEN_MSG)
+    return user
+
+
+async def _ar_manage_user(request: Request) -> dict[str, Any]:
+    user = await _ar_view_user(request)
+    _check_admin_csrf(request)
+    if not ar_caps(user)["canManage"]:
+        raise _admin_error(403, AR_ADMIN_ONLY_MSG)
+    return user
+
+
+def _ar_customer_out(c: dict[str, Any]) -> dict[str, Any]:
+    out = {k: c.get(k) for k in ("customer_id", "company_name", "project_name", "contact_name", "phone", "email",
+                                 "tax_id", "address", "credit_limit", "payment_terms_days", "note", "is_active",
+                                 "outstanding_balance", "credit_available", "over_credit", "invoice_count",
+                                 "created_at", "updated_at", "updated_by")}
+    out["created_at_display"] = _uo21_time(c.get("created_at"))
+    out["updated_at_display"] = _uo21_time(c.get("updated_at"))
+    return out
+
+
+def _ar_invoice_out(v: dict[str, Any]) -> dict[str, Any]:
+    out = {k: v.get(k) for k in ("invoice_id", "customer_id", "company_name", "project_name", "ref_no", "invoice_no",
+                                 "installment_label", "issue_date", "due_date", "amount", "paid_amount", "remaining",
+                                 "status", "status_label", "aging_bucket", "aging_label", "days_overdue", "note",
+                                 "created_by", "cancel_note")}
+    out["created_at_display"] = _uo21_time(v.get("created_at"))
+    pays = []
+    for p in v.get("payments") or []:
+        q = dict(p)
+        q["recorded_at_display"] = _uo21_time(p.get("recorded_at"))
+        pays.append(q)
+    out["payments"] = pays
+    if "_credit" in v:
+        out["credit"] = v["_credit"]
+    if "_payment" in v:
+        out["payment"] = v["_payment"]
+    return out
+
+
+def _ar_filter_invoices(rows: list[dict[str, Any]], status: str | None, bucket: str | None,
+                        customer_id: str | None, q: str | None) -> list[dict[str, Any]]:
+    out = rows
+    if status and status != "all":
+        if status == "open":
+            out = [r for r in out if r["status"] in ("unpaid", "partial")]
+        else:
+            out = [r for r in out if r["status"] == status]
+    if bucket and bucket != "all":
+        if bucket == "overdue":
+            out = [r for r in out if r.get("aging_bucket") in ("overdue_1_30", "overdue_31_60", "overdue_61_plus")]
+        else:
+            out = [r for r in out if r.get("aging_bucket") == bucket]
+    if customer_id:
+        cid = customer_id.strip().upper()
+        out = [r for r in out if r.get("customer_id") == cid]
+    if q and q.strip():
+        t = q.strip().lower()
+        out = [r for r in out if t in " ".join(str(r.get(k) or "") for k in (
+            "invoice_id", "invoice_no", "ref_no", "installment_label", "company_name", "project_name",
+            "customer_id", "note")).lower()]
+    return out
+
+
+class CustomerRequest(BaseModel):
+    company_name: str | None = Field(default=None, max_length=300)
+    project_name: str | None = Field(default=None, max_length=300)
+    contact_name: str | None = Field(default=None, max_length=300)
+    phone: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=300)
+    tax_id: str | None = Field(default=None, max_length=60)
+    address: str | None = Field(default=None, max_length=800)
+    credit_limit: Any = None
+    payment_terms_days: Any = None
+    note: str | None = Field(default=None, max_length=800)
+    is_active: bool | None = None
+
+
+class ArInvoiceRequest(BaseModel):
+    customer_id: str | None = Field(default=None, max_length=32)
+    ref_no: str | None = Field(default=None, max_length=150)
+    invoice_no: str | None = Field(default=None, max_length=150)
+    installment_label: str | None = Field(default=None, max_length=300)
+    issue_date: str | None = Field(default=None, max_length=32)
+    due_date: str | None = Field(default=None, max_length=32)
+    amount: Any = None
+    note: str | None = Field(default=None, max_length=800)
+
+
+class ArPaymentRequest(BaseModel):
+    amount: Any = None
+    payment_date: str | None = Field(default=None, max_length=32)
+    method: str | None = Field(default=None, max_length=30)
+    bank_ref: str | None = Field(default=None, max_length=150)
+    ocr_scan_id: str | None = Field(default=None, max_length=40)
+    note: str | None = Field(default=None, max_length=800)
+    confirm: bool = True
+
+
+class ArCancelRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=400)
+
+
+class ImportPreviewRequest(BaseModel):
+    filename: str | None = Field(default=None, max_length=255)
+    data_base64: str | None = None
+
+
+class ImportCommitRequest(BaseModel):
+    token: str | None = Field(default=None, max_length=128)
+
+
+def _import_prune() -> None:
+    now = time.time()
+    for k in [k for k, v in _IMPORT_PREVIEWS.items() if v["expires"] < now]:
+        _IMPORT_PREVIEWS.pop(k, None)
+    if len(_IMPORT_PREVIEWS) > 50:
+        for k in sorted(_IMPORT_PREVIEWS, key=lambda k: _IMPORT_PREVIEWS[k]["expires"])[:len(_IMPORT_PREVIEWS) - 50]:
+            _IMPORT_PREVIEWS.pop(k, None)
+
+
+def _import_row_out(r: dict[str, Any]) -> dict[str, Any]:
+    return {"row": r["row"], "sku": r["sku"], "name": r.get("name"), "action": r["action"], "errors": r["errors"],
+            "changes": {k: {"old": v[0], "new": v[1], "label": db.IMPORT_FIELD_TH.get(k, k)}
+                        for k, v in (r.get("changes") or {}).items()}}
+
+
+def build_backup_zip(data: dict[str, Any]) -> tuple[bytes, dict[str, Any]]:
+    import io
+    import zipfile
+    from datetime import datetime
+
+    now = datetime.now(_bkk_tz())
+    events = data.get("business_events") or []
+    by_type: dict[str, list[dict[str, Any]]] = {}
+    for e in events:
+        d = e.get("data")
+        if isinstance(d, dict):
+            by_type.setdefault(str(e.get("response_type")), []).append(dict(d, _event_id=e["id"], _logged_at=e["created_at"]))
+
+    def latest(rt: str, key: str) -> list[dict[str, Any]]:
+        m: dict[str, dict[str, Any]] = {}
+        for d in by_type.get(rt, []):
+            if d.get(key):
+                m[str(d[key])] = d
+        return list(m.values())
+
+    csvs: dict[str, bytes] = {}
+    prods = {int(p["id"]): p for p in data.get("products") or []}
+    inv_rows = []
+    for i in data.get("inventory") or []:
+        p = prods.get(int(i.get("product_id") or 0), {})
+        inv_rows.append([i.get("sku"), p.get("name"), i.get("warehouse_code"), i.get("on_hand_qty"),
+                         i.get("reserved_qty"), i.get("incoming_qty"), i.get("available_qty"), p.get("unit")])
+    csvs["csv/inventory.csv"] = exports.to_csv(
+        ["SKU", "ชื่อสินค้า", "คลัง", "คงเหลือ", "จอง", "กำลังเข้า", "พร้อมขาย", "หน่วย"], inv_rows)
+    csvs["csv/movements.csv"] = exports.to_csv(
+        ["ID", "เวลา", "SKU", "คลัง", "ประเภท", "จำนวนเปลี่ยนแปลง", "เอกสาร", "หมายเหตุ", "ผู้ทำรายการ"],
+        [[m.get("id"), m.get("created_at"), m.get("sku"), m.get("warehouse_code"), m.get("movement_type"),
+          m.get("qty_change"), m.get("ref_no"), m.get("note"), m.get("created_by_username")]
+         for m in data.get("stock_movements") or []])
+    pays: dict[str, float] = {}
+    for p in by_type.get(db.AR_PAYMENT_EVENT, []):
+        pays[str(p.get("invoice_id"))] = pays.get(str(p.get("invoice_id")), 0.0) + float(p.get("amount") or 0)
+    custs = {c.get("customer_id"): c for c in latest(db.CUSTOMER_EVENT, "customer_id")}
+    ar_rows = []
+    for inv in latest(db.AR_INVOICE_EVENT, "invoice_id"):
+        amt = float(inv.get("amount") or 0)
+        paid = round(pays.get(str(inv.get("invoice_id")), 0.0), 2)
+        st = inv.get("status")
+        if st != "cancelled":
+            st = "paid" if paid >= amt - 0.004 else ("partial" if paid > 0 else "unpaid")
+        c = custs.get(inv.get("customer_id")) or {}
+        ar_rows.append([inv.get("invoice_id"), inv.get("invoice_no"), inv.get("customer_id"), c.get("company_name"),
+                        c.get("project_name"), inv.get("ref_no"), inv.get("installment_label"), inv.get("issue_date"),
+                        inv.get("due_date"), amt, paid, 0 if st in ("paid", "cancelled") else round(amt - paid, 2),
+                        db.AR_STATUS_TH.get(st, st)])
+    csvs["csv/ar_invoices.csv"] = exports.to_csv(
+        ["รหัสบิล", "เลขที่ใบแจ้งหนี้", "รหัสลูกค้า", "บริษัท", "โครงการ", "เอกสารอ้างอิง", "งวด", "วันที่ออกบิล",
+         "วันครบกำหนด", "ยอดบิล", "ชำระแล้ว", "คงค้าง", "สถานะ"], ar_rows)
+    acct = by_type.get(db.ACCOUNTING_EVENT, [])
+    csvs["csv/accounting.csv"] = exports.to_csv(
+        ["รหัสรายการ", "วันที่", "ประเภท", "รับ/จ่าย", "คู่ค้า", "เลขเอกสาร", "ยอดรวม", "สแกนอ้างอิง"],
+        [[a.get("entry_id"), a.get("doc_date") or a.get("created_at"), a.get("doc_type"), a.get("direction"),
+          a.get("party_name"), a.get("ref_no"), a.get("total"), a.get("scan_id")] for a in acct])
+
+    files: dict[str, bytes] = {}
+    for name in ("products", "categories", "warehouses", "inventory", "stock_movements", "reservations",
+                 "users_public", "product_images", "user_warehouses", "business_events"):
+        files[f"{name}.json"] = json.dumps(data.get(name) or [], ensure_ascii=False, indent=1, default=str).encode()
+    files.update(csvs)
+    manifest = {
+        "app": "line-stock-bot", "backup_format_version": 1, "schema": "001_schema.sql (11 tables, unchanged)",
+        "created_at_bangkok": now.isoformat(timespec="seconds"), "timezone": "Asia/Bangkok (UTC+7)",
+        "row_counts": {k: len(v) for k, v in files.items()},
+        "business_event_counts": {k: len(v) for k, v in sorted(by_type.items())},
+        "included": ["products, categories, warehouses, inventory, stock_movements, reservations, product_images",
+                     "users_public: เฉพาะ id, username, full_name, role, is_active",
+                     "user_warehouses: สิทธิ์รายคลัง",
+                     "business_events: เหตุการณ์ธุรกิจจาก chatbot_logs (ซัพพลายเออร์, PO, ต้นทุน, จัดส่ง, สแกนเอกสาร, "
+                     "บัญชี, รับคืน, นับสต็อก, ลูกค้าโครงการ, บิลลูกหนี้/รับชำระ, นำเข้าข้อมูล, สิทธิ์ผู้ใช้)"],
+        "excluded_sensitive": db.BACKUP_EXCLUDED_FIELDS,
+        "note": "ไฟล์นี้เป็นสำเนาข้อมูลธุรกิจเพื่อเก็บสำรอง ไม่ใช่ไฟล์ restore อัตโนมัติ · "
+                "ควรสำรองฐานข้อมูล Supabase เพิ่มเติมตามรอบของแพ็กเกจ",
+    }
+    files["manifest.json"] = json.dumps(manifest, ensure_ascii=False, indent=1).encode()
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        for name in sorted(files):
+            z.writestr(name, files[name])
+    return buf.getvalue(), manifest
+
+
+def _register_uo23(app: FastAPI) -> None:
+    from fastapi.responses import Response
+
+    # ------------------------------------------------ web page
+    @app.get("/admin/ar", response_class=HTMLResponse)
+    async def admin_ar_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-ar.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/ar/me")
+    async def ar_me(request: Request) -> JSONResponse:
+        user = await _ar_view_user(request)
+        perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        return JSONResponse({
+            "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
+                                 "role": user["role"]},
+            "isAdmin": user["role"] == "admin", "caps": ar_caps(user),
+            "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
+            "canManageLogistics": await db.can_manage_logistics(user),
+            "canManageOcr": await db.can_manage_ocr(user),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "statuses": db.AR_STATUS_TH, "buckets": db.AR_BUCKET_TH, "methods": db.AR_METHOD_TH,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/summary")
+    async def ar_summary(request: Request) -> JSONResponse:
+        await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        return JSONResponse({"ok": True, "summary": snap["summary"]}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/customers")
+    async def ar_customers(request: Request, q: str | None = None, include_inactive: bool = True) -> JSONResponse:
+        user = await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        rows = snap["customers"]
+        if not include_inactive:
+            rows = [c for c in rows if c.get("is_active", True)]
+        if q and q.strip():
+            t = q.strip().lower()
+            rows = [c for c in rows if t in " ".join(str(c.get(k) or "") for k in (
+                "customer_id", "company_name", "project_name", "contact_name", "phone", "tax_id")).lower()]
+        return JSONResponse({"ok": True, "items": [_ar_customer_out(c) for c in rows], "caps": ar_caps(user)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ar/customers")
+    async def ar_customer_create(payload: CustomerRequest, request: Request) -> JSONResponse:
+        me = await _ar_manage_user(request)
+        try:
+            st = await db.save_customer(payload.model_dump(exclude_unset=True), me)
+        except db.ArError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        snap = await db.ar_snapshot()
+        c = next(x for x in snap["customers"] if x["customer_id"] == st["customer_id"])
+        return JSONResponse({"ok": True, "customer": _ar_customer_out(c)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/ar/customers/{customer_id}")
+    async def ar_customer_update(customer_id: str, payload: CustomerRequest, request: Request) -> JSONResponse:
+        me = await _ar_manage_user(request)
+        try:
+            st = await db.save_customer(payload.model_dump(exclude_unset=True), me, customer_id=customer_id)
+        except db.ArError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        snap = await db.ar_snapshot()
+        c = next(x for x in snap["customers"] if x["customer_id"] == st["customer_id"])
+        return JSONResponse({"ok": True, "customer": _ar_customer_out(c)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/customers/{customer_id}")
+    async def ar_customer_get(customer_id: str, request: Request) -> JSONResponse:
+        await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        cid = customer_id.strip().upper()
+        c = next((x for x in snap["customers"] if x["customer_id"] == cid), None)
+        if not c:
+            raise _admin_error(404, "ไม่พบลูกค้าโครงการนี้")
+        invs = [v for v in snap["invoices"] if v["customer_id"] == cid]
+        return JSONResponse({"ok": True, "customer": _ar_customer_out(c),
+                             "invoices": [_ar_invoice_out(v) for v in invs]}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/invoices")
+    async def ar_invoices(request: Request, status: str | None = None, bucket: str | None = None,
+                          customer_id: str | None = None, q: str | None = None) -> JSONResponse:
+        user = await _ar_view_user(request)
+        if status and status not in ("all", "open") and status not in db.AR_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        if bucket and bucket not in ("all", "overdue") and bucket not in db.AR_BUCKETS:
+            raise _admin_error(400, "ช่วงอายุหนี้ไม่ถูกต้อง")
+        snap = await db.ar_snapshot()
+        rows = _ar_filter_invoices(snap["invoices"], status, bucket, customer_id, (q or "")[:100])
+        return JSONResponse({"ok": True, "items": [_ar_invoice_out(v) for v in rows[:1000]],
+                             "summary": snap["summary"], "caps": ar_caps(user)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ar/invoices")
+    async def ar_invoice_create(payload: ArInvoiceRequest, request: Request) -> JSONResponse:
+        me = await _ar_manage_user(request)
+        try:
+            inv = await db.create_ar_invoice(payload.model_dump(), me)
+        except db.ArError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        out = _ar_invoice_out(inv)
+        warn = None
+        if (out.get("credit") or {}).get("over_credit"):
+            cr = out["credit"]
+            warn = (f"⚠️ เกินวงเงินเครดิต: ลูกค้า {inv.get('company_name') or inv.get('customer_id')} ค้างชำระ "
+                    f"{cr['outstanding_balance']:,.2f} บาท เกินวงเงิน {cr['credit_limit']:,.2f} บาท")
+        return JSONResponse({"ok": True, "invoice": out, "warning": warn}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/ocr-candidates")
+    async def ar_ocr_candidates(request: Request) -> JSONResponse:
+        await _ar_view_user(request)
+        return JSONResponse({"ok": True, "items": await db.ar_ocr_candidates()}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/ar/invoices/{invoice_id}")
+    async def ar_invoice_get(invoice_id: str, request: Request) -> JSONResponse:
+        await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        iid = invoice_id.strip().upper()
+        v = next((x for x in snap["invoices"] if x["invoice_id"] == iid), None)
+        if not v:
+            raise _admin_error(404, "ไม่พบบิลนี้")
+        return JSONResponse({"ok": True, "invoice": _ar_invoice_out(v)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ar/invoices/{invoice_id}/payments")
+    async def ar_payment_create(invoice_id: str, payload: ArPaymentRequest, request: Request) -> JSONResponse:
+        me = await _ar_manage_user(request)
+        if not payload.confirm:
+            raise _admin_error(400, "กรุณายืนยันการบันทึกรับชำระก่อน")
+        try:
+            inv = await db.record_ar_payment(invoice_id, payload.model_dump(), me)
+        except db.ArError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "invoice": _ar_invoice_out(inv)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ar/invoices/{invoice_id}/cancel")
+    async def ar_invoice_cancel(invoice_id: str, request: Request,
+                                payload: ArCancelRequest | None = None) -> JSONResponse:
+        me = await _ar_manage_user(request)
+        try:
+            inv = await db.cancel_ar_invoice(invoice_id, me, payload.note if payload else None)
+        except db.ArError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "invoice": _ar_invoice_out(inv)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/ar")
+    async def export_ar(request: Request, format: str | None = "csv", status: str | None = None,
+                        bucket: str | None = None, customer_id: str | None = None, q: str | None = None) -> Response:
+        await _ar_view_user(request)
+        snap = await db.ar_snapshot()
+        rows = _ar_filter_invoices(snap["invoices"], status, bucket if bucket in db.AR_BUCKETS + ("overdue",) else None,
+                                   customer_id, (q or "")[:100])
+        headers = ["รหัสบิล", "เลขที่ใบแจ้งหนี้", "รหัสลูกค้า", "บริษัท", "โครงการ", "เอกสารอ้างอิง", "งวด",
+                   "วันที่ออกบิล", "วันครบกำหนด", "ยอดบิล (บาท)", "ชำระแล้ว (บาท)", "คงค้าง (บาท)", "สถานะ",
+                   "อายุหนี้", "วันเกินกำหนด", "หมายเหตุ", "สร้างโดย"]
+        out = [[v.get("invoice_id"), v.get("invoice_no") or "", v.get("customer_id"), v.get("company_name") or "",
+                v.get("project_name") or "", v.get("ref_no") or "", v.get("installment_label") or "",
+                v.get("issue_date") or "", v.get("due_date") or "", v.get("amount"), v.get("paid_amount"),
+                v.get("remaining"), v.get("status_label"), v.get("aging_label") or "",
+                "" if v.get("days_overdue") is None else max(0, int(v["days_overdue"])), v.get("note") or "",
+                v.get("created_by") or ""] for v in rows]
+        return _export_response(format, "ar-invoices", "ลูกหนี้", headers, out)
+
+    # ------------------------------------------------ bulk import (admin only, dry-run first)
+    async def _import_admin(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        if user["role"] != "admin":
+            raise _admin_error(403, IMPORT_ADMIN_ONLY_MSG)
+        return user
+
+    @app.get("/api/admin/catalog/import/template")
+    async def import_template(request: Request, format: str | None = "csv", example: bool = True) -> Response:
+        await _import_admin(request)
+        f = (format or "csv").strip().lower()
+        if f not in ("csv", "xlsx"):
+            raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ csv หรือ xlsx)")
+        rows = imports.template_rows(example)
+        if f == "csv":
+            content, media = exports.to_csv(imports.TEMPLATE_COLUMNS, rows), "text/csv; charset=utf-8"
+        else:
+            content = exports.to_xlsx("products", imports.TEMPLATE_COLUMNS, rows)
+            media = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+        return Response(content=content, media_type=media, headers={
+            "Content-Disposition": f'attachment; filename="product-import-template.{f}"',
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.post("/api/admin/catalog/import/preview")
+    async def import_preview(payload: ImportPreviewRequest, request: Request) -> JSONResponse:
+        import base64
+        import secrets
+
+        me = await _import_admin(request)
+        _check_admin_csrf(request)
+        raw_b64 = payload.data_base64 or ""
+        if not raw_b64:
+            raise _admin_error(400, "กรุณาเลือกไฟล์ CSV หรือ Excel (.xlsx)")
+        if "," in raw_b64[:100] and raw_b64.lstrip().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if len(raw_b64) > (imports.MAX_FILE_BYTES * 4) // 3 + 1024:
+            raise _admin_error(413, "ไฟล์ใหญ่เกิน 5 MB")
+        try:
+            data = base64.b64decode(raw_b64, validate=False)
+        except Exception:
+            raise _admin_error(400, "อ่านไฟล์ไม่สำเร็จ") from None
+        try:
+            parsed = imports.parse_table(payload.filename, data)
+        except imports.ImportFileError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        if not parsed["rows"]:
+            raise _admin_error(400, "ไม่พบข้อมูลสินค้าในไฟล์")
+        result = await db.import_preview_rows(parsed["rows"])
+        _import_prune()
+        token = secrets.token_urlsafe(24)
+        _IMPORT_PREVIEWS[token] = {"user_id": int(me["id"]), "expires": time.time() + IMPORT_PREVIEW_TTL,
+                                   "rows": result["rows"], "counts": result["counts"],
+                                   "filename": payload.filename, "committed": False}
+        return JSONResponse({"ok": True, "token": token, "kind": parsed["kind"], "counts": result["counts"],
+                             "total": result["total"], "expires_in": IMPORT_PREVIEW_TTL,
+                             "columns": sorted(parsed["columns"]),
+                             "rows": [_import_row_out(r) for r in result["rows"][:2000]],
+                             "valid_changes": result["counts"]["create"] + result["counts"]["update"]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/catalog/import/commit")
+    async def import_commit(payload: ImportCommitRequest, request: Request) -> JSONResponse:
+        me = await _import_admin(request)
+        _check_admin_csrf(request)
+        _import_prune()
+        tok = (payload.token or "").strip()
+        staged = _IMPORT_PREVIEWS.get(tok) if tok else None
+        if not staged:
+            raise _admin_error(404, "ไม่พบผลตรวจสอบ หรือผลตรวจสอบหมดอายุ (15 นาที) กรุณาอัปโหลดและตรวจสอบใหม่")
+        if staged["user_id"] != int(me["id"]):
+            raise _admin_error(403, "ผลตรวจสอบนี้เป็นของผู้ใช้อื่น")
+        if staged["committed"] or staged.get("busy"):
+            raise _admin_error(409, "รายการนำเข้านี้ถูกยืนยันไปแล้ว (ป้องกันการนำเข้าซ้ำ)")
+        staged["busy"] = True
+        try:
+            res = await db.import_commit_rows(staged["rows"], me, staged.get("filename"), staged["counts"])
+        except db.ImportError_ as exc:
+            staged["busy"] = False
+            raise _admin_error(exc.status, exc.message) from None
+        except Exception:
+            staged["busy"] = False
+            raise
+        staged["committed"] = True
+        return JSONResponse({"ok": True, **res, "unchanged": staged["counts"]["unchanged"],
+                             "skipped_errors": staged["counts"]["error"]}, headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------ backup export
+    @app.get("/api/admin/backup/export")
+    async def backup_export(request: Request) -> Response:
+        from datetime import datetime
+
+        user = await _logistics_session_user(request)
+        if user["role"] != "admin":
+            raise _admin_error(403, BACKUP_ADMIN_ONLY_MSG)
+        data = await db.backup_collect()
+        content, manifest = build_backup_zip(data)
+        await db.write_audit(db.BACKUP_EVENT, int(user["id"]),
+                             {"files": len(manifest["row_counts"]), "bytes": len(content)})
+        stamp = datetime.now(_bkk_tz()).strftime("%Y%m%d-%H%M")
+        return Response(content=content, media_type="application/zip", headers={
+            "Content-Disposition": f'attachment; filename="stock-bot-backup-{stamp}.zip"',
+            "Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+
+# ---------------------------- UO-23 LINE
+async def ar_line_messages(text: str, user: dict[str, Any], line_user_id: str | None,
+                           s: Settings) -> list[dict[str, Any]]:
+    if not ar_caps(user)["canView"]:
+        await _log(text, user, line_user_id, None, "ar_view_forbidden")
+        return [flex.text_message("⛔ " + AR_FORBIDDEN_MSG)]
+    snap = await db.ar_snapshot()
+    await _log(text, user, line_user_id, None, "ar_view")
+    return [flex.ar_aging_card(snap["summary"], snap["invoices"], _web_url(s, "/admin/ar"))]
 
 
 

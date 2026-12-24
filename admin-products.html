@@ -102,6 +102,10 @@
     .modal-body { padding: 20px 18px 18px; max-height: 88vh; overflow-y: auto; }
     .modal-body h2 { margin: 0 0 6px; font-size: 19px; }
     .modal-actions { display: flex; gap: 8px; justify-content: flex-end; margin-top: 18px; flex-wrap: wrap; }
+    #importDialog th, #importDialog td { border-bottom: 1px solid #e5e7eb; padding: 6px; text-align: left; vertical-align: top; }
+    #importDialog input[type=file] { width: 100%; max-width: 100%; }
+    .imp-create { color: #166534; font-weight: 700; white-space: nowrap; } .imp-update { color: #1e40af; font-weight: 700; white-space: nowrap; }
+    .imp-error { color: #991b1b; font-weight: 700; white-space: nowrap; } .imp-unchanged { color: #6b7280; white-space: nowrap; }
     .form-error { margin-top: 12px; }
     .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
     .inline { display: flex; gap: 6px; }
@@ -184,6 +188,7 @@
         <a href="/admin/rma">↩️ คืน/ชำรุด</a>
         <a href="/admin/stocktake">📋 นับสต็อก</a>
         <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
+        <a href="/admin/ar">💼 ลูกค้า/ลูกหนี้</a>
         <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
@@ -203,6 +208,7 @@
         <input id="searchBox" type="search" placeholder="ค้นหา SKU / ชื่อ / บาร์โค้ด / แบรนด์" aria-label="ค้นหาสินค้า" />
         <select id="catFilter" aria-label="กรองตามหมวดหมู่"><option value="">ทุกหมวดหมู่</option></select>
         <button id="addBtn" type="button" class="btn primary add-desktop">+ เพิ่มสินค้าใหม่</button>
+        <button id="importBtn" type="button" class="btn" hidden>📥 นำเข้า CSV/Excel</button>
       </div>
 
       <div class="table-wrap">
@@ -222,6 +228,39 @@
     </main>
     <button id="fabAdd" type="button" class="btn primary fab">+ เพิ่มสินค้าใหม่</button>
   </section>
+
+  <!-- ======================= UO-23: BULK IMPORT ======================= -->
+  <dialog id="importDialog" aria-labelledby="importTitle" style="max-width:760px">
+    <div class="modal-body">
+      <h2 id="importTitle">📥 นำเข้าสินค้าจาก CSV / Excel</h2>
+      <p class="hint">ขั้นที่ 1: อัปโหลดไฟล์เพื่อ <b>ตรวจสอบก่อน (Dry-run)</b> ระบบจะยังไม่บันทึกอะไร · ขั้นที่ 2: ตรวจผลต่างแล้วกด <b>ยืนยันนำเข้าข้อมูล</b></p>
+      <div class="imp-actions" style="display:flex;gap:8px;flex-wrap:wrap;margin:8px 0">
+        <a class="btn small" id="impTplCsv" href="/api/admin/catalog/import/template?format=csv">⬇️ ไฟล์ตัวอย่าง .csv</a>
+        <a class="btn small" id="impTplXlsx" href="/api/admin/catalog/import/template?format=xlsx">⬇️ ไฟล์ตัวอย่าง .xlsx</a>
+      </div>
+      <p class="hint">คอลัมน์: sku, name, category, brand, unit, sale_price, min_stock_level, barcode, description, cost_price · ช่องที่เว้นว่างในแถวแก้ไข = ไม่เปลี่ยนค่าเดิม · รองรับ CSV ภาษาไทยจาก Excel (UTF-8 / TIS-620) · สูงสุด 2,000 แถว / 5 MB</p>
+      <label for="impFile" style="display:block;font-weight:600;margin:10px 0 6px">เลือกไฟล์ (.csv หรือ .xlsx)</label>
+      <input id="impFile" type="file" accept=".csv,.xlsx,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" />
+      <div id="impError" class="banner" role="alert" hidden style="margin-top:8px"></div>
+      <div id="impSummary" hidden style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+        <span class="pill">สร้างใหม่<b id="impCreate">0</b></span>
+        <span class="pill">อัปเดต<b id="impUpdate">0</b></span>
+        <span class="pill">ไม่เปลี่ยน<b id="impSame">0</b></span>
+        <span class="pill warn">ข้อผิดพลาด<b id="impErr">0</b></span>
+      </div>
+      <div id="impTableWrap" class="table-wrap" hidden style="margin-top:10px;max-height:46vh;overflow:auto">
+        <table style="width:100%;border-collapse:collapse;font-size:13px">
+          <thead><tr><th>แถว</th><th>SKU</th><th>ชื่อสินค้า</th><th>ผล</th><th>รายละเอียด / การเปลี่ยนแปลง</th></tr></thead>
+          <tbody id="impRows"></tbody>
+        </table>
+      </div>
+      <div class="modal-actions">
+        <button id="impClose" type="button" class="btn">ปิด</button>
+        <button id="impPreviewBtn" type="button" class="btn">🔎 ตรวจสอบไฟล์</button>
+        <button id="impCommitBtn" type="button" class="btn primary" disabled>✅ ยืนยันนำเข้าข้อมูล</button>
+      </div>
+    </div>
+  </dialog>
 
   <!-- ======================= ADD / EDIT PRODUCT ======================= -->
   <dialog id="productDialog" aria-labelledby="productDialogTitle">
@@ -549,6 +588,7 @@
         var show = canEdit();
         $("addBtn").hidden = !show;
         $("fabAdd").hidden = !show;
+        if ($("importBtn")) $("importBtn").hidden = !(state.me && state.me.role === "admin");
       }
 
       function fillDeleteInfo(p) {
@@ -1162,6 +1202,86 @@
         timer = setTimeout(load, 400);
       }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
       setTimeout(load, 800);
+    })();
+  </script>
+  <script>
+    (function () {
+      "use strict";
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function banner(text) { var b = $("impError"); b.textContent = text || ""; b.hidden = !text; }
+      async function call(path, body) {
+        var res = await fetch(path, { method: "POST", headers: Object.assign({ "Content-Type": "application/json" }, CSRF), credentials: "same-origin", cache: "no-store", body: JSON.stringify(body) });
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) { var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่ส่งไม่ถูกต้อง"; throw new Error(d || ("เกิดข้อผิดพลาด (" + res.status + ")")); }
+        return data;
+      }
+      var token = null;
+      var LABELS = { create: "🆕 ใหม่", update: "✏️ แก้ไข", unchanged: "เหมือนเดิม", error: "❌ ผิดพลาด" };
+      function resetPreview() {
+        token = null; $("impSummary").hidden = true; $("impTableWrap").hidden = true; clear($("impRows")); $("impCommitBtn").disabled = true;
+      }
+      function fmtV(v) { return v === null || v === undefined || v === "" ? "-" : String(v); }
+      function renderPreview(d) {
+        token = d.token;
+        $("impCreate").textContent = d.counts.create; $("impUpdate").textContent = d.counts.update;
+        $("impSame").textContent = d.counts.unchanged; $("impErr").textContent = d.counts.error;
+        $("impSummary").hidden = false;
+        var tb = $("impRows"); clear(tb);
+        (d.rows || []).forEach(function (r) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", r.row)); tr.appendChild(el("td", "", r.sku || "-")); tr.appendChild(el("td", "", r.name || "-"));
+          tr.appendChild(el("td", "imp-" + r.action, LABELS[r.action] || r.action));
+          var td = el("td");
+          (r.errors || []).forEach(function (e) { td.appendChild(el("div", "", "• " + e)); });
+          Object.keys(r.changes || {}).forEach(function (k) {
+            var c = r.changes[k];
+            td.appendChild(el("div", "", r.action === "create" ? c.label + ": " + fmtV(c.new) : c.label + ": " + fmtV(c.old) + " → " + fmtV(c.new)));
+          });
+          tr.appendChild(td); tb.appendChild(tr);
+        });
+        $("impTableWrap").hidden = false;
+        $("impCommitBtn").disabled = !(d.valid_changes > 0);
+      }
+      function readFile(f) {
+        return new Promise(function (resolve, reject) {
+          var r = new FileReader();
+          r.onload = function () { resolve(String(r.result || "")); };
+          r.onerror = function () { reject(new Error("อ่านไฟล์ไม่สำเร็จ")); };
+          r.readAsDataURL(f);
+        });
+      }
+      $("importBtn").addEventListener("click", function () { banner(""); resetPreview(); $("impFile").value = ""; $("importDialog").showModal(); });
+      $("impClose").addEventListener("click", function () { $("importDialog").close(); });
+      $("impFile").addEventListener("change", function () { banner(""); resetPreview(); });
+      $("impPreviewBtn").addEventListener("click", async function () {
+        var f = $("impFile").files && $("impFile").files[0];
+        if (!f) { banner("กรุณาเลือกไฟล์ CSV หรือ Excel (.xlsx)"); return; }
+        if (f.size > 5 * 1024 * 1024) { banner("ไฟล์ใหญ่เกิน 5 MB"); return; }
+        banner(""); resetPreview();
+        $("impPreviewBtn").disabled = true;
+        try {
+          var b64 = await readFile(f);
+          var d = await call("/api/admin/catalog/import/preview", { filename: f.name, data_base64: b64 });
+          renderPreview(d);
+        } catch (e) { banner(e.message); }
+        $("impPreviewBtn").disabled = false;
+      });
+      $("impCommitBtn").addEventListener("click", async function () {
+        if (!token) return;
+        if (!window.confirm("ยืนยันนำเข้าข้อมูลสินค้าตามผลตรวจสอบนี้?")) return;
+        $("impCommitBtn").disabled = true;
+        try {
+          var d = await call("/api/admin/catalog/import/commit", { token: token });
+          token = null;
+          banner("");
+          var t = el("div", "toast ok", "นำเข้าสำเร็จ: สร้างใหม่ " + d.created + " · อัปเดต " + d.updated + " · ข้ามข้อผิดพลาด " + d.skipped_errors);
+          $("toasts").appendChild(t); setTimeout(function () { t.remove(); }, 5000);
+          setTimeout(function () { location.reload(); }, 1200);
+        } catch (e) { banner(e.message); $("impCommitBtn").disabled = false; }
+      });
     })();
   </script>
 </body>

@@ -124,6 +124,10 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-23: AR aging / overdue bills (checked before search).
+    if low in AR_WORDS:
+        return Command("ar_aging")
+
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
     if _u22 is not None:
@@ -742,3 +746,7 @@ def _parse_uo22(cleaned: str, low: str) -> Command | None:
     if len(parts) == 2 and parts[0] == "ใบสั่งซื้อ" and parts[1].upper().startswith("PO-"):
         return Command("po_list", query=parts[1].upper())
     return None
+
+
+# ------------------------------------------------------------------ UO-23: AR aging
+AR_WORDS = {"บิลค้างชำระ", "ลูกหนี้", "ar", "บิลเกินกำหนด", "อายุหนี้", "บิลค้าง", "ar aging"}

@@ -177,6 +177,7 @@
         <a href="/admin/rma">↩️ คืน/ชำรุด</a>
         <a href="/admin/stocktake">📋 นับสต็อก</a>
         <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
+        <a href="/admin/ar">💼 ลูกค้า/ลูกหนี้</a>
         <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
@@ -212,6 +213,11 @@
         <span id="pageInfo" class="hint"></span>
         <button id="nextBtn" type="button" class="btn">ถัดไป →</button>
       </div>
+      <section id="backupPanel" style="background:#fff;border:1px solid #e5e7eb;border-radius:14px;padding:14px;margin-top:16px">
+        <h2 style="font-size:16px;margin:0 0 6px">💾 สำรองข้อมูลทั้งหมด</h2>
+        <p class="hint" style="margin:0 0 8px">ดาวน์โหลดไฟล์ .zip รวมข้อมูลสินค้า คลัง สต็อก การเคลื่อนไหว การจอง ผู้ใช้ (เฉพาะข้อมูลทั่วไป) เหตุการณ์ธุรกิจ (ลูกค้าโครงการ ลูกหนี้ PO จัดส่ง เอกสาร/บัญชี ฯลฯ) และ CSV สรุป · <b>ไม่รวม</b> รหัสผ่าน/แฮชรหัสผ่าน, session, ลิงก์ติดตามพัสดุ, API keys/คีย์ลับ · ดูรายละเอียดใน manifest.json และคู่มือ</p>
+        <a id="backupBtn" class="btn primary" href="/api/admin/backup/export" download>💾 สำรองข้อมูลทั้งหมด (.zip)</a>
+      </section>
     </main>
   </section>
   <div id="toasts" aria-live="polite"></div>

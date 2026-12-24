@@ -2326,6 +2326,7 @@ AUDIT_LOG_TYPES = (
     "user_perm_ocr", "ocr_scan", "accounting_entry",  # UO-20
     "rma_event", "stocktake_event",  # UO-21
     "user_perm_cost", "supplier_event", "po_event", "product_cost_event",  # UO-22
+    "customer_event", "ar_invoice_event", "ar_payment_event", "bulk_import_event", "backup_export_event",  # UO-23
 )
 
 
@@ -5474,3 +5475,784 @@ async def incoming_eta_map() -> dict[tuple[int, int], str]:
 async def incoming_eta_for_product(product_id: int) -> dict[int, str]:
     m = await incoming_eta_map()
     return {wh: eta for (pid, wh), eta in m.items() if pid == int(product_id)}
+
+
+# ================================================================== UO-23: B2B project customers (CRM), AR invoices / payments
+CUSTOMER_EVENT = "customer_event"
+AR_INVOICE_EVENT = "ar_invoice_event"
+AR_PAYMENT_EVENT = "ar_payment_event"
+IMPORT_EVENT = "bulk_import_event"
+BACKUP_EVENT = "backup_export_event"
+
+AR_STATUSES = ("unpaid", "partial", "paid", "cancelled")
+AR_STATUS_TH = {"unpaid": "ยังไม่ชำระ", "partial": "ชำระบางส่วน", "paid": "ชำระครบ", "cancelled": "ยกเลิก"}
+AR_BUCKETS = ("not_due", "due_soon", "overdue_1_30", "overdue_31_60", "overdue_61_plus")
+AR_BUCKET_TH = {"not_due": "ยังไม่ครบกำหนด", "due_soon": "ใกล้ครบกำหนด (ภายใน 7 วัน)",
+                "overdue_1_30": "เกินกำหนด 1–30 วัน", "overdue_31_60": "เกินกำหนด 31–60 วัน",
+                "overdue_61_plus": "เกินกำหนด > 60 วัน"}
+AR_METHODS = ("bank_transfer", "cheque", "cash", "other")
+AR_METHOD_TH = {"bank_transfer": "โอนเงิน", "cheque": "เช็ค", "cash": "เงินสด", "other": "อื่น ๆ"}
+
+
+class ArError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _ar_money(v: Any, label: str, allow_zero: bool = False) -> float:
+    from decimal import Decimal, InvalidOperation
+
+    if v is None or (isinstance(v, str) and not v.strip()):
+        raise ArError(f"กรุณาระบุ{label}")
+    try:
+        d = Decimal(str(v).replace(",", "").strip())
+    except (InvalidOperation, ValueError):
+        raise ArError(f"{label}ต้องเป็นตัวเลข") from None
+    if not d.is_finite():
+        raise ArError(f"{label}ต้องเป็นตัวเลข")
+    if d < 0 or (d == 0 and not allow_zero):
+        raise ArError(f"{label}ต้องมากกว่า 0")
+    if d > Decimal("9999999999"):
+        raise ArError(f"{label}สูงเกินกว่าที่ระบบรองรับ")
+    return float(d.quantize(Decimal("0.01")))
+
+
+def parse_ar_date(v: Any, label: str = "วันที่") -> str | None:
+    """Accept YYYY-MM-DD or DD/MM/YYYY (Buddhist year >= 2400 converted). Returns ISO date or None if empty."""
+    from datetime import date
+
+    if v is None:
+        return None
+    t = str(v).strip()
+    if not t:
+        return None
+    t = t[:10] if "T" in t else t
+    try:
+        if re.fullmatch(r"\d{4}-\d{1,2}-\d{1,2}", t):
+            y, m, d = (int(x) for x in t.split("-"))
+        elif re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", t):
+            d, m, y = (int(x) for x in t.split("/"))
+        else:
+            raise ValueError
+        if y >= 2400:
+            y -= 543
+        return date(y, m, d).isoformat()
+    except ValueError:
+        raise ArError(f"{label}ไม่ถูกต้อง (ใช้รูปแบบ ปปปป-ดด-วว)") from None
+
+
+def ar_aging(due_date: str | None, today: Any = None) -> tuple[str, int]:
+    """Return (bucket, days_overdue) using Bangkok calendar dates. days_overdue < 0 means days remaining."""
+    from datetime import date
+
+    today = today or _bkk_today()
+    if isinstance(today, str):
+        today = date.fromisoformat(today)
+    if not due_date:
+        return "not_due", 0
+    due = date.fromisoformat(str(due_date)[:10])
+    over = (today - due).days
+    if over <= 0:
+        return ("due_soon" if -over <= 7 else "not_due"), over
+    if over <= 30:
+        return "overdue_1_30", over
+    if over <= 60:
+        return "overdue_31_60", over
+    return "overdue_61_plus", over
+
+
+def _r2(v: Any) -> float:
+    return round(float(v or 0) + 0.0, 2)
+
+
+async def _ar_rows(event: str, conn: Any | None = None) -> list[dict[str, Any]]:
+    try:
+        return await _rows_of_type(event, conn)
+    except RuntimeError:
+        return []
+    except Exception:
+        log.exception("uo23 event read failed")
+        return []
+
+
+async def _ar_latest(event: str, key: str, conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    latest: dict[str, dict[str, Any]] = {}
+    for d in await _ar_rows(event, conn):
+        k = str(d.get(key) or "")
+        if k:
+            latest[k] = d
+    return latest
+
+
+async def _ar_lock(conn: Any) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo23:ar",))
+
+
+def _customer_fields(fields: dict[str, Any], partial: bool) -> dict[str, Any]:
+    limits = {"company_name": 200, "project_name": 200, "contact_name": 200, "phone": 50, "email": 200,
+              "tax_id": 30, "address": 500, "note": 500}
+    out: dict[str, Any] = {}
+    for k, lim in limits.items():
+        if partial and k not in fields:
+            continue
+        v = " ".join(str(fields.get(k) or "").split()) if k != "address" else str(fields.get(k) or "").strip()
+        if len(v) > lim:
+            raise ArError(f"ข้อมูลยาวเกิน {lim} ตัวอักษร")
+        out[k] = v or None
+    if not partial or "credit_limit" in fields:
+        v = fields.get("credit_limit")
+        out["credit_limit"] = 0.0 if v in (None, "") else _ar_money(v, "วงเงินเครดิต", allow_zero=True)
+    if not partial or "payment_terms_days" in fields:
+        v = fields.get("payment_terms_days")
+        if v in (None, ""):
+            out["payment_terms_days"] = 30
+        else:
+            try:
+                n = int(str(v).strip())
+            except ValueError:
+                raise ArError("เงื่อนไขชำระเงิน (วัน) ต้องเป็นจำนวนเต็ม") from None
+            if n < 0 or n > 365:
+                raise ArError("เงื่อนไขชำระเงิน (วัน) ต้องอยู่ระหว่าง 0–365")
+            out["payment_terms_days"] = n
+    if "is_active" in fields and fields.get("is_active") is not None:
+        out["is_active"] = bool(fields.get("is_active"))
+    if (not partial or "company_name" in out) and not out.get("company_name"):
+        raise ArError("กรุณาระบุชื่อบริษัท/ลูกค้าโครงการ")
+    return out
+
+
+async def save_customer(fields: dict[str, Any], actor: dict[str, Any], customer_id: str | None = None) -> dict[str, Any]:
+    clean = _customer_fields(fields, partial=bool(customer_id))
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ar_lock(conn)
+            latest = await _ar_latest(CUSTOMER_EVENT, "customer_id", conn)
+            if customer_id:
+                cid = customer_id.strip().upper()
+                if cid not in latest:
+                    raise ArError("ไม่พบลูกค้าโครงการนี้", 404)
+                state = dict(latest[cid])
+                state.update(clean)
+                state["last_event"] = "deactivate" if clean.get("is_active") is False else "update"
+            else:
+                nums = [int(k[5:]) for k in latest if k.startswith("CUST-") and k[5:].isdigit()]
+                cid = f"CUST-{(max(nums) + 1 if nums else 1):04d}"
+                state = {"customer_id": cid, "company_name": None, "project_name": None, "contact_name": None,
+                         "phone": None, "email": None, "tax_id": None, "address": None, "credit_limit": 0.0,
+                         "payment_terms_days": 30, "note": None, "is_active": True,
+                         "created_at": now, "created_by": actor.get("username")}
+                state.update(clean)
+                state["last_event"] = "create"
+            state["updated_at"] = now
+            state["updated_by"] = actor.get("username")
+            await _uo21_append(conn, CUSTOMER_EVENT, state, actor, None)
+    return state
+
+
+async def _ar_payments_by_invoice(conn: Any | None = None) -> tuple[dict[str, list[dict[str, Any]]], set[str]]:
+    by_inv: dict[str, list[dict[str, Any]]] = {}
+    ocr_used: set[str] = set()
+    for p in await _ar_rows(AR_PAYMENT_EVENT, conn):
+        by_inv.setdefault(str(p.get("invoice_id") or ""), []).append(p)
+        if p.get("ocr_scan_id"):
+            ocr_used.add(str(p["ocr_scan_id"]).upper())
+    return by_inv, ocr_used
+
+
+def _ar_invoice_view(inv: dict[str, Any], payments: list[dict[str, Any]], customers: dict[str, dict[str, Any]],
+                     today: Any = None) -> dict[str, Any]:
+    out = {k: v for k, v in inv.items() if not k.startswith("_")}
+    amount = _r2(inv.get("amount"))
+    paid = _r2(sum(float(p.get("amount") or 0) for p in payments))
+    status = inv.get("status") or "unpaid"
+    if status != "cancelled":
+        status = "paid" if paid >= amount - 0.004 else ("partial" if paid > 0 else "unpaid")
+    remaining = 0.0 if status in ("paid", "cancelled") else _r2(max(0.0, amount - paid))
+    cust = customers.get(str(inv.get("customer_id") or "")) or {}
+    out.update({
+        "amount": amount, "paid_amount": paid, "remaining": remaining, "status": status,
+        "status_label": AR_STATUS_TH.get(status, status),
+        "company_name": cust.get("company_name"), "project_name": cust.get("project_name"),
+        "payments": [{k: p.get(k) for k in ("payment_id", "amount", "payment_date", "method", "bank_ref",
+                                            "ocr_scan_id", "note", "recorded_by", "recorded_at")}
+                     for p in payments],
+    })
+    for p in out["payments"]:
+        p["method_label"] = AR_METHOD_TH.get(p.get("method"), p.get("method"))
+    if status in ("unpaid", "partial"):
+        bucket, over = ar_aging(inv.get("due_date"), today)
+        out["aging_bucket"] = bucket
+        out["aging_label"] = AR_BUCKET_TH[bucket]
+        out["days_overdue"] = over
+    else:
+        out["aging_bucket"] = None
+        out["aging_label"] = None
+        out["days_overdue"] = None
+    return out
+
+
+async def ar_snapshot(today: Any = None) -> dict[str, Any]:
+    customers = await _ar_latest(CUSTOMER_EVENT, "customer_id")
+    invoices = await _ar_latest(AR_INVOICE_EVENT, "invoice_id")
+    by_inv, ocr_used = await _ar_payments_by_invoice()
+    today = today or _bkk_today()
+    views = [_ar_invoice_view(inv, by_inv.get(k, []), customers, today) for k, inv in invoices.items()]
+    views.sort(key=lambda v: (str(v.get("due_date") or "9999"), str(v.get("invoice_id"))), reverse=False)
+    outstanding: dict[str, float] = {}
+    for v in views:
+        if v["status"] in ("unpaid", "partial"):
+            outstanding[v["customer_id"]] = outstanding.get(v["customer_id"], 0.0) + v["remaining"]
+    cust_views = []
+    for cid, c in customers.items():
+        cv = {k: v for k, v in c.items() if not k.startswith("_")}
+        ob = _r2(outstanding.get(cid, 0.0))
+        limit = _r2(c.get("credit_limit"))
+        cv.update({"credit_limit": limit, "outstanding_balance": ob, "credit_available": _r2(limit - ob),
+                   "over_credit": ob > limit + 0.004,
+                   "invoice_count": sum(1 for v in views if v["customer_id"] == cid)})
+        cust_views.append(cv)
+    cust_views.sort(key=lambda c: str(c.get("customer_id")))
+    buckets = {b: {"count": 0, "amount": 0.0} for b in AR_BUCKETS}
+    for v in views:
+        b = v.get("aging_bucket")
+        if b:
+            buckets[b]["count"] += 1
+            buckets[b]["amount"] = _r2(buckets[b]["amount"] + v["remaining"])
+    open_total = _r2(sum(v["remaining"] for v in views if v["status"] in ("unpaid", "partial")))
+    overdue = _r2(sum(buckets[b]["amount"] for b in ("overdue_1_30", "overdue_31_60", "overdue_61_plus")))
+    summary = {
+        "outstanding_total": open_total, "overdue_total": overdue, "due_soon_total": buckets["due_soon"]["amount"],
+        "over_credit_customers": sum(1 for c in cust_views if c["over_credit"] and c.get("is_active", True)),
+        "open_invoices": sum(1 for v in views if v["status"] in ("unpaid", "partial")),
+        "overdue_invoices": sum(buckets[b]["count"] for b in ("overdue_1_30", "overdue_31_60", "overdue_61_plus")),
+        "buckets": buckets, "today": today.isoformat() if hasattr(today, "isoformat") else str(today),
+    }
+    return {"customers": cust_views, "invoices": views, "summary": summary, "ocr_used": sorted(ocr_used)}
+
+
+def _invoice_fields(fields: dict[str, Any], customer: dict[str, Any]) -> dict[str, Any]:
+    from datetime import date, timedelta
+
+    out: dict[str, Any] = {}
+    for k, lim in (("ref_no", 100), ("invoice_no", 100), ("installment_label", 200), ("note", 500)):
+        v = " ".join(str(fields.get(k) or "").split())
+        if len(v) > lim:
+            raise ArError(f"ข้อมูลยาวเกิน {lim} ตัวอักษร")
+        out[k] = v or None
+    out["amount"] = _ar_money(fields.get("amount"), "ยอดบิล")
+    issue = parse_ar_date(fields.get("issue_date"), "วันที่ออกบิล") or _bkk_today().isoformat()
+    due = parse_ar_date(fields.get("due_date"), "วันครบกำหนด")
+    if not due:
+        due = (date.fromisoformat(issue) + timedelta(days=int(customer.get("payment_terms_days") or 0))).isoformat()
+    out["issue_date"], out["due_date"] = issue, due
+    return out
+
+
+async def create_ar_invoice(fields: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
+    cid = str(fields.get("customer_id") or "").strip().upper()
+    if not cid:
+        raise ArError("กรุณาเลือกลูกค้าโครงการ")
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ar_lock(conn)
+            customers = await _ar_latest(CUSTOMER_EVENT, "customer_id", conn)
+            cust = customers.get(cid)
+            if not cust:
+                raise ArError("ไม่พบลูกค้าโครงการนี้", 404)
+            if not cust.get("is_active", True):
+                raise ArError("ลูกค้าโครงการนี้ถูกปิดใช้งาน")
+            clean = _invoice_fields(fields, cust)
+            invoices = await _ar_latest(AR_INVOICE_EVENT, "invoice_id", conn)
+            iid = _uo21_new_id("INV", set(invoices))
+            state = {"invoice_id": iid, "customer_id": cid, **clean, "status": "unpaid",
+                     "created_at": now, "created_by": actor.get("username"), "updated_at": now,
+                     "last_event": "create",
+                     "history": [{"at": now, "event": "create", "by": actor.get("username")}]}
+            await _uo21_append(conn, AR_INVOICE_EVENT, state, actor, None)
+    snap = await ar_snapshot()
+    inv = next(v for v in snap["invoices"] if v["invoice_id"] == iid)
+    cv = next(c for c in snap["customers"] if c["customer_id"] == cid)
+    inv["_credit"] = {k: cv[k] for k in ("credit_limit", "outstanding_balance", "credit_available", "over_credit")}
+    return inv
+
+
+async def cancel_ar_invoice(invoice_id: str, actor: dict[str, Any], note: str | None = None) -> dict[str, Any]:
+    iid = str(invoice_id or "").strip().upper()
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ar_lock(conn)
+            invoices = await _ar_latest(AR_INVOICE_EVENT, "invoice_id", conn)
+            if iid not in invoices:
+                raise ArError("ไม่พบบิลนี้", 404)
+            by_inv, _u = await _ar_payments_by_invoice(conn)
+            cur = _ar_invoice_view(invoices[iid], by_inv.get(iid, []), {})
+            if cur["status"] == "cancelled":
+                raise ArError("บิลนี้ถูกยกเลิกไปแล้ว", 409)
+            if cur["paid_amount"] > 0:
+                raise ArError("บิลนี้มีการรับชำระแล้ว ยกเลิกไม่ได้", 409)
+            state = dict(invoices[iid])
+            state["status"] = "cancelled"
+            state["cancel_note"] = (" ".join(str(note).split())[:300] or None) if note else None
+            state["cancelled_at"] = now
+            state["cancelled_by"] = actor.get("username")
+            state["updated_at"] = now
+            state["last_event"] = "cancel"
+            _uo21_hist(state, {"at": now, "event": "cancel", "by": actor.get("username")})
+            await _uo21_append(conn, AR_INVOICE_EVENT, state, actor, None)
+    snap = await ar_snapshot()
+    return next(v for v in snap["invoices"] if v["invoice_id"] == iid)
+
+
+def _ocr_income_amount(scan: dict[str, Any]) -> float | None:
+    ex = scan.get("extracted") or {}
+    v = _uo22_num(ex.get("total"))
+    return _r2(v) if v is not None else None
+
+
+async def ar_ocr_candidates() -> list[dict[str, Any]]:
+    """Confirmed income OCR scans (UO-20) not yet applied to any AR payment."""
+    _by, used = await _ar_payments_by_invoice()
+    out = []
+    for sid, s in (await _ocr_latest()).items():
+        ex = s.get("extracted") or {}
+        if ex.get("direction") != "income" or not str(s.get("status") or "").startswith("confirmed_"):
+            continue
+        out.append({"scan_id": sid, "doc_type": ex.get("doc_type"), "total": _ocr_income_amount(s),
+                    "bank_ref": ex.get("bank_ref"), "bank_name": ex.get("bank_name"),
+                    "doc_date": ex.get("doc_date"), "party_name": ex.get("party_name"),
+                    "ref_no": ex.get("ref_no"), "applied": sid in used})
+    out.sort(key=lambda x: str(x["scan_id"]), reverse=True)
+    return out
+
+
+async def record_ar_payment(invoice_id: str, fields: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
+    iid = str(invoice_id or "").strip().upper()
+    scan_id = str(fields.get("ocr_scan_id") or "").strip().upper() or None
+    method = str(fields.get("method") or ("bank_transfer" if scan_id else "bank_transfer")).strip()
+    if method not in AR_METHODS:
+        raise ArError("วิธีชำระเงินไม่ถูกต้อง")
+    pdate = parse_ar_date(fields.get("payment_date"), "วันที่ชำระ") or _bkk_today().isoformat()
+    note = " ".join(str(fields.get("note") or "").split())[:500] or None
+    bank_ref = " ".join(str(fields.get("bank_ref") or "").split())[:100] or None
+    now = _uo21_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _ar_lock(conn)
+            invoices = await _ar_latest(AR_INVOICE_EVENT, "invoice_id", conn)
+            if iid not in invoices:
+                raise ArError("ไม่พบบิลนี้", 404)
+            by_inv, used = await _ar_payments_by_invoice(conn)
+            cur = _ar_invoice_view(invoices[iid], by_inv.get(iid, []), {})
+            if cur["status"] == "cancelled":
+                raise ArError("บิลนี้ถูกยกเลิกแล้ว บันทึกรับชำระไม่ได้", 409)
+            if cur["status"] == "paid":
+                raise ArError("บิลนี้ชำระครบแล้ว", 409)
+            amount_raw = fields.get("amount")
+            if scan_id:
+                if scan_id in used:
+                    raise ArError(f"สลิป {scan_id} ถูกนำไปตัดชำระบิลลูกหนี้แล้ว (ใช้ซ้ำไม่ได้)", 409)
+                scans = await _ocr_latest(conn)
+                scan = scans.get(scan_id)
+                if not scan:
+                    raise ArError("ไม่พบรายการสแกนนี้", 404)
+                ex = scan.get("extracted") or {}
+                if ex.get("direction") != "income":
+                    raise ArError("ใช้ได้เฉพาะสลิป/เอกสารที่เป็นรายรับ")
+                if not str(scan.get("status") or "").startswith("confirmed_"):
+                    raise ArError("ต้องยืนยันรายการสแกนก่อน จึงจะนำไปตัดชำระบิลได้")
+                if amount_raw in (None, ""):
+                    amount_raw = _ocr_income_amount(scan)
+                bank_ref = bank_ref or (" ".join(str(ex.get("bank_ref") or "").split())[:100] or None)
+            amount = _ar_money(amount_raw, "ยอดรับชำระ")
+            if amount > cur["remaining"] + 0.004:
+                raise ArError(f"รับชำระเกินยอดคงค้างไม่ได้ (คงค้าง {cur['remaining']:,.2f} บาท)")
+            existing = {str(p.get("payment_id")) for ps in by_inv.values() for p in ps}
+            pid = _uo21_new_id("PAY", existing)
+            pay = {"payment_id": pid, "invoice_id": iid, "customer_id": invoices[iid].get("customer_id"),
+                   "amount": amount, "payment_date": pdate, "method": method, "bank_ref": bank_ref,
+                   "ocr_scan_id": scan_id, "note": note, "recorded_by": actor.get("username"),
+                   "recorded_by_id": actor.get("id"), "recorded_at": now}
+            await _uo21_append(conn, AR_PAYMENT_EVENT, pay, actor, None)
+            new_paid = _r2(cur["paid_amount"] + amount)
+            st = dict(invoices[iid])
+            st["status"] = "paid" if new_paid >= cur["amount"] - 0.004 else "partial"
+            st["last_event"] = "payment"
+            st["updated_at"] = now
+            _uo21_hist(st, {"at": now, "event": "payment", "payment_id": pid, "amount": amount,
+                            "by": actor.get("username")})
+            await _uo21_append(conn, AR_INVOICE_EVENT, st, actor, None)
+    snap = await ar_snapshot()
+    inv = next(v for v in snap["invoices"] if v["invoice_id"] == iid)
+    inv["_payment"] = pay
+    return inv
+
+
+# ------------------------------------------------------------------ UO-23: bulk product import (dry-run preview + atomic commit)
+IMPORT_FIELDS = ("name", "category", "brand", "unit", "sale_price", "min_stock_level", "barcode", "description")
+IMPORT_FIELD_TH = {"name": "ชื่อสินค้า", "category": "หมวดหมู่", "brand": "แบรนด์", "unit": "หน่วย",
+                   "sale_price": "ราคาขาย", "min_stock_level": "สต็อกขั้นต่ำ", "barcode": "บาร์โค้ด",
+                   "description": "คำอธิบาย/คำค้นหา", "cost_price": "ต้นทุน", "sku": "SKU"}
+
+
+class ImportError_(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def _imp_num(text: str) -> float | None:
+    t = str(text or "").replace(",", "").replace("฿", "").strip()
+    if not t:
+        return None
+    try:
+        f = float(t)
+    except ValueError:
+        raise ValueError("nan") from None
+    if f != f or f in (float("inf"), float("-inf")):
+        raise ValueError("nan")
+    return f
+
+
+async def _import_live_products(conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    sql = """SELECT p.id, p.sku, p.barcode, p.name, p.brand, p.search_keywords, p.category_id,
+                    c.name AS category_name, p.unit, p.sale_price, p.min_stock_level, p.is_active
+             FROM products p LEFT JOIN categories c ON c.id = p.category_id"""
+    if conn is None:
+        rows = await fetch_all(sql)
+    else:
+        cur = await conn.execute(sql)
+        rows = await cur.fetchall()
+    return {str(r["sku"]).strip().upper(): dict(r) for r in rows}
+
+
+async def import_preview_rows(parsed_rows: list[dict[str, Any]], include_cost: bool = True) -> dict[str, Any]:
+    """Validate parsed rows and diff against live products. Writes nothing."""
+    live = await _import_live_products()
+    costs = await latest_costs()
+    barcodes: dict[str, set[str]] = {}
+    for k, p in live.items():
+        if p.get("barcode"):
+            barcodes.setdefault(str(p["barcode"]).strip(), set()).add(k)
+    seen: dict[str, int] = {}
+    seen_barcodes: dict[str, int] = {}
+    out = []
+    for item in parsed_rows:
+        v = item["values"]
+        row_no = item["row"]
+        errors: list[str] = []
+        sku = " ".join(str(v.get("sku") or "").split())
+        if not sku:
+            errors.append("ไม่มีรหัสสินค้า (SKU)")
+        elif len(sku) > 64:
+            errors.append("รหัสสินค้า (SKU) ยาวเกิน 64 ตัวอักษร")
+        key = sku.upper()
+        if sku:
+            if key in seen:
+                errors.append(f"SKU ซ้ำในไฟล์ (ซ้ำกับแถว {seen[key]})")
+            else:
+                seen[key] = row_no
+        cur = live.get(key)
+        action_new = cur is None
+        name = " ".join(str(v.get("name") or "").split())
+        if action_new and not name:
+            errors.append("ไม่มีชื่อสินค้า")
+        if len(name) > 255:
+            errors.append("ชื่อสินค้ายาวเกิน 255 ตัวอักษร")
+        limits = {"category": 150, "brand": 120, "unit": 32, "barcode": 64, "description": 2000}
+        clean: dict[str, Any] = {}
+        if name:
+            clean["name"] = name
+        for f, lim in limits.items():
+            if f in v and str(v.get(f) or "").strip():
+                val = str(v[f]).strip() if f in ("barcode", "description") else " ".join(str(v[f]).split())
+                if len(val) > lim:
+                    errors.append(f"{IMPORT_FIELD_TH[f]}ยาวเกิน {lim} ตัวอักษร")
+                clean[f] = val
+        if "sale_price" in v and str(v.get("sale_price") or "").strip():
+            try:
+                n = _imp_num(v["sale_price"])
+                if n is not None and n < 0:
+                    errors.append("ราคาขายต้องไม่ติดลบ")
+                elif n is not None and n >= 10**10:
+                    errors.append("ราคาขายสูงเกินไป")
+                elif n is not None:
+                    clean["sale_price"] = round(n, 2)
+            except ValueError:
+                errors.append("ราคาขายต้องเป็นตัวเลข")
+        if "min_stock_level" in v and str(v.get("min_stock_level") or "").strip():
+            try:
+                n = _imp_num(v["min_stock_level"])
+                if n is not None and (n != int(n)):
+                    errors.append("สต็อกขั้นต่ำต้องเป็นจำนวนเต็ม")
+                elif n is not None and n < 0:
+                    errors.append("สต็อกขั้นต่ำต้องไม่ติดลบ")
+                elif n is not None and n > 10**9:
+                    errors.append("สต็อกขั้นต่ำสูงเกินไป")
+                elif n is not None:
+                    clean["min_stock_level"] = int(n)
+            except ValueError:
+                errors.append("สต็อกขั้นต่ำต้องเป็นตัวเลข")
+        cost = None
+        if "cost_price" in v and str(v.get("cost_price") or "").strip():
+            try:
+                n = _imp_num(v["cost_price"])
+                if n is not None and n < 0:
+                    errors.append("ต้นทุนต้องไม่ติดลบ")
+                elif n is not None and n >= 10**10:
+                    errors.append("ต้นทุนสูงเกินไป")
+                else:
+                    cost = round(n, 4) if n is not None else None
+            except ValueError:
+                errors.append("ต้นทุนต้องเป็นตัวเลข")
+        bc = clean.get("barcode")
+        if bc:
+            if bc in seen_barcodes:
+                errors.append(f"บาร์โค้ดซ้ำในไฟล์ (ซ้ำกับแถว {seen_barcodes[bc]})")
+            else:
+                seen_barcodes[bc] = row_no
+            owners = barcodes.get(bc, set()) - {key}
+            if owners:
+                errors.append("บาร์โค้ดนี้มีสินค้าอื่นใช้อยู่แล้ว")
+        changes: dict[str, list[Any]] = {}
+        apply: dict[str, Any] = {}
+        if action_new:
+            apply = {"sku": sku, "name": clean.get("name"), "category": clean.get("category"),
+                     "brand": clean.get("brand"), "unit": clean.get("unit") or "ชิ้น",
+                     "sale_price": clean.get("sale_price", 0.0), "min_stock_level": clean.get("min_stock_level", 0),
+                     "barcode": clean.get("barcode"), "description": clean.get("description") or ""}
+            for f in IMPORT_FIELDS:
+                if apply.get(f) not in (None, ""):
+                    changes[f] = [None, apply.get(f)]
+        elif cur is not None:
+            current = {"name": cur.get("name"), "category": cur.get("category_name"), "brand": cur.get("brand"),
+                       "unit": cur.get("unit"), "sale_price": float(cur.get("sale_price") or 0),
+                       "min_stock_level": int(cur.get("min_stock_level") or 0), "barcode": cur.get("barcode"),
+                       "description": cur.get("search_keywords") or ""}
+            for f in IMPORT_FIELDS:
+                if f not in clean:
+                    continue
+                old, new = current.get(f), clean[f]
+                same = (abs(float(old or 0) - float(new)) < 0.004) if f == "sale_price" else (
+                    int(old or 0) == int(new) if f == "min_stock_level" else (str(old or "") == str(new or "")))
+                if not same:
+                    changes[f] = [old, new]
+                    apply[f] = new
+        cost_old = None
+        if cur is not None:
+            c = costs.get(int(cur["id"]))
+            cost_old = c.get("cost_price") if c else None
+        if cost is not None and (cost_old is None or abs(float(cost_old) - cost) > 0.00005):
+            changes["cost_price"] = [cost_old, cost]
+        if errors:
+            action = "error"
+        elif action_new:
+            action = "create"
+        elif changes:
+            action = "update"
+        else:
+            action = "unchanged"
+        row_out = {"row": row_no, "sku": sku, "name": name or (cur.get("name") if cur else None), "action": action,
+                   "errors": errors, "product_id": int(cur["id"]) if cur else None,
+                   "changes": {k: v2 for k, v2 in changes.items()},
+                   "apply": apply, "cost_price": cost if "cost_price" in changes else None}
+        if not include_cost and "cost_price" in row_out["changes"]:
+            row_out["changes"]["cost_price"] = ["(ซ่อน)", "(ซ่อน)"]
+        out.append(row_out)
+    counts = {a: sum(1 for r in out if r["action"] == a) for a in ("create", "update", "unchanged", "error")}
+    return {"rows": out, "counts": counts, "total": len(out)}
+
+
+async def import_commit_rows(rows: list[dict[str, Any]], actor: dict[str, Any], filename: str | None,
+                             counts: dict[str, int]) -> dict[str, Any]:
+    """Apply staged create/update rows in ONE transaction. Raises ImportError_ on conflicts."""
+    import json
+
+    created = updated = cost_updates = 0
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo23:import",))
+            live = await _import_live_products(conn)
+            cur = await conn.execute("SELECT id, name FROM categories ORDER BY id")
+            cats = {str(r["name"]).strip().lower(): int(r["id"]) for r in await cur.fetchall()}
+            costs = await latest_costs()
+
+            async def cat_id(name: str | None) -> int | None:
+                if not name:
+                    return None
+                k = name.strip().lower()
+                if k not in cats:
+                    c2 = await conn.execute("INSERT INTO categories (name) VALUES (%s) RETURNING id", (name.strip(),))
+                    cats[k] = int((await c2.fetchone())["id"])
+                return cats[k]
+
+            for r in rows:
+                if r["action"] not in ("create", "update"):
+                    continue
+                key = str(r["sku"]).strip().upper()
+                a = r.get("apply") or {}
+                if r["action"] == "create":
+                    if key in live:
+                        raise ImportError_(f"ข้อมูลเปลี่ยนไปหลังจากตรวจสอบ: SKU {r['sku']} ถูกสร้างไปแล้ว "
+                                           "กรุณาอัปโหลดและตรวจสอบใหม่", 409)
+                    bc = a.get("barcode")
+                    if bc:
+                        c3 = await conn.execute("SELECT sku FROM products WHERE barcode = %s LIMIT 1", (bc,))
+                        if await c3.fetchone():
+                            raise ImportError_(f"บาร์โค้ด {bc} มีสินค้าอื่นใช้แล้ว กรุณาตรวจสอบใหม่", 409)
+                    pid_row = await conn.execute(
+                        """INSERT INTO products (sku, barcode, name, brand, search_keywords, category_id, unit,
+                                                 sale_price, min_stock_level, is_active)
+                           VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, TRUE) RETURNING id""",
+                        (str(r["sku"]).strip(), bc, a.get("name"), a.get("brand"), a.get("description") or "",
+                         await cat_id(a.get("category")), a.get("unit") or "ชิ้น", a.get("sale_price") or 0,
+                         int(a.get("min_stock_level") or 0)))
+                    pid = int((await pid_row.fetchone())["id"])
+                    live[key] = {"id": pid, "sku": r["sku"]}
+                    created += 1
+                    await conn.execute(
+                        "INSERT INTO chatbot_logs (user_id, raw_query, matched_product_id, response_type) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (actor.get("id"), f"[bulk import] created {r['sku']}", pid, "prod_created"))
+                else:
+                    p = live.get(key)
+                    if not p or int(p["id"]) != int(r.get("product_id") or -1):
+                        raise ImportError_(f"ข้อมูลเปลี่ยนไปหลังจากตรวจสอบ: ไม่พบ SKU {r['sku']} "
+                                           "กรุณาอัปโหลดและตรวจสอบใหม่", 409)
+                    pid = int(p["id"])
+                    sets, vals = [], []
+                    colmap = {"name": "name", "brand": "brand", "unit": "unit", "sale_price": "sale_price",
+                              "min_stock_level": "min_stock_level", "barcode": "barcode",
+                              "description": "search_keywords"}
+                    for f, col in colmap.items():
+                        if f in a:
+                            sets.append(f"{col} = %s")
+                            vals.append(a[f])
+                    if "category" in a:
+                        sets.append("category_id = %s")
+                        vals.append(await cat_id(a["category"]))
+                    if "barcode" in a and a["barcode"]:
+                        c3 = await conn.execute("SELECT sku FROM products WHERE barcode = %s AND id <> %s LIMIT 1",
+                                                (a["barcode"], pid))
+                        if await c3.fetchone():
+                            raise ImportError_(f"บาร์โค้ด {a['barcode']} มีสินค้าอื่นใช้แล้ว กรุณาตรวจสอบใหม่", 409)
+                    if sets:
+                        await conn.execute(f"UPDATE products SET {', '.join(sets)}, updated_at = NOW() WHERE id = %s",
+                                           (*vals, pid))
+                    updated += 1
+                    diff = {k: v for k, v in (r.get("changes") or {}).items() if k != "cost_price"}
+                    await conn.execute(
+                        "INSERT INTO chatbot_logs (user_id, raw_query, matched_product_id, response_type) "
+                        "VALUES (%s, %s, %s, %s)",
+                        (actor.get("id"), json.dumps({"sku": r["sku"], "changes": diff, "source": "bulk_import"},
+                                                     ensure_ascii=False, default=str)[:8000], pid,
+                         AUDIT_PRODUCT_EVENT))
+                if r.get("cost_price") is not None:
+                    await _append_cost(conn, pid, str(r["sku"]), float(r["cost_price"]), "manual", "bulk_import", actor)
+                    cost_updates += 1
+            payload = {"filename": (filename or "")[:200], "created": created, "updated": updated,
+                       "unchanged": int(counts.get("unchanged") or 0), "errors": int(counts.get("error") or 0),
+                       "cost_updates": cost_updates, "by": actor.get("username"), "at": _uo21_now()}
+            await conn.execute(
+                "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                (actor.get("id"), json.dumps(payload, ensure_ascii=False), IMPORT_EVENT))
+    return {"created": created, "updated": updated, "cost_updates": cost_updates}
+
+
+# ------------------------------------------------------------------ UO-23: one-click backup export (secrets excluded)
+BACKUP_BUSINESS_TYPES = (
+    "user_perm_product_manage", "user_perm_logistics", "user_perm_ocr", "user_perm_cost",
+    "supplier_event", "po_event", "product_cost_event", "shipment_event", "ocr_scan", "accounting_entry",
+    "rma_event", "stocktake_event", "customer_event", "ar_invoice_event", "ar_payment_event",
+    "bulk_import_event", "backup_export_event", "rsv_meta",
+    "audit_wh_update", "audit_product_update", "audit_photo_add", "audit_photo_del",
+)
+BACKUP_EXCLUDED_FIELDS = [
+    "users.password_hash", "users.email", "users.line_user_id", "user_sessions (ทั้งตาราง: session token hash)",
+    "chatbot_logs.line_user_id", "track_token / track_token_hash / tracking_token (ลิงก์ติดตามพัสดุของลูกค้า)",
+    "pending_* (สถานะคำสั่ง LINE ที่ค้างอยู่)", "คีย์ใด ๆ ที่มีคำว่า password, token, secret, cookie, hash, "
+    "api_key, apikey, authorization, credential, signature, csrf, session", "chat logs การสนทนาทั่วไป",
+    "Environment variables / API keys ทั้งหมด (ไม่ได้เก็บในฐานข้อมูล)",
+]
+_BACKUP_SENSITIVE_KEY = re.compile(
+    r"(password|passwd|token|secret|cookie|hash|api_?key|authorization|credential|signature|csrf|session|line_user_id)",
+    re.IGNORECASE)
+
+
+def _backup_scrub(v: Any) -> Any:
+    if isinstance(v, dict):
+        return {k: _backup_scrub(x) for k, x in v.items() if not _BACKUP_SENSITIVE_KEY.search(str(k))}
+    if isinstance(v, list):
+        return [_backup_scrub(x) for x in v]
+    return v
+
+
+def _backup_jsonable(v: Any) -> Any:
+    from datetime import date, datetime
+    from decimal import Decimal
+
+    if isinstance(v, Decimal):
+        return float(v)
+    if isinstance(v, (datetime, date)):
+        return v.isoformat()
+    if isinstance(v, dict):
+        return {k: _backup_jsonable(x) for k, x in v.items()}
+    if isinstance(v, (list, tuple)):
+        return [_backup_jsonable(x) for x in v]
+    if isinstance(v, (bytes, memoryview)):
+        return None
+    return v
+
+
+async def backup_collect() -> dict[str, Any]:
+    import json
+
+    tables = {
+        "products": "SELECT p.*, c.name AS category_name FROM products p LEFT JOIN categories c ON c.id = p.category_id ORDER BY p.id",
+        "categories": "SELECT * FROM categories ORDER BY id",
+        "warehouses": "SELECT * FROM warehouses ORDER BY id",
+        "inventory": "SELECT i.*, p.sku, w.code AS warehouse_code FROM inventory i JOIN products p ON p.id = i.product_id "
+                     "JOIN warehouses w ON w.id = i.warehouse_id ORDER BY i.product_id, i.warehouse_id",
+        "stock_movements": "SELECT m.*, p.sku, w.code AS warehouse_code, u.username AS created_by_username "
+                           "FROM stock_movements m LEFT JOIN products p ON p.id = m.product_id "
+                           "LEFT JOIN warehouses w ON w.id = m.warehouse_id LEFT JOIN users u ON u.id = m.created_by "
+                           "ORDER BY m.id",
+        "reservations": "SELECT r.*, p.sku, w.code AS warehouse_code FROM reservations r "
+                        "LEFT JOIN products p ON p.id = r.product_id LEFT JOIN warehouses w ON w.id = r.warehouse_id "
+                        "ORDER BY r.id",
+        "users_public": "SELECT id, username, full_name, role, is_active FROM users ORDER BY id",
+        "product_images": "SELECT id, product_id, image_url, thumbnail_url, alt_text, is_primary, sort_order, created_at "
+                          "FROM product_images ORDER BY id",
+        "user_warehouses": "SELECT user_id, warehouse_id, can_deduct, can_receive FROM user_warehouses "
+                           "ORDER BY user_id, warehouse_id",
+    }
+    data: dict[str, Any] = {}
+    for name, sql in tables.items():
+        try:
+            rows = await fetch_all(sql)
+        except Exception:
+            if name in ("product_images", "user_warehouses"):
+                rows = []
+            else:
+                raise
+        data[name] = _backup_scrub(_backup_jsonable([dict(r) for r in rows]))
+    events = []
+    rows = await fetch_all(
+        "SELECT id, created_at, user_id, raw_query, response_type FROM chatbot_logs "
+        "WHERE response_type = ANY(%s) ORDER BY id ASC", (list(BACKUP_BUSINESS_TYPES),))
+    for r in rows:
+        raw = r["raw_query"] or ""
+        try:
+            parsed = json.loads(raw) if raw.startswith("{") else raw
+        except Exception:
+            parsed = raw
+        events.append({"id": int(r["id"]), "created_at": _backup_jsonable(r["created_at"]),
+                       "user_id": r["user_id"], "response_type": r["response_type"],
+                       "data": _backup_scrub(_backup_jsonable(parsed))})
+    data["business_events"] = events
+    return data

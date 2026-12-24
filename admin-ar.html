@@ -1,0 +1,606 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <meta name="referrer" content="no-referrer" />
+  <title>ลูกค้าโครงการ / ลูกหนี้ (AR) | ระบบสต็อก</title>
+  <style>
+    :root { --bg: #f3f4f6; --dark: #111827; --muted: #6b7280; --border: #e5e7eb; --green: #06C755; --green-dark: #059669; --danger: #dc2626; }
+    * { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", sans-serif; background: var(--bg); color: var(--dark); min-height: 100vh; }
+    button, input, select, textarea { font: inherit; }
+    button { cursor: pointer; }
+    button:disabled { opacity: .55; cursor: not-allowed; }
+    .btn { border: 0; border-radius: 10px; padding: 10px 14px; font-weight: 700; font-size: 14px; background: #e5e7eb; color: var(--dark); text-decoration: none; display: inline-block; }
+    .btn.primary { background: var(--green); color: #fff; }
+    .btn.small { padding: 7px 10px; font-size: 13px; border-radius: 8px; }
+    .btn.ghost { background: transparent; border: 1px solid #d1d5db; }
+    .btn.danger { background: #fee2e2; color: #991b1b; }
+    .btn.blue { background: #dbeafe; color: #1e40af; }
+    input, select, textarea { width: 100%; padding: 11px 12px; font-size: 16px; border: 1px solid #d1d5db; border-radius: 10px; outline: none; background: #fff; }
+    input:focus, select:focus { border-color: var(--green); box-shadow: 0 0 0 3px rgba(6,199,85,.15); }
+    label { display: block; font-size: 14px; font-weight: 600; margin: 10px 0 6px; }
+    .hint { color: var(--muted); font-size: 12px; margin: 4px 0 0; }
+    .pw-wrap { position: relative; }
+    .pw-wrap input { padding-right: 64px; }
+    .pw-toggle { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); border: 0; background: transparent; color: var(--green-dark); font-size: 13px; font-weight: 700; padding: 6px 8px; }
+    .login-wrap { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 16px; }
+    .card { background: #fff; width: 100%; max-width: 400px; border-radius: 16px; padding: 28px 22px; box-shadow: 0 8px 24px rgba(0,0,0,.08); }
+    .card h1 { font-size: 22px; margin: 0 0 4px; text-align: center; }
+    .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
+    .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
+    .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.info { background: #eff6ff; color: #1e40af; border-color: #bfdbfe; }
+    .banner.warn { background: #fffbeb; color: #92400e; border-color: #fde68a; }
+    .banner.ok { background: #f0fdf4; color: #166534; border-color: #bbf7d0; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 5; }
+    .topbar-inner { max-width: 1200px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .who { color: var(--muted); font-size: 14px; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1200px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted); text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    main.page { max-width: 1200px; margin: 0 auto; padding: 16px; }
+    .tabs { display: flex; gap: 8px; overflow-x: auto; margin-bottom: 12px; }
+    .tab { flex: 0 0 auto; border: 1px solid var(--border); background: #fff; border-radius: 999px; padding: 9px 14px; font-weight: 700; font-size: 14px; color: var(--muted); }
+    .tab.active { background: var(--green); border-color: var(--green); color: #fff; }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .panel h2 { font-size: 16px; margin: 0 0 8px; }
+    .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+    .actions { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 10px; }
+    .sumcards { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin-bottom: 8px; }
+    .sum { background: #fff; border: 1px solid var(--border); border-radius: 12px; padding: 10px; text-align: center; }
+    .sum .lbl { font-size: 12px; color: var(--muted); font-weight: 700; }
+    .sum .val { font-size: 18px; font-weight: 800; margin-top: 2px; word-break: break-all; }
+    .sum.in .val { color: var(--green-dark); }
+    .sum.out .val { color: var(--danger); }
+    .sum.warn .val { color: #b45309; }
+    .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; align-items: flex-end; }
+    .toolbar > div { flex: 1 1 140px; }
+    .toolbar label { margin-top: 0; font-size: 12px; }
+    .badge { display: inline-block; padding: 3px 10px; border-radius: 999px; font-size: 12px; font-weight: 700; white-space: nowrap; }
+    .st-unpaid { background: #fef3c7; color: #92400e; }
+    .st-partial { background: #dbeafe; color: #1e40af; }
+    .st-paid { background: #dcfce7; color: #166534; }
+    .st-cancelled { background: #f3f4f6; color: #6b7280; }
+    .bk-not_due { background: #dcfce7; color: #166534; }
+    .bk-due_soon { background: #fef3c7; color: #92400e; }
+    .bk-overdue_1_30 { background: #ffedd5; color: #9a3412; }
+    .bk-overdue_31_60, .bk-overdue_61_plus { background: #fee2e2; color: #991b1b; }
+    .bk-credit { background: #fee2e2; color: #991b1b; }
+    .empty { text-align: center; color: var(--muted); padding: 20px 12px; }
+    #toasts { position: fixed; left: 50%; transform: translateX(-50%); bottom: 18px; z-index: 50; display: flex; flex-direction: column; gap: 8px; width: calc(100% - 32px); max-width: 460px; pointer-events: none; }
+    .toast { padding: 11px 14px; border-radius: 10px; color: #fff; font-size: 14px; font-weight: 600; box-shadow: 0 6px 18px rgba(0,0,0,.18); }
+    .toast.ok { background: var(--green-dark); }
+    .toast.err { background: var(--danger); }
+    .modal-bg { position: fixed; inset: 0; background: rgba(0,0,0,.45); z-index: 40; display: flex; align-items: flex-end; justify-content: center; padding: 0; }
+    .modal { background: #fff; width: 100%; max-width: 640px; max-height: 92vh; overflow-y: auto; border-radius: 16px 16px 0 0; padding: 16px; }
+    @media (min-width: 640px) { .modal-bg { align-items: center; padding: 16px; } .modal { border-radius: 16px; } }
+    .case { background: #fff; border: 1px solid var(--border); border-radius: 14px; padding: 12px; margin-bottom: 10px; }
+    .case .row1 { display: flex; justify-content: space-between; gap: 8px; align-items: center; flex-wrap: wrap; }
+    .case .rid { font-weight: 800; }
+    .case .meta { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-word; }
+    .hist { font-size: 12px; color: var(--muted); margin: 2px 0; }
+    .aging { display: flex; height: 16px; border-radius: 999px; overflow: hidden; background: #f3f4f6; margin: 6px 0 8px; }
+    .aging span { display: block; height: 100%; }
+    .aging-legend { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 10px; font-size: 13px; }
+    .dot { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; }
+    .creditbar { height: 10px; border-radius: 999px; background: #e5e7eb; overflow: hidden; margin-top: 6px; }
+    .creditbar span { display: block; height: 100%; background: var(--green); }
+    .creditbar.over span { background: var(--danger); }
+    .amt { font-weight: 800; }
+    @media (max-width: 600px) { .topbar h1 { font-size: 16px; flex-basis: 100%; } .sum .val { font-size: 15px; } .sumcards { grid-template-columns: repeat(2, 1fr); } }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-wrap" hidden>
+    <div class="card">
+      <h1>💼 ลูกค้าโครงการ / ลูกหนี้</h1>
+      <p class="sub">เข้าสู่ระบบเพื่อดูลูกค้าโครงการและบิลค้างชำระ</p>
+      <div id="loginError" class="banner" role="alert" hidden></div>
+      <form id="loginForm" novalidate>
+        <label for="loginUsername">ชื่อผู้ใช้</label>
+        <input id="loginUsername" name="username" type="text" autocomplete="username" autocapitalize="none" required />
+        <label for="loginPassword">รหัสผ่าน</label>
+        <div class="pw-wrap">
+          <input id="loginPassword" name="password" type="password" autocomplete="current-password" required />
+          <button type="button" class="pw-toggle" data-toggle="loginPassword" aria-label="แสดงรหัสผ่าน">แสดง</button>
+        </div>
+        <button id="loginBtn" type="submit" class="btn primary login-btn">เข้าสู่ระบบ</button>
+      </form>
+    </div>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>💼 ลูกค้าโครงการ / ลูกหนี้ (AR)</h1>
+        <span id="whoAmI" class="who"></span>
+        <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
+        <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแล">
+      <div class="adminnav-inner">
+        <a href="/admin/products" data-nav="products">🏷️ สินค้า &amp; รูป</a>
+        <a href="/admin/stock" data-nav="admin">📦 สต็อก &amp; ประวัติ</a>
+        <a href="/admin/users" data-nav="admin">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" data-nav="admin">🏬 คลังสินค้า</a>
+        <a href="/admin/audit" data-nav="admin">🧾 บันทึกการใช้งาน</a>
+        <a href="/admin/logistics" data-nav="logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr" data-nav="ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/rma">↩️ คืน/ชำรุด</a>
+        <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
+        <a href="/admin/ar" class="active" aria-current="page">💼 ลูกค้า/ลูกหนี้</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+        <a href="/liff/scan">📷 สแกน</a>
+      </div>
+    </nav>
+    <main class="page">
+      <div id="pageError" class="banner" role="alert" hidden></div>
+      <div id="deniedBox" class="banner" hidden>⛔ ข้อมูลลูกค้าโครงการและบิลค้างชำระ (ลูกหนี้) ดูได้เฉพาะผู้ดูแลระบบ (admin) และฝ่ายขาย</div>
+      <div id="permNotice" class="banner info" hidden></div>
+
+      <div id="contentBox">
+        <div class="sumcards">
+          <div class="sum"><div class="lbl">ยอดค้างชำระรวม</div><div class="val" id="kpiOutstanding">0.00</div></div>
+          <div class="sum out"><div class="lbl">เกินกำหนด</div><div class="val" id="kpiOverdue">0.00</div></div>
+          <div class="sum warn"><div class="lbl">ใกล้ครบกำหนด (7 วัน)</div><div class="val" id="kpiSoon">0.00</div></div>
+          <div class="sum warn"><div class="lbl">เกินวงเงินเครดิต</div><div class="val" id="kpiCredit">0 ราย</div></div>
+        </div>
+        <div class="panel">
+          <h2>📊 อายุหนี้ (AR Aging) <span class="hint" id="agingToday"></span></h2>
+          <div class="aging" id="agingBar" aria-label="สัดส่วนอายุหนี้"></div>
+          <div class="aging-legend" id="agingLegend"></div>
+        </div>
+
+        <div class="tabs" role="tablist">
+          <button type="button" class="tab active" id="tabInv" data-tab="inv">🧾 บิล/ลูกหนี้ (AR)</button>
+          <button type="button" class="tab" id="tabCust" data-tab="cust">🏢 ลูกค้าโครงการ (CRM)</button>
+        </div>
+
+        <div id="invTab">
+          <div class="panel" id="invFormPanel">
+            <h2>➕ สร้างบิลลูกหนี้ / ใบแจ้งหนี้งวดงานโครงการ</h2>
+            <div id="iError" class="banner" role="alert" hidden></div>
+            <div class="grid2">
+              <div><label for="iCust">ลูกค้าโครงการ *</label><select id="iCust"></select></div>
+              <div><label for="iAmount">ยอดบิล (บาท) *</label><input id="iAmount" type="number" min="0.01" step="0.01" inputmode="decimal" /></div>
+              <div><label for="iRef">เอกสารอ้างอิง (PO/QT/ใบสั่งงาน)</label><input id="iRef" maxlength="100" /></div>
+              <div><label for="iNo">เลขที่ใบแจ้งหนี้</label><input id="iNo" maxlength="100" /></div>
+              <div><label for="iLabel">งวด / รายละเอียด</label><input id="iLabel" maxlength="200" placeholder="เช่น งวด 1 มัดจำ 30%" /></div>
+              <div><label for="iIssue">วันที่ออกบิล</label><input id="iIssue" type="date" /></div>
+              <div><label for="iDue">วันครบกำหนด (ว่าง = ออกบิล + เครดิตเทอม)</label><input id="iDue" type="date" /></div>
+              <div><label for="iNote">หมายเหตุ</label><input id="iNote" maxlength="500" /></div>
+            </div>
+            <div id="creditInfo" class="banner info" hidden style="margin-top:10px"></div>
+            <div class="actions"><button id="iSave" type="button" class="btn primary">บันทึกบิล</button></div>
+          </div>
+          <div class="toolbar">
+            <div><label for="fBucket">อายุหนี้</label>
+              <select id="fBucket"><option value="all">ทั้งหมด</option><option value="overdue">เกินกำหนดทั้งหมด</option>
+                <option value="not_due">ยังไม่ครบกำหนด</option><option value="due_soon">ใกล้ครบกำหนด (7 วัน)</option>
+                <option value="overdue_1_30">เกินกำหนด 1–30 วัน</option><option value="overdue_31_60">เกินกำหนด 31–60 วัน</option>
+                <option value="overdue_61_plus">เกินกำหนด &gt; 60 วัน</option></select></div>
+            <div><label for="fStatus">สถานะ</label>
+              <select id="fStatus"><option value="all">ทั้งหมด</option><option value="open">ค้างชำระ (ยังไม่ชำระ/บางส่วน)</option>
+                <option value="unpaid">ยังไม่ชำระ</option><option value="partial">ชำระบางส่วน</option>
+                <option value="paid">ชำระครบ</option><option value="cancelled">ยกเลิก</option></select></div>
+            <div><label for="fCust">ลูกค้า</label><select id="fCust"><option value="">ทุกลูกค้า</option></select></div>
+            <div><label for="qBox">ค้นหา</label><input id="qBox" type="search" placeholder="เลขบิล / เอกสาร / โครงการ" /></div>
+          </div>
+          <div class="actions" style="margin-bottom:10px">
+            <button id="expCsv" type="button" class="btn small">📥 ส่งออก CSV</button>
+            <button id="expXlsx" type="button" class="btn small">📥 ส่งออก Excel</button>
+          </div>
+          <div id="invList"></div>
+          <div id="invEmpty" class="empty" hidden>ไม่พบบิลที่ตรงกับเงื่อนไข</div>
+        </div>
+
+        <div id="custTab" hidden>
+          <div class="panel" id="custFormPanel">
+            <h2 id="cTitle">➕ เพิ่มลูกค้าโครงการ</h2>
+            <div id="cError" class="banner" role="alert" hidden></div>
+            <div class="grid2">
+              <div><label for="cCompany">ชื่อบริษัท / ลูกค้า *</label><input id="cCompany" maxlength="200" /></div>
+              <div><label for="cProject">ชื่อโครงการ</label><input id="cProject" maxlength="200" /></div>
+              <div><label for="cContact">ผู้ติดต่อ</label><input id="cContact" maxlength="200" /></div>
+              <div><label for="cPhone">โทรศัพท์</label><input id="cPhone" maxlength="50" /></div>
+              <div><label for="cEmail">อีเมล</label><input id="cEmail" maxlength="200" /></div>
+              <div><label for="cTax">เลขประจำตัวผู้เสียภาษี</label><input id="cTax" maxlength="30" /></div>
+              <div><label for="cLimit">วงเงินเครดิต (บาท)</label><input id="cLimit" type="number" min="0" step="0.01" inputmode="decimal" /></div>
+              <div><label for="cTerms">เครดิตเทอม (วัน)</label>
+                <select id="cTerms"><option value="0">0 (เงินสด)</option><option value="15">15</option><option value="30" selected>30</option><option value="45">45</option><option value="60">60</option></select></div>
+            </div>
+            <label for="cAddress">ที่อยู่</label><textarea id="cAddress" rows="2" maxlength="500"></textarea>
+            <label for="cNote">หมายเหตุ</label><input id="cNote" maxlength="500" />
+            <div class="actions">
+              <button id="cSave" type="button" class="btn primary">บันทึกลูกค้า</button>
+              <button id="cCancel" type="button" class="btn" hidden>ยกเลิกแก้ไข</button>
+            </div>
+          </div>
+          <div class="toolbar"><div><label for="cqBox">ค้นหาลูกค้าโครงการ</label><input id="cqBox" type="search" placeholder="บริษัท / โครงการ / ผู้ติดต่อ / รหัส" /></div></div>
+          <div id="custList"></div>
+          <div id="custEmpty" class="empty" hidden>ยังไม่มีลูกค้าโครงการ</div>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <div id="payBg" class="modal-bg" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="payTitle">
+      <h2 id="payTitle" style="margin-top:0">💵 บันทึกรับชำระ</h2>
+      <div id="payError" class="banner" role="alert" hidden></div>
+      <div id="payInfo" class="hint"></div>
+      <label for="pOcr">ใช้สลิปรายรับที่สแกนไว้ (ไม่บังคับ)</label>
+      <select id="pOcr"><option value="">— ไม่ใช้สลิป —</option></select>
+      <div class="grid2">
+        <div><label for="pAmount">ยอดรับชำระ (บาท) *</label><input id="pAmount" type="number" min="0.01" step="0.01" inputmode="decimal" /></div>
+        <div><label for="pDate">วันที่ชำระ</label><input id="pDate" type="date" /></div>
+        <div><label for="pMethod">วิธีชำระ</label>
+          <select id="pMethod"><option value="bank_transfer">โอนเงิน</option><option value="cheque">เช็ค</option><option value="cash">เงินสด</option><option value="other">อื่น ๆ</option></select></div>
+        <div><label for="pRef">เลขอ้างอิงธนาคาร/เช็ค</label><input id="pRef" maxlength="100" /></div>
+      </div>
+      <label for="pNote">หมายเหตุ</label><input id="pNote" maxlength="500" />
+      <div class="actions">
+        <button id="pSave" type="button" class="btn primary">✅ ยืนยันบันทึกรับชำระ</button>
+        <button id="pClose" type="button" class="btn">ปิด</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="custBg" class="modal-bg" hidden>
+    <div class="modal" role="dialog" aria-modal="true" aria-labelledby="cdTitle">
+      <h2 id="cdTitle" style="margin-top:0">ลูกค้าโครงการ</h2>
+      <div id="cdBody"></div>
+      <div class="actions"><button id="cdClose" type="button" class="btn">ปิด</button></div>
+    </div>
+  </div>
+  <div id="toasts" aria-live="polite"></div>
+
+  <script>
+    (function () {
+      "use strict";
+      var CSRF = { "X-Requested-With": "stockbot-admin" };
+      function $(id) { return document.getElementById(id); }
+      function el(tag, cls, text) { var e = document.createElement(tag); if (cls) e.className = cls; if (text !== undefined && text !== null) e.textContent = String(text); return e; }
+      function clear(n) { while (n.firstChild) n.removeChild(n.firstChild); }
+      function showBanner(id, text, kind) { var b = $(id); b.className = "banner" + (kind ? " " + kind : ""); b.textContent = text || ""; b.hidden = !text; }
+      function toast(text, kind) { var t = el("div", "toast " + (kind || "ok"), text); $("toasts").appendChild(t); setTimeout(function () { t.remove(); }, 4500); }
+      function money(n) { return n === null || n === undefined || n === "" ? "-" : Number(n).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+      function dth(iso) { var t = String(iso || "").slice(0, 10); return t.length === 10 ? t.slice(8, 10) + "/" + t.slice(5, 7) + "/" + t.slice(0, 4) : (t || "-"); }
+      async function api(path, opts) {
+        opts = opts || {};
+        var headers = Object.assign({}, CSRF);
+        var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+        if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+        var res;
+        try { res = await fetch(path, init); } catch (e) { var ne = new Error("เชื่อมต่อเซิร์ฟเวอร์ไม่สำเร็จ"); ne.status = 0; throw ne; }
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok) {
+          var d = data && data.detail; if (Array.isArray(d)) d = "ข้อมูลที่กรอกไม่ถูกต้อง";
+          var err = new Error(d || (data && data.message) || ("เกิดข้อผิดพลาด (" + res.status + ")")); err.status = res.status; throw err;
+        }
+        return data;
+      }
+      function handleErr(err, bannerId) {
+        if (err.status === 401) { showLogin("เซสชันหมดอายุ กรุณาเข้าสู่ระบบใหม่"); return; }
+        if (bannerId) showBanner(bannerId, err.message); else toast(err.message, "err");
+      }
+      var state = { me: null, caps: {}, customers: [], invoices: [], summary: null, custEdit: null, payInv: null, ocr: [] };
+      var BUCKETS = [["not_due", "ยังไม่ครบกำหนด", "#059669"], ["due_soon", "ใกล้ครบกำหนด (7 วัน)", "#D97706"], ["overdue_1_30", "เกินกำหนด 1–30 วัน", "#EA580C"], ["overdue_31_60", "เกินกำหนด 31–60 วัน", "#DC2626"], ["overdue_61_plus", "เกินกำหนด > 60 วัน", "#991B1B"]];
+      function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
+      function showDash() {
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
+        document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
+        document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });
+        document.querySelectorAll("[data-nav=ocr]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canOcr); });
+      }
+      function wireLogin(after) {
+        $("loginForm").addEventListener("submit", async function (e) {
+          e.preventDefault();
+          try {
+            await api("/api/admin/login", { method: "POST", body: { username: $("loginUsername").value.trim(), password: $("loginPassword").value } });
+            await after();
+          } catch (err) { showBanner("loginError", err.message); }
+        });
+        document.querySelectorAll("[data-toggle]").forEach(function (b) {
+          b.addEventListener("click", function () { var i = $(b.dataset.toggle); var show = i.type === "password"; i.type = show ? "text" : "password"; b.textContent = show ? "ซ่อน" : "แสดง"; });
+        });
+        $("logoutBtn").addEventListener("click", async function () { try { await api("/api/admin/logout", { method: "POST" }); } catch (e) {} showLogin(""); });
+      }
+      function canManage() { return !!(state.caps && state.caps.canManage); }
+      async function loadMe() {
+        var me = await api("/api/admin/ar/me");
+        state.me = me.user; state.isAdmin = !!me.isAdmin; state.caps = me.caps || {};
+        state.canLogi = !!me.canManageLogistics; state.canProducts = !!me.canManageProducts; state.canOcr = !!me.canManageOcr;
+        state.roleLabel = me.roleLabel;
+        return me;
+      }
+      function renderSummary(s) {
+        if (!s) return;
+        state.summary = s;
+        $("kpiOutstanding").textContent = money(s.outstanding_total);
+        $("kpiOverdue").textContent = money(s.overdue_total);
+        $("kpiSoon").textContent = money(s.due_soon_total);
+        $("kpiCredit").textContent = (s.over_credit_customers || 0) + " ราย";
+        $("agingToday").textContent = s.today ? "ณ " + dth(s.today) : "";
+        var bar = $("agingBar"), lg = $("agingLegend"); clear(bar); clear(lg);
+        var total = 0; BUCKETS.forEach(function (b) { total += Number(((s.buckets || {})[b[0]] || {}).amount || 0); });
+        BUCKETS.forEach(function (b) {
+          var x = (s.buckets || {})[b[0]] || { count: 0, amount: 0 };
+          if (total > 0 && x.amount > 0) { var sp = el("span"); sp.style.width = (x.amount / total * 100) + "%"; sp.style.background = b[2]; sp.title = b[1]; bar.appendChild(sp); }
+          var row = el("div"); var dot = el("span", "dot"); dot.style.background = b[2]; row.appendChild(dot);
+          row.appendChild(document.createTextNode(b[1] + ": " + (x.count || 0) + " บิล · " + money(x.amount) + " บาท"));
+          lg.appendChild(row);
+        });
+      }
+      function fillCustSelects() {
+        var a = $("iCust"), b = $("fCust"), av = a.value, bv = b.value;
+        clear(a); clear(b);
+        var o = el("option", "", "— เลือกลูกค้าโครงการ —"); o.value = ""; a.appendChild(o);
+        var o2 = el("option", "", "ทุกลูกค้า"); o2.value = ""; b.appendChild(o2);
+        state.customers.forEach(function (c) {
+          var label = c.customer_id + " · " + (c.company_name || "") + (c.project_name ? " / " + c.project_name : "") + (c.is_active === false ? " (ปิดใช้งาน)" : "");
+          if (c.is_active !== false) { var x = el("option", "", label); x.value = c.customer_id; a.appendChild(x); }
+          var y = el("option", "", label); y.value = c.customer_id; b.appendChild(y);
+        });
+        a.value = av; b.value = bv;
+      }
+      async function loadCustomers() {
+        var d = await api("/api/admin/ar/customers");
+        state.customers = d.items || [];
+        fillCustSelects(); renderCustomers();
+      }
+      function custById(id) { return state.customers.find(function (c) { return c.customer_id === id; }); }
+      function creditLine(c) {
+        var used = Number(c.outstanding_balance || 0), lim = Number(c.credit_limit || 0);
+        return "ใช้ไป " + money(used) + " / วงเงิน " + money(lim) + " บาท · คงเหลือ " + money(c.credit_available) + " บาท · เครดิตเทอม " + (c.payment_terms_days || 0) + " วัน";
+      }
+      function creditBar(c) {
+        var lim = Number(c.credit_limit || 0), used = Number(c.outstanding_balance || 0);
+        var bar = el("div", "creditbar" + (c.over_credit ? " over" : ""));
+        var sp = el("span"); sp.style.width = (lim > 0 ? Math.min(100, used / lim * 100) : (used > 0 ? 100 : 0)) + "%"; bar.appendChild(sp);
+        return bar;
+      }
+      function updateCreditInfo() {
+        var c = custById($("iCust").value);
+        if (!c) { showBanner("creditInfo", ""); return; }
+        var amt = Number($("iAmount").value || 0);
+        var after = Number(c.outstanding_balance || 0) + amt;
+        var over = after > Number(c.credit_limit || 0) + 0.004;
+        showBanner("creditInfo", (over ? "⚠️ เกินวงเงินเครดิต! " : "💳 ") + creditLine(c) + (amt > 0 ? " · หลังออกบิลนี้จะค้าง " + money(after) + " บาท" : ""), over ? "warn" : "info");
+      }
+      function whenText(v) {
+        if (v.days_overdue === null || v.days_overdue === undefined) return "";
+        var d = Number(v.days_overdue);
+        return d > 0 ? "เกินกำหนด " + d + " วัน" : (d === 0 ? "ครบกำหนดวันนี้" : "อีก " + (-d) + " วัน");
+      }
+      async function loadInvoices() {
+        var p = new URLSearchParams();
+        p.set("bucket", $("fBucket").value); p.set("status", $("fStatus").value);
+        if ($("fCust").value) p.set("customer_id", $("fCust").value);
+        if ($("qBox").value.trim()) p.set("q", $("qBox").value.trim());
+        try {
+          var d = await api("/api/admin/ar/invoices?" + p.toString());
+          state.invoices = d.items || []; renderSummary(d.summary); renderInvoices();
+        } catch (err) { handleErr(err, "pageError"); }
+      }
+      function renderInvoices() {
+        var box = $("invList"); clear(box);
+        $("invEmpty").hidden = state.invoices.length > 0;
+        state.invoices.forEach(function (v) {
+          var c = el("div", "case");
+          var r1 = el("div", "row1"); r1.appendChild(el("span", "rid", v.invoice_id + (v.invoice_no ? " · " + v.invoice_no : "")));
+          var badges = el("span");
+          badges.appendChild(el("span", "badge st-" + v.status, v.status_label));
+          if (v.aging_bucket) { badges.appendChild(document.createTextNode(" ")); badges.appendChild(el("span", "badge bk-" + v.aging_bucket, v.aging_label)); }
+          var cu = custById(v.customer_id);
+          if (cu && cu.over_credit) { badges.appendChild(document.createTextNode(" ")); badges.appendChild(el("span", "badge bk-credit", "⚠️ เกินวงเงินเครดิต")); }
+          r1.appendChild(badges); c.appendChild(r1);
+          c.appendChild(el("div", "meta", "🏢 " + (v.company_name || v.customer_id) + (v.project_name ? " / " + v.project_name : "") + (v.installment_label ? " · " + v.installment_label : "")));
+          c.appendChild(el("div", "meta", (v.ref_no ? "เอกสาร " + v.ref_no + " · " : "") + "ออกบิล " + dth(v.issue_date) + " · ครบกำหนด " + dth(v.due_date) + (whenText(v) ? " · " + whenText(v) : "")));
+          var am = el("div", "meta"); am.appendChild(el("span", "amt", "ยอด " + money(v.amount))); am.appendChild(document.createTextNode(" · ชำระแล้ว " + money(v.paid_amount) + " · คงค้าง " + money(v.remaining) + " บาท"));
+          c.appendChild(am);
+          (v.payments || []).forEach(function (p) {
+            c.appendChild(el("div", "hist", "💵 " + p.payment_id + " · " + dth(p.payment_date) + " · " + money(p.amount) + " บาท · " + (p.method_label || "") + (p.bank_ref ? " · อ้างอิง " + p.bank_ref : "") + (p.ocr_scan_id ? " · สลิป " + p.ocr_scan_id : "")));
+          });
+          if (canManage() && (v.status === "unpaid" || v.status === "partial")) {
+            var a = el("div", "actions");
+            var b1 = el("button", "btn small primary", "💵 รับชำระ"); b1.type = "button"; b1.addEventListener("click", function () { openPay(v); }); a.appendChild(b1);
+            if (Number(v.paid_amount) === 0) {
+              var b2 = el("button", "btn small danger", "ยกเลิกบิล"); b2.type = "button";
+              b2.addEventListener("click", async function () {
+                if (!window.confirm("ยืนยันยกเลิกบิล " + v.invoice_id + " ?")) return;
+                try { await api("/api/admin/ar/invoices/" + encodeURIComponent(v.invoice_id) + "/cancel", { method: "POST", body: {} }); toast("ยกเลิกบิลแล้ว", "ok"); await refreshAll(); }
+                catch (err) { handleErr(err); }
+              });
+              a.appendChild(b2);
+            }
+            c.appendChild(a);
+          }
+          box.appendChild(c);
+        });
+      }
+      function renderCustomers() {
+        var box = $("custList"); clear(box);
+        var q = $("cqBox").value.trim().toLowerCase();
+        var rows = state.customers.filter(function (c) { return !q || [c.customer_id, c.company_name, c.project_name, c.contact_name, c.phone, c.tax_id].join(" ").toLowerCase().indexOf(q) >= 0; });
+        $("custEmpty").hidden = rows.length > 0;
+        rows.forEach(function (c) {
+          var card = el("div", "case");
+          var r1 = el("div", "row1"); r1.appendChild(el("span", "rid", c.customer_id + " · " + (c.company_name || "")));
+          var bd = el("span");
+          if (c.is_active === false) bd.appendChild(el("span", "badge st-cancelled", "ปิดใช้งาน"));
+          if (c.over_credit) { bd.appendChild(document.createTextNode(" ")); bd.appendChild(el("span", "badge bk-credit", "⚠️ เกินวงเงินเครดิต")); }
+          r1.appendChild(bd); card.appendChild(r1);
+          card.appendChild(el("div", "meta", (c.project_name ? "🏗️ " + c.project_name + " · " : "") + (c.contact_name ? "👤 " + c.contact_name + " · " : "") + (c.phone ? "📞 " + c.phone : "")));
+          card.appendChild(el("div", "meta", creditLine(c)));
+          card.appendChild(creditBar(c));
+          var a = el("div", "actions");
+          var v = el("button", "btn small blue", "🧾 ดูบิล (" + (c.invoice_count || 0) + ")"); v.type = "button"; v.addEventListener("click", function () { openCust(c); }); a.appendChild(v);
+          if (canManage()) {
+            var e = el("button", "btn small", "✏️ แก้ไข"); e.type = "button"; e.addEventListener("click", function () { editCustomer(c); }); a.appendChild(e);
+            var t = el("button", "btn small " + (c.is_active === false ? "primary" : "danger"), c.is_active === false ? "เปิดใช้งาน" : "ปิดใช้งาน"); t.type = "button";
+            t.addEventListener("click", async function () {
+              try { await api("/api/admin/ar/customers/" + encodeURIComponent(c.customer_id), { method: "PUT", body: { is_active: c.is_active === false } }); toast("บันทึกแล้ว", "ok"); await refreshAll(); }
+              catch (err) { handleErr(err); }
+            });
+            a.appendChild(t);
+          }
+          card.appendChild(a); box.appendChild(card);
+        });
+      }
+      async function openCust(c) {
+        try {
+          var d = await api("/api/admin/ar/customers/" + encodeURIComponent(c.customer_id));
+          $("cdTitle").textContent = d.customer.customer_id + " · " + (d.customer.company_name || "");
+          var body = $("cdBody"); clear(body);
+          body.appendChild(el("div", "meta", creditLine(d.customer))); body.appendChild(creditBar(d.customer));
+          if (d.customer.tax_id) body.appendChild(el("div", "meta", "เลขผู้เสียภาษี: " + d.customer.tax_id));
+          if (d.customer.address) body.appendChild(el("div", "meta", "ที่อยู่: " + d.customer.address));
+          if (!(d.invoices || []).length) body.appendChild(el("div", "empty", "ยังไม่มีบิล"));
+          (d.invoices || []).forEach(function (v) {
+            var x = el("div", "case"); x.style.marginTop = "8px";
+            x.appendChild(el("div", "rid", v.invoice_id + (v.installment_label ? " · " + v.installment_label : "")));
+            x.appendChild(el("div", "meta", v.status_label + (v.aging_label ? " · " + v.aging_label : "") + " · ครบกำหนด " + dth(v.due_date) + " · ยอด " + money(v.amount) + " · คงค้าง " + money(v.remaining)));
+            body.appendChild(x);
+          });
+          $("custBg").hidden = false;
+        } catch (err) { handleErr(err); }
+      }
+      function editCustomer(c) {
+        state.custEdit = c.customer_id; $("cTitle").textContent = "✏️ แก้ไขลูกค้าโครงการ " + c.customer_id; $("cCancel").hidden = false;
+        $("cCompany").value = c.company_name || ""; $("cProject").value = c.project_name || ""; $("cContact").value = c.contact_name || "";
+        $("cPhone").value = c.phone || ""; $("cEmail").value = c.email || ""; $("cTax").value = c.tax_id || "";
+        $("cLimit").value = c.credit_limit || 0;
+        var terms = String(c.payment_terms_days === null || c.payment_terms_days === undefined ? 30 : c.payment_terms_days);
+        if (![...$("cTerms").options].some(function (o) { return o.value === terms; })) { var o = el("option", "", terms); o.value = terms; $("cTerms").appendChild(o); }
+        $("cTerms").value = terms;
+        $("cAddress").value = c.address || ""; $("cNote").value = c.note || "";
+        window.scrollTo(0, 0);
+      }
+      function resetCust() {
+        state.custEdit = null; $("cTitle").textContent = "➕ เพิ่มลูกค้าโครงการ"; $("cCancel").hidden = true;
+        ["cCompany", "cProject", "cContact", "cPhone", "cEmail", "cTax", "cLimit", "cAddress", "cNote"].forEach(function (id) { $(id).value = ""; });
+        $("cTerms").value = "30"; showBanner("cError", "");
+      }
+      async function saveCustomer() {
+        var body = { company_name: $("cCompany").value.trim(), project_name: $("cProject").value.trim() || null, contact_name: $("cContact").value.trim() || null,
+                     phone: $("cPhone").value.trim() || null, email: $("cEmail").value.trim() || null, tax_id: $("cTax").value.trim() || null,
+                     credit_limit: $("cLimit").value === "" ? 0 : $("cLimit").value, payment_terms_days: parseInt($("cTerms").value, 10),
+                     address: $("cAddress").value.trim() || null, note: $("cNote").value.trim() || null };
+        if (!body.company_name) { showBanner("cError", "กรุณาระบุชื่อบริษัท / ลูกค้า"); return; }
+        try {
+          if (state.custEdit) await api("/api/admin/ar/customers/" + encodeURIComponent(state.custEdit), { method: "PUT", body: body });
+          else await api("/api/admin/ar/customers", { method: "POST", body: body });
+          toast("บันทึกลูกค้าโครงการแล้ว", "ok"); resetCust(); await refreshAll();
+        } catch (err) { handleErr(err, "cError"); }
+      }
+      async function saveInvoice() {
+        var body = { customer_id: $("iCust").value || null, amount: $("iAmount").value, ref_no: $("iRef").value.trim() || null,
+                     invoice_no: $("iNo").value.trim() || null, installment_label: $("iLabel").value.trim() || null,
+                     issue_date: $("iIssue").value || null, due_date: $("iDue").value || null, note: $("iNote").value.trim() || null };
+        if (!body.customer_id) { showBanner("iError", "กรุณาเลือกลูกค้าโครงการ"); return; }
+        $("iSave").disabled = true;
+        try {
+          var d = await api("/api/admin/ar/invoices", { method: "POST", body: body });
+          showBanner("iError", "");
+          if (d.warning) { toast(d.warning, "err"); showBanner("pageError", d.warning, "warn"); } else { showBanner("pageError", ""); toast("สร้างบิล " + d.invoice.invoice_id + " แล้ว", "ok"); }
+          ["iAmount", "iRef", "iNo", "iLabel", "iDue", "iNote"].forEach(function (id) { $(id).value = ""; });
+          await refreshAll(); updateCreditInfo();
+        } catch (err) { handleErr(err, "iError"); }
+        $("iSave").disabled = false;
+      }
+      async function openPay(v) {
+        state.payInv = v; $("payTitle").textContent = "💵 บันทึกรับชำระ · " + v.invoice_id;
+        $("payInfo").textContent = (v.company_name || "") + " · ยอดบิล " + money(v.amount) + " · คงค้าง " + money(v.remaining) + " บาท";
+        $("pAmount").value = v.remaining; $("pDate").value = ""; $("pMethod").value = "bank_transfer"; $("pRef").value = ""; $("pNote").value = "";
+        showBanner("payError", "");
+        var sel = $("pOcr"); clear(sel); var o = el("option", "", "— ไม่ใช้สลิป —"); o.value = ""; sel.appendChild(o);
+        try {
+          var d = await api("/api/admin/ar/ocr-candidates");
+          state.ocr = d.items || [];
+          state.ocr.filter(function (x) { return !x.applied; }).forEach(function (x) {
+            var op = el("option", "", x.scan_id + " · " + money(x.total) + " บาท" + (x.party_name ? " · " + x.party_name : "") + (x.bank_ref ? " · " + x.bank_ref : ""));
+            op.value = x.scan_id; sel.appendChild(op);
+          });
+        } catch (e) {}
+        $("payBg").hidden = false;
+      }
+      async function savePay() {
+        var v = state.payInv; if (!v) return;
+        var body = { amount: $("pAmount").value === "" ? null : $("pAmount").value, payment_date: $("pDate").value || null, method: $("pMethod").value,
+                     bank_ref: $("pRef").value.trim() || null, ocr_scan_id: $("pOcr").value || null, note: $("pNote").value.trim() || null, confirm: true };
+        if (body.ocr_scan_id && !window.confirm("ยืนยันนำสลิป " + body.ocr_scan_id + " ไปตัดชำระบิล " + v.invoice_id + " ?")) return;
+        $("pSave").disabled = true;
+        try {
+          await api("/api/admin/ar/invoices/" + encodeURIComponent(v.invoice_id) + "/payments", { method: "POST", body: body });
+          toast("บันทึกรับชำระแล้ว", "ok"); $("payBg").hidden = true; await refreshAll();
+        } catch (err) { handleErr(err, "payError"); }
+        $("pSave").disabled = false;
+      }
+      async function refreshAll() { await loadCustomers(); await loadInvoices(); }
+      function download(fmt) {
+        var p = new URLSearchParams(); p.set("format", fmt); p.set("bucket", $("fBucket").value); p.set("status", $("fStatus").value);
+        if ($("fCust").value) p.set("customer_id", $("fCust").value);
+        if ($("qBox").value.trim()) p.set("q", $("qBox").value.trim());
+        window.location.href = "/api/admin/export/ar?" + p.toString();
+      }
+      async function boot() {
+        try {
+          await loadMe(); showDash();
+          $("invFormPanel").hidden = !canManage(); $("custFormPanel").hidden = !canManage();
+          if (!canManage()) showBanner("permNotice", "บัญชีนี้ดูลูกค้าโครงการและบิลลูกหนี้ได้อย่างเดียว (บันทึก/แก้ไข/รับชำระ ทำได้เฉพาะ admin)", "info");
+          await refreshAll();
+        } catch (err) {
+          if (err.status === 401) { showLogin(""); return; }
+          if (err.status === 403) {
+            try {
+              var me = await api("/api/admin/po/me");
+              state.me = me.user; state.isAdmin = !!me.isAdmin; state.canLogi = !!me.canManageLogistics; state.canProducts = !!me.canManageProducts; state.canOcr = !!me.canManageOcr; state.roleLabel = me.roleLabel;
+              showDash(); $("contentBox").hidden = true; $("deniedBox").hidden = false;
+            } catch (e2) { showLogin(err.message); }
+            return;
+          }
+          showLogin(err.message);
+        }
+      }
+      wireLogin(boot);
+      $("refreshBtn").addEventListener("click", function () { if (!$("contentBox").hidden) refreshAll().catch(function (e) { handleErr(e); }); });
+      $("iSave").addEventListener("click", saveInvoice);
+      $("iCust").addEventListener("change", updateCreditInfo);
+      $("iAmount").addEventListener("input", updateCreditInfo);
+      $("cSave").addEventListener("click", saveCustomer);
+      $("cCancel").addEventListener("click", resetCust);
+      $("pSave").addEventListener("click", savePay);
+      $("pClose").addEventListener("click", function () { $("payBg").hidden = true; });
+      $("payBg").addEventListener("click", function (e) { if (e.target === $("payBg")) $("payBg").hidden = true; });
+      $("cdClose").addEventListener("click", function () { $("custBg").hidden = true; });
+      $("custBg").addEventListener("click", function (e) { if (e.target === $("custBg")) $("custBg").hidden = true; });
+      $("pOcr").addEventListener("change", function () {
+        var x = state.ocr.find(function (o) { return o.scan_id === $("pOcr").value; });
+        if (x) { if (x.total !== null && x.total !== undefined) $("pAmount").value = Math.min(Number(x.total), Number(state.payInv.remaining)); if (x.bank_ref) $("pRef").value = x.bank_ref; $("pMethod").value = "bank_transfer"; }
+      });
+      [$("tabInv"), $("tabCust")].forEach(function (b) {
+        b.addEventListener("click", function () {
+          $("tabInv").classList.toggle("active", b.dataset.tab === "inv"); $("tabCust").classList.toggle("active", b.dataset.tab === "cust");
+          $("invTab").hidden = b.dataset.tab !== "inv"; $("custTab").hidden = b.dataset.tab !== "cust";
+        });
+      });
+      [$("fBucket"), $("fStatus"), $("fCust")].forEach(function (s) { s.addEventListener("change", loadInvoices); });
+      var qt = null; $("qBox").addEventListener("input", function () { clearTimeout(qt); qt = setTimeout(loadInvoices, 350); });
+      $("cqBox").addEventListener("input", renderCustomers);
+      $("expCsv").addEventListener("click", function () { download("csv"); });
+      $("expXlsx").addEventListener("click", function () { download("xlsx"); });
+      boot();
+    })();
+  </script>
+</body>
+</html>

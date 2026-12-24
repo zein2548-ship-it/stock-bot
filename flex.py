@@ -1809,6 +1809,13 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  หรือ  สรุปบัญชี เดือนนี้ · รายการสแกน",
         "🔑 ถ้ายังไม่ได้ใส่ GEMINI_API_KEY / OPENAI_API_KEY ให้กรอกเองที่ /admin/ocr",
     ], "buttons": [("🧾 สแกนเอกสาร", "สแกนเอกสาร"), ("📊 สรุปบัญชี", "สรุปบัญชี")]},
+    {"title": "6️⃣ ลูกค้าโครงการ / ลูกหนี้ & นำเข้าข้อมูล", "lines": [
+        "💼 บิลค้างชำระ: พิมพ์  บิลค้างชำระ  หรือ  ลูกหนี้  หรือ  ar  (admin และฝ่ายขาย)",
+        "📊 สรุปอายุหนี้: ยังไม่ครบกำหนด · ใกล้ครบกำหนด 7 วัน · เกิน 1–30 · 31–60 · > 60 วัน",
+        "🧾 ลูกค้าโครงการ วงเงินเครดิต บิลรายงวด และรับชำระ: หน้าเว็บ /admin/ar (บันทึกได้เฉพาะ admin)",
+        "📥 นำเข้าสินค้า CSV/Excel: /admin/products → นำเข้า CSV/Excel → ตรวจสอบก่อน → ยืนยัน (admin)",
+        "💾 สำรองข้อมูลทั้งหมด (.zip): /admin/audit → สำรองข้อมูลทั้งหมด (admin, ไม่มีรหัสผ่าน/คีย์ลับ)",
+    ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ")]},
 ]
 
 
@@ -2057,3 +2064,67 @@ def po_list_carousel(items: list[dict[str, Any]], show_cost: bool = False, show_
     buttons_by_id = buttons_by_id or {}
     bubbles = [po_bubble(po, show_cost, show_supplier, buttons_by_id.get(str(po.get("po_id")))) for po in items[:10]]
     return _flex(f"🛒 ใบสั่งซื้อ / ของกำลังเข้า {len(items)} รายการ", {"type": "carousel", "contents": bubbles})
+
+
+# ------------------------------------------------------------------ UO-23: AR aging card
+AR_BUCKET_TH = {"not_due": "ยังไม่ครบกำหนด", "due_soon": "ใกล้ครบกำหนด (7 วัน)",
+                "overdue_1_30": "เกินกำหนด 1–30 วัน", "overdue_31_60": "เกินกำหนด 31–60 วัน",
+                "overdue_61_plus": "เกินกำหนด > 60 วัน"}
+AR_BUCKET_COLOR = {"not_due": "#059669", "due_soon": "#D97706", "overdue_1_30": "#EA580C",
+                   "overdue_31_60": "#DC2626", "overdue_61_plus": "#991B1B"}
+
+
+def _ar_money(v: Any) -> str:
+    try:
+        return f"{float(v or 0):,.2f}"
+    except Exception:
+        return str(v)
+
+
+def _ar_day_th(iso: Any) -> str:
+    t = str(iso or "")[:10]
+    if len(t) == 10 and t[4] == "-":
+        return f"{t[8:10]}/{t[5:7]}/{t[0:4]}"
+    return t or "-"
+
+
+def ar_aging_card(summary: dict[str, Any], invoices: list[dict[str, Any]], web_url: str | None = None) -> dict[str, Any]:
+    body = [_txt("💼 ลูกหนี้โครงการ / บิลค้างชำระ", weight="bold", size="md", color=BRAND),
+            _txt(f"ข้อมูล ณ วันที่ {_ar_day_th(summary.get('today'))} (เวลาไทย)", size="xxs", color=MUTED),
+            {"type": "separator", "margin": "md"},
+            _kv_row("ยอดค้างชำระรวม", _ar_money(summary.get("outstanding_total")) + " บาท", bold=True),
+            _kv_row("เกินกำหนด", _ar_money(summary.get("overdue_total")) + " บาท", color="#DC2626"),
+            _kv_row("เกินวงเงินเครดิต", f"{int(summary.get('over_credit_customers') or 0)} ราย", color="#B45309")]
+    buckets = summary.get("buckets") or {}
+    for b in ("not_due", "due_soon", "overdue_1_30", "overdue_31_60", "overdue_61_plus"):
+        x = buckets.get(b) or {}
+        body.append(_kv_row(AR_BUCKET_TH[b], f"{int(x.get('count') or 0)} บิล · {_ar_money(x.get('amount'))}",
+                            color=AR_BUCKET_COLOR[b]))
+    open_inv = [v for v in invoices if v.get("status") in ("unpaid", "partial")]
+    order = {"overdue_61_plus": 0, "overdue_31_60": 1, "overdue_1_30": 2, "due_soon": 3, "not_due": 4}
+    open_inv.sort(key=lambda v: (order.get(v.get("aging_bucket"), 9), -(int(v.get("days_overdue") or 0))))
+    body.append({"type": "separator", "margin": "md"})
+    if not open_inv:
+        body.append(_txt("✅ ไม่มีบิลค้างชำระ", size="sm", margin="md", color="#059669"))
+    else:
+        body.append(_txt("บิลที่ควรติดตาม", size="xs", weight="bold", margin="md", color=MUTED))
+        for v in open_inv[:6]:
+            d = int(v.get("days_overdue") or 0)
+            when = f"เกินกำหนด {d} วัน" if d > 0 else ("ครบกำหนดวันนี้" if d == 0 else f"อีก {-d} วัน")
+            who = str(v.get("company_name") or v.get("customer_id") or "-")
+            if v.get("project_name"):
+                who += f" / {v['project_name']}"
+            body.append(_txt(f"• {v.get('invoice_id')} · {who[:60]}", size="xs", margin="sm", weight="bold"))
+            body.append(_txt(f"   คงค้าง {_ar_money(v.get('remaining'))} บาท · ครบกำหนด {_ar_day_th(v.get('due_date'))} · {when}",
+                             size="xxs", color=AR_BUCKET_COLOR.get(v.get("aging_bucket"), DARK)))
+        if len(open_inv) > 6:
+            body.append(_txt(f"… และอีก {len(open_inv) - 6} บิล ดูทั้งหมดบนเว็บ", size="xxs", color=MUTED, margin="sm"))
+    footer = []
+    b = _ocr_btn("💼 เปิดหน้าลูกค้า/ลูกหนี้", uri=web_url, style="primary", color=BRAND)
+    if b:
+        footer.append(b)
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": footer}
+    return _flex(f"💼 บิลค้างชำระรวม {_ar_money(summary.get('outstanding_total'))} บาท", bubble)
