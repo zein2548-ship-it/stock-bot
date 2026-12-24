@@ -324,6 +324,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "canDeleteProducts": bool(user.get("can_delete_products")),
              "canManageLogistics": bool(_can_logi),
              "canManageOcr": bool(await db.can_manage_ocr(user)),
+             "canViewCost": bool(await db.can_view_cost(user)),
              "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
@@ -345,6 +346,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         overrides = await db.list_product_permission_overrides()
         logi_overrides = await db.list_logistics_permission_overrides()
         ocr_overrides = await db.list_ocr_permission_overrides()
+        cost_overrides = await db.list_cost_permission_overrides()
         users_out = []
         for r in rows:
             item = _admin_user_summary(r)
@@ -359,6 +361,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["can_manage_ocr"] = True if r["role"] == "admin" else (
                 oov if isinstance(oov, bool) else db.default_ocr_permission(r["role"]))
             item["ocrPermOverridden"] = isinstance(oov, bool) and r["role"] != "admin"
+            cov = cost_overrides.get(int(r["id"]))
+            item["can_view_cost"] = True if r["role"] == "admin" else (
+                cov if isinstance(cov, bool) else db.default_cost_permission(r["role"]))
+            item["costPermOverridden"] = isinstance(cov, bool) and r["role"] != "admin"
             users_out.append(item)
         return JSONResponse(
             {"ok": True, "me": me["id"], "users": users_out},
@@ -375,24 +381,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(404, "ไม่พบผู้ใช้นี้")
         if target["role"] == "admin":
             raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดสิทธิ์")
-        fields_set = payload.model_fields_set
-        product_keys = {"can_edit_products", "can_delete_products"} & set(fields_set)
-        if product_keys or not ({"can_manage_logistics", "can_manage_ocr"} & set(fields_set)):
-            # legacy (UO-15) semantics: an omitted product flag defaults to False
+        fields_set = set(payload.model_fields_set)
+        product_keys = {"can_edit_products", "can_delete_products"} & fields_set
+        other_keys = {"can_manage_logistics", "can_manage_ocr", "can_view_cost"} & fields_set
+        cur_perms = await db.get_product_permissions(user_id, target["role"])
+        if product_keys:
+            # UO-22: partial updates preserve an omitted product flag (current effective value)
+            edit_v = bool(payload.can_edit_products) if "can_edit_products" in fields_set else bool(cur_perms["can_edit_products"])
+            del_v = bool(payload.can_delete_products) if "can_delete_products" in fields_set else bool(cur_perms["can_delete_products"])
+            await db.set_product_permissions(user_id, int(me["id"]), edit_v, del_v)
+        elif not other_keys:
+            # legacy (UO-15) semantics for an empty body: product flags default to False
             await db.set_product_permissions(user_id, int(me["id"]), bool(payload.can_edit_products),
                                              bool(payload.can_delete_products))
         if payload.can_manage_logistics is not None:
             await db.set_logistics_permission(user_id, int(me["id"]), bool(payload.can_manage_logistics))
         if payload.can_manage_ocr is not None:
             await db.set_ocr_permission(user_id, int(me["id"]), bool(payload.can_manage_ocr))
+        if payload.can_view_cost is not None:
+            await db.set_cost_permission(user_id, int(me["id"]), bool(payload.can_view_cost))
         perms = await db.get_product_permissions(user_id, target["role"])
         logi = await db.get_logistics_permission(user_id, target["role"])
         ocrp = await db.get_ocr_permission(user_id, target["role"])
+        costp = await db.get_cost_permission(user_id, target["role"])
         return JSONResponse({"ok": True, "user": dict(_admin_user_summary(target), **perms, productPermsOverridden=True,
                                                      can_manage_logistics=logi["can_manage_logistics"],
                                                      logisticsPermOverridden=logi["logistics_overridden"],
                                                      can_manage_ocr=ocrp["can_manage_ocr"],
-                                                     ocrPermOverridden=ocrp["ocr_overridden"])},
+                                                     ocrPermOverridden=ocrp["ocr_overridden"],
+                                                     can_view_cost=costp["can_view_cost"],
+                                                     costPermOverridden=costp["cost_overridden"])},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users")
@@ -477,7 +495,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                               limit: int = 500) -> JSONResponse:
         await require_admin(request)
         rows = await db.list_inventory_items(search, warehouse_code, limit)
-        return JSONResponse({"ok": True, "items": [_inventory_item(r) for r in rows]},
+        inv_items = [_inventory_item(r) for r in rows]
+        await _attach_incoming_eta(inv_items)
+        return JSONResponse({"ok": True, "items": inv_items},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/stock/receive")
@@ -547,19 +567,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                  missing_image: bool = False, include_inactive: bool = True,
                                  limit: int = 500) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_product_editor(request)
+        _cat_user = await require_product_editor(request)
         rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
         counts = await db.count_products_admin()
-        return JSONResponse({"ok": True, "products": [_catalog_item(p) for p in rows], "counts": counts,
+        items = [_catalog_item(p) for p in rows]
+        _show_cost = await db.can_view_cost(_cat_user)
+        if _show_cost:
+            await _attach_costs(items, "id", "sale_price")
+        return JSONResponse({"ok": True, "products": items, "counts": counts, "canViewCost": _show_cost,
                              "storageUploadEnabled": s.storage_upload_enabled, "maxUploadMb": s.max_upload_mb},
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/catalog/{product_id}")
     async def admin_catalog_get(product_id: int, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        _cat_user = await require_product_editor(request)
+        request.state.uo22_user = _cat_user
         product = await db.get_product_admin(product_id)
         if not product:
             raise _admin_error(404, "ไม่พบสินค้านี้")
+        if await db.can_view_cost(_cat_user):
+            item = _catalog_item(product)
+            await _attach_costs([item], "id", "sale_price")
+            return JSONResponse({"ok": True, "product": item, "canViewCost": True},
+                                headers={"Cache-Control": "no-store"})
         return _catalog_response(product)
 
     @app.post("/api/admin/catalog")
@@ -1169,7 +1199,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------------------- export
     @app.get("/api/admin/export/inventory")
     async def export_inventory(request: Request, format: str | None = "csv") -> Response:
-        await require_admin(request)
+        _exp_user = await require_admin(request)
+        _exp_cost = await db.can_view_cost(_exp_user)
+        _exp_costs = await db.latest_costs() if _exp_cost else {}
         rows_db = await db.export_inventory_rows()
         whs: list[tuple[str, str]] = []
         for r in rows_db:
@@ -1202,7 +1234,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             minl = int(r["min_stock_level"] or 0)
             status = "สินค้าใกล้หมด" if (minl > 0 and active_av <= minl) else ("หมด/ติดจองทั้งหมด" if active_av <= 0 else "ปกติ")
             line += [ton, tres, tav, status]
+            if _exp_cost:
+                cp = db._uo22_num((_exp_costs.get(int(r["product_id"])) or {}).get("cost_price"))
+                m, pct = db.cost_margin(r["sale_price"], cp)
+                line += ["" if cp is None else cp, "" if m is None else m, "" if pct is None else pct,
+                         "" if cp is None else round(cp * ton, 2)]
             out.append(line)
+        if _exp_cost:
+            headers += ["ต้นทุน/หน่วย (บาท)", "กำไรขั้นต้น/หน่วย (บาท)", "กำไรขั้นต้น (%)", "มูลค่าต้นทุนสต็อก (บาท)"]
         return _export_response(format, "inventory", "สต็อกคงเหลือ", headers, out)
 
     @app.get("/api/admin/export/movements")
@@ -1271,9 +1310,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if supplied is not None:
             if not expected or not hmac.compare_digest(supplied.strip().encode("utf-8"), expected.encode("utf-8")):
                 raise _admin_error(401, "โทเคนรายงานไม่ถูกต้อง")
-        else:
-            await require_admin(request)
+            return JSONResponse(dict({"ok": True}, **(await build_daily_summary(date))),
+                                headers={"Cache-Control": "no-store"})
+        _rep_user = await require_admin(request)
         data = await build_daily_summary(date)
+        if await db.can_view_cost(_rep_user):
+            ov = await db.cost_overview()
+            data = dict(data, cost_summary={
+                "inventory_cost_value": ov["inventory_cost_value"], "skus_with_cost": ov["skus_with_cost"],
+                "skus_total": ov["skus_total"], "avg_margin_pct": ov["avg_margin_pct"]})
         return JSONResponse(dict({"ok": True}, **data), headers={"Cache-Control": "no-store"})
 
     # ---------------------------- spec text (web copy button)
@@ -1974,6 +2019,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 
+    _register_uo22(app)
     return app
 
 
@@ -2884,6 +2930,11 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "ocr_list":
         return await ocr_list_messages(text, user, line_user_id, s)
 
+    if cmd.kind == "po_list":
+        return await po_list_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "po_receive":
+        return await po_receive_messages(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "rma_list":
         return await rma_list_messages(text, user, line_user_id, s)
     if cmd.kind == "rma_create":
@@ -3106,6 +3157,8 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return await handle_rma_postback(pact, params, user, line_user_id, s)
     if pact in ST_ACTS:
         return await handle_stocktake_postback(pact, params, user, line_user_id, s)
+    if pact in PO_ACTS:
+        return await handle_po_postback(pact, params, user, line_user_id, s)
 
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
@@ -3212,6 +3265,7 @@ class AdminProductPermRequest(BaseModel):
     can_delete_products: bool | None = None
     can_manage_logistics: bool | None = None
     can_manage_ocr: bool | None = None
+    can_view_cost: bool | None = None
 
 
 class AdminActiveRequest(BaseModel):
@@ -3484,7 +3538,8 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
         if perms["can_delete_products"]:
             manage.append(("🗑️ ลบสินค้า", product_action_postback(s.action_signing_secret, "pda", user["id"], int(product["id"]))))
     messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra,
-                                        manage_buttons=manage)]
+                                        manage_buttons=manage,
+                                        incoming_note=await _incoming_note(int(product["id"]), stock))]
     carousel = flex.product_image_carousel(
         product, images, delete_actions=await _delete_actions(product, images, user, line_user_id, s))
     if carousel:
@@ -3741,6 +3796,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         can.append("สแกนใบเสร็จ/สลิป/PO: พิมพ์  สแกนเอกสาร  แล้วส่งรูป · สรุปบัญชี: พิมพ์  สรุปบัญชี  · หน้าเว็บ /admin/ocr")
     can.append("รับคืน/ของชำรุด: พิมพ์  รับคืน  หรือ  ของชำรุด" + ("  · เปิดเคส:  สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]  · แนบรูป:  แนบรูปคืน <RMA-...>" if user.get("role") in ("admin", "warehouse", "sales") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/rma")
     can.append("นับสต็อก: พิมพ์  นับสต็อก" + ("  · เปิดนับ <WH-01>  · นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  · ส่งอนุมัติ <ST-...>" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/stocktake")
+    can.append("ใบสั่งซื้อ/ของกำลังเข้า: พิมพ์  ของกำลังเข้า  หรือ  po  หรือ  ใบสั่งซื้อ" + ("  · รับสินค้าเข้าคลัง:  รับpo <PO-...> [SKU] [จำนวน]  แล้วกดยืนยัน" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + ("  · หน้าเว็บ /admin/po" if user.get("role") == "admin" else ""))
+    can.append("ดูต้นทุน/กำไรขั้นต้น: " + ("ได้" if await db.can_view_cost(user) else "ไม่ได้ (ผู้ดูแลระบบต้องเปิดสิทธิ์ ดูต้นทุน/กำไร ให้)"))
     can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
@@ -4734,6 +4791,12 @@ AUDIT_ACTION_LABELS = {
     "STOCKTAKE_SUBMIT": "📨 ส่งรอบนับขออนุมัติ",
     "STOCKTAKE_APPROVE": "✅ อนุมัติและปรับยอดจากการนับ",
     "STOCKTAKE_CANCEL": "❌ ยกเลิกรอบนับสต็อก",
+    "SUPPLIER_SAVE": "🏢 บันทึกซัพพลายเออร์",
+    "PO_CREATE": "🛒 สร้าง/แก้ไขใบสั่งซื้อ",
+    "PO_ORDER": "🛒 สั่งซื้อ (อัปเดตยอดกำลังเข้า)",
+    "PO_RECEIVE": "📥 รับสินค้าจากใบสั่งซื้อ",
+    "PO_CANCEL": "❌ ยกเลิกใบสั่งซื้อ",
+    "COST_UPDATE": "💰 อัปเดตต้นทุนสินค้า",
 }
 
 _FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
@@ -5061,6 +5124,64 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
                 details = f"ยกเลิกรอบนับ {base_txt} (ไม่ปรับสต็อก)"
             if action and (d.get("source") == "line" or ((d.get("history") or [{}])[-1] or {}).get("source") == "line"):
                 details += " · ผ่าน LINE"
+        elif rt == db.COST_PERM_EVENT:
+            action = "PERMISSION_CHANGE"
+            d = data or {}
+            tgt = users.get(int(d.get("target_user_id") or 0)) if str(d.get("target_user_id") or "").isdigit() else None
+            target = (tgt["username"] if tgt else f"user#{d.get('target_user_id')}")
+            sku = None
+            details = "ดูต้นทุน/กำไร: " + ("ได้" if d.get("can_view_cost") else "ไม่ได้")
+            if tgt:
+                details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.SUPPLIER_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or "update"
+            sid = str(d.get("supplier_id") or "-")
+            target = sid
+            sku = None
+            action = "SUPPLIER_SAVE"
+            verb = {"create": "เพิ่มซัพพลายเออร์", "deactivate": "ปิดใช้งานซัพพลายเออร์"}.get(ev, "แก้ไขซัพพลายเออร์")
+            details = f"{verb} {sid} · {d.get('name') or ''}" + ("" if d.get("is_active", True) else " · ปิดใช้งาน")
+        elif rt == db.PO_EVENT:
+            d = data or {}
+            ev = d.get("last_event") or ""
+            pid_ = str(d.get("po_id") or "-")
+            target = pid_
+            sku = None
+            items_ = d.get("items") or []
+            base_txt = (f"{pid_} · คลัง {d.get('warehouse_code') or ''} · {len(items_)} รายการ"
+                        + (f" · ETA {d.get('eta_date')}" if d.get("eta_date") else ""))
+            if ev == "create":
+                action = "PO_CREATE"
+                details = f"สร้างใบสั่งซื้อ (ร่าง) {base_txt}"
+            elif ev == "edit":
+                action = "PO_CREATE"
+                details = f"แก้ไขใบสั่งซื้อ (ร่าง) {base_txt}"
+            elif ev == "order":
+                action = "PO_ORDER"
+                details = f"สั่งซื้อ {base_txt} · เพิ่มยอดกำลังเข้าแล้ว"
+            elif ev == "receive":
+                action = "PO_RECEIVE"
+                hist = (d.get("history") or [{}])[-1] or {}
+                lst = ", ".join(f"{x.get('sku')} x{x.get('qty')}" for x in (hist.get("lines") or [])[:10])
+                details = (f"รับสินค้าเข้าคลังจาก {base_txt}" + (f": {lst}" if lst else "")
+                           + f" · สถานะ {db.PO_STATUS_TH.get(d.get('status'), d.get('status'))}")
+                if hist.get("source") == "line":
+                    details += " · ผ่าน LINE"
+            elif ev == "cancel":
+                action = "PO_CANCEL"
+                details = f"ยกเลิกใบสั่งซื้อ {base_txt} · ลดยอดกำลังเข้าที่เหลือแล้ว"
+            else:
+                action = "PO_CREATE"
+                details = base_txt
+        elif rt == db.COST_EVENT:
+            d = data or {}
+            action = "COST_UPDATE"
+            sku = d.get("sku")
+            target = str(d.get("sku") or "-")
+            method = "ต้นทุนเฉลี่ยจากการรับ PO" if d.get("method") == "po_moving_avg" else "กำหนดเอง"
+            details = f"อัปเดตต้นทุนสินค้า {d.get('sku') or ''} ({method}" + (
+                f" · {d.get('source_ref')}" if d.get("source_ref") else "") + ") · ตัวเลขต้นทุนถูกซ่อน"
         elif rt == db.LOW_STOCK_ALERT_EVENT:
             action = "LOW_STOCK_ALERT"
             d = data or {}
@@ -7047,4 +7168,536 @@ async def handle_stocktake_postback(act: str, params: dict[str, list[str]], user
                                 headline=f"✅ อนุมัติ {cid} และปรับยอดแล้ว {n} รายการ")]
 
 # UO-17: must run after every request model (e.g. ScanReceiveRequest) is defined
+
+# ------------------------------------------------------------------ UO-22: suppliers / PO / incoming stock / cost & margin
+PO_ACTS = ("por",)
+PO_TTL_SECONDS = 600
+PO_RECEIVE_FORBIDDEN_MSG = "รับสินค้าจากใบสั่งซื้อได้เฉพาะผู้ดูแลระบบ (admin) และพนักงานคลัง"
+PO_ADMIN_ONLY_MSG = "จัดการใบสั่งซื้อ/ซัพพลายเออร์ได้เฉพาะผู้ดูแลระบบ (admin)"
+COST_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์ดู/แก้ไขต้นทุน (ผู้ดูแลระบบต้องเปิดสิทธิ์ ดูต้นทุน/กำไร ให้)"
+
+
+def po_caps(user: dict[str, Any] | None, can_cost: bool = False) -> dict[str, bool]:
+    role = (user or {}).get("role")
+    active = bool(user) and bool(user.get("is_active", True))
+    admin = active and role == "admin"
+    return {"canView": active, "canManage": admin, "canReceive": active and role in ("admin", "warehouse"),
+            "canViewCost": bool(can_cost) or admin, "canManageSuppliers": admin}
+
+
+async def _uo22_session_user(request: Request) -> dict[str, Any]:
+    return await _logistics_session_user(request)
+
+
+def _po_sig(secret: str, *parts: Any) -> str:
+    msg = "uo22:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def po_postback(secret: str, act: str, user_id: int, po_id: str, lines: list[dict[str, Any]],
+                now: int | None = None) -> str:
+    """lines: [{'sku','qty','received_before'}]; encoded compactly and signed (10 min)."""
+    exp = (int(time.time()) if now is None else now) + PO_TTL_SECONDS
+    enc = ";".join(f"{x['sku']}|{int(x['qty'])}|{int(x['received_before'])}" for x in lines)
+    sig = _po_sig(secret, act, user_id, exp, po_id, enc)
+    return urlencode({"act": act, "u": user_id, "e": exp, "i": po_id, "l": enc, "s": sig})
+
+
+def _po_decode_lines(enc: str) -> list[dict[str, Any]] | None:
+    out = []
+    try:
+        for part in [x for x in enc.split(";") if x]:
+            sku, qty, before = part.rsplit("|", 2)
+            out.append({"sku": sku, "qty": int(qty), "received_before": int(before)})
+    except Exception:
+        return None
+    return out
+
+
+async def _attach_costs(items: list[dict[str, Any]], id_key: str, price_key: str) -> None:
+    costs = await db.latest_costs()
+    for it in items:
+        try:
+            c = costs.get(int(it.get(id_key)))
+        except Exception:
+            c = None
+        cp = db._uo22_num((c or {}).get("cost_price"))
+        m, pct = db.cost_margin(it.get(price_key), cp)
+        it["cost_price"] = cp
+        it["margin"] = m
+        it["margin_pct"] = pct
+        if c:
+            it["cost_method"] = c.get("method")
+            it["cost_updated_at"] = c.get("updated_at")
+
+
+def _fmt_eta_th(v: Any) -> str:
+    s = str(v or "")
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[8:10]}/{s[5:7]}/{s[0:4]}"
+    return s
+
+
+async def _attach_incoming_eta(items: list[dict[str, Any]]) -> None:
+    try:
+        eta = await db.incoming_eta_map()
+        whs = {w["code"]: int(w["id"]) for w in await db.list_warehouses()}
+    except Exception:
+        return
+    for it in items:
+        wid = whs.get(it.get("warehouse_code"))
+        e = eta.get((int(it.get("product_id")), wid)) if wid is not None and it.get("product_id") is not None else None
+        it["incoming_eta"] = e
+        it["incoming_eta_display"] = _fmt_eta_th(e) if e else None
+
+
+async def _incoming_note(product_id: int, stock: list[dict[str, Any]]) -> str | None:
+    try:
+        total_in = sum(int(r.get("incoming_qty") or 0) for r in stock)
+        etas = await db.incoming_eta_for_product(product_id)
+    except Exception:
+        return None
+    if total_in <= 0 and not etas:
+        return None
+    parts = []
+    by_wh = {int(r["warehouse_id"]): r for r in stock if r.get("warehouse_id") is not None}
+    for wid, e in sorted(etas.items(), key=lambda kv: kv[1]):
+        r = by_wh.get(wid)
+        if r is not None and int(r.get("incoming_qty") or 0) <= 0:
+            continue
+        parts.append(f"{(r or {}).get('code') or wid} {_fmt_eta_th(e)}")
+    txt = f"🚚 กำลังเข้า {total_in}"
+    if parts:
+        txt += " · คาดว่าจะได้รับ: " + ", ".join(parts[:5])
+    return txt
+
+
+def _po_item_out(po: dict[str, Any], show_cost: bool, detail: bool = True) -> dict[str, Any]:
+    items = []
+    total_cost = 0.0
+    have_cost = False
+    ordered_total = received_total = 0
+    for i in po.get("items") or []:
+        ordered = int(i.get("ordered_qty") or 0)
+        received = int(i.get("received_qty") or 0)
+        ordered_total += ordered
+        received_total += received
+        row = {"product_id": i.get("product_id"), "sku": i.get("sku"), "name": i.get("name"),
+               "unit": i.get("unit") or "ชิ้น", "ordered_qty": ordered, "received_qty": received,
+               "remaining_qty": max(0, ordered - received), "note": i.get("note")}
+        if show_cost:
+            row["unit_cost"] = i.get("unit_cost")
+            if i.get("unit_cost") is not None:
+                total_cost += float(i["unit_cost"]) * ordered
+                have_cost = True
+        items.append(row)
+    out = {"po_id": po.get("po_id"), "supplier_id": po.get("supplier_id"), "supplier_name": po.get("supplier_name"),
+           "warehouse_code": po.get("warehouse_code"), "warehouse_name": po.get("warehouse_name"),
+           "eta_date": po.get("eta_date"), "eta_display": _fmt_eta_th(po.get("eta_date")) if po.get("eta_date") else None,
+           "status": po.get("status"), "status_label": db.PO_STATUS_TH.get(po.get("status"), po.get("status")),
+           "note": po.get("note"), "items": items, "item_count": len(items),
+           "ordered_total": ordered_total, "received_total": received_total,
+           "remaining_total": max(0, ordered_total - received_total),
+           "created_at": po.get("created_at"), "created_at_display": _uo21_time(po.get("created_at")),
+           "updated_at": po.get("updated_at"), "updated_at_display": _uo21_time(po.get("updated_at")),
+           "created_by": po.get("created_by")}
+    if show_cost:
+        out["total_cost"] = round(total_cost, 2) if have_cost else None
+    if detail:
+        out["history"] = [{"at": h.get("at"), "at_display": _uo21_time(h.get("at")), "event": h.get("event"),
+                           "status": h.get("status"), "from_status": h.get("from_status"),
+                           "lines": h.get("lines"), "by": h.get("by"), "source": h.get("source")}
+                          for h in po.get("history") or []]
+        out["receipts"] = [{"seq": r.get("seq"), "at": r.get("at"), "at_display": _uo21_time(r.get("at")),
+                            "by": r.get("by"), "source": r.get("source"), "note": r.get("note"),
+                            "lines": [{"sku": x.get("sku"), "qty": x.get("qty")} for x in r.get("lines") or []]}
+                           for r in po.get("receipts") or []]
+    return out
+
+
+def _supplier_out(s: dict[str, Any]) -> dict[str, Any]:
+    return {k: s.get(k) for k in ("supplier_id", "name", "contact_name", "phone", "email", "lead_time_days",
+                                  "payment_terms", "note", "is_active", "created_at", "updated_at", "updated_by")}
+
+
+class SupplierRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=300)
+    contact_name: str | None = Field(default=None, max_length=300)
+    phone: str | None = Field(default=None, max_length=100)
+    email: str | None = Field(default=None, max_length=300)
+    lead_time_days: Any = None
+    payment_terms: str | None = Field(default=None, max_length=300)
+    note: str | None = Field(default=None, max_length=600)
+    is_active: bool | None = None
+
+
+class PoItemRequest(BaseModel):
+    sku: str | None = Field(default=None, max_length=128)
+    product_id: int | None = None
+    ordered_qty: Any = None
+    unit_cost: Any = None
+    note: str | None = Field(default=None, max_length=400)
+
+
+class PoRequest(BaseModel):
+    supplier_id: str | None = Field(default=None, max_length=32)
+    supplier_name: str | None = Field(default=None, max_length=300)
+    warehouse_code: str | None = Field(default=None, max_length=32)
+    eta_date: str | None = Field(default=None, max_length=32)
+    note: str | None = Field(default=None, max_length=600)
+    items: list[PoItemRequest] | None = None
+
+
+class PoReceiveLine(BaseModel):
+    sku: str | None = Field(default=None, max_length=128)
+    product_id: int | None = None
+    qty: Any = None
+
+
+class PoReceiveRequest(BaseModel):
+    confirm: bool = False
+    items: list[PoReceiveLine] | None = None
+    note: str | None = Field(default=None, max_length=400)
+
+
+class PoCancelRequest(BaseModel):
+    note: str | None = Field(default=None, max_length=400)
+
+
+class CostRequest(BaseModel):
+    cost_price: Any = None
+
+
+def _po_fields(payload: PoRequest, can_cost: bool) -> dict[str, Any]:
+    d = payload.model_dump(exclude_unset=True)
+    if "items" in d and d["items"] is not None:
+        items = []
+        for it in d["items"]:
+            it = dict(it)
+            if not can_cost:
+                it.pop("unit_cost", None)  # users without cost permission cannot set unit cost
+            items.append(it)
+        d["items"] = items
+    return d
+
+
+
+async def _uo22_require_admin(request: Request) -> dict[str, Any]:
+    user = await _logistics_session_user(request)
+    if user["role"] != "admin":
+        raise _admin_error(403, PO_ADMIN_ONLY_MSG)
+    return user
+
+def _register_uo22(app: FastAPI) -> None:
+    @app.get("/admin/po", response_class=HTMLResponse)
+    async def admin_po_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-po.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/po/me")
+    async def po_me(request: Request) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        cc = await db.can_view_cost(user)
+        perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        whs = await db.list_warehouses()
+        sups = await db.list_suppliers(include_inactive=False)
+        return JSONResponse({
+            "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
+                                 "role": user["role"]},
+            "isAdmin": user["role"] == "admin", "canViewCost": cc, "caps": po_caps(user, cc),
+            "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
+            "canManageLogistics": await db.can_manage_logistics(user),
+            "canManageOcr": await db.can_manage_ocr(user),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "warehouses": [{"code": w["code"], "name": w["name"]} for w in whs],
+            "suppliers": [_supplier_out(x) for x in sups], "statuses": db.PO_STATUS_TH,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/po/lookup")
+    async def po_lookup(request: Request, code: str = "") -> JSONResponse:
+        await _uo22_session_user(request)
+        q = (code or "").strip()
+        if not q or len(q) > 128:
+            raise _admin_error(400, "กรุณาระบุรหัสสินค้า (SKU)")
+        product, _m = await db.find_product_for_scan(q)
+        if product is None:
+            raise _admin_error(404, f"ไม่พบรหัสสินค้า {q}")
+        return JSONResponse({"ok": True, "product": {"id": int(product["id"]), "sku": product["sku"],
+                                                     "name": product["name"], "unit": product.get("unit") or "ชิ้น"}},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/suppliers")
+    async def suppliers_list(request: Request, include_inactive: bool = True) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        rows = await db.list_suppliers(include_inactive=include_inactive)
+        return JSONResponse({"ok": True, "items": [_supplier_out(x) for x in rows],
+                             "canManage": user["role"] == "admin"}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/suppliers")
+    async def suppliers_create(payload: SupplierRequest, request: Request) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.save_supplier(payload.model_dump(exclude_unset=True), me)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "supplier": _supplier_out(st)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/suppliers/{supplier_id}")
+    async def suppliers_update(supplier_id: str, payload: SupplierRequest, request: Request) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.save_supplier(payload.model_dump(exclude_unset=True), me, supplier_id=supplier_id)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "supplier": _supplier_out(st)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/po")
+    async def po_list_api(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        if status and status not in ("all", "incoming") and status not in db.PO_STATUSES:
+            raise _admin_error(400, "สถานะไม่ถูกต้อง")
+        cc = await db.can_view_cost(user)
+        rows, counts = await db.list_pos(status, (q or "")[:100])
+        return JSONResponse({"ok": True, "items": [_po_item_out(r, cc, detail=False) for r in rows[:500]],
+                             "counts": counts, "caps": po_caps(user, cc), "canViewCost": cc,
+                             "statuses": db.PO_STATUS_TH}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/po")
+    async def po_create_api(payload: PoRequest, request: Request) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.create_po(_po_fields(payload, True), me)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "po": _po_item_out(st, True)}, status_code=201,
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/po")
+    async def export_po(request: Request, format: str | None = "csv", status: str | None = None,
+                        q: str | None = None) -> Response:
+        user = await _uo22_session_user(request)
+        cc = await db.can_view_cost(user)
+        rows, _c = await db.list_pos(status, (q or "")[:100])
+        headers = ["เลขที่ใบสั่งซื้อ", "สถานะ", "ซัพพลายเออร์", "คลัง", "วันที่คาดว่าจะได้รับ", "SKU", "ชื่อสินค้า",
+                   "จำนวนสั่ง", "รับแล้ว", "คงเหลือรับ", "หน่วย"]
+        if cc:
+            headers += ["ต้นทุน/หน่วย (บาท)", "มูลค่า (บาท)"]
+        headers += ["หมายเหตุ", "สร้างเมื่อ (เวลาไทย UTC+7)", "ผู้สร้าง"]
+        out = []
+        for po in rows:
+            for i in po.get("items") or [{}]:
+                ordered = int(i.get("ordered_qty") or 0)
+                received = int(i.get("received_qty") or 0)
+                line: list[Any] = [po.get("po_id"), db.PO_STATUS_TH.get(po.get("status"), po.get("status")),
+                                   po.get("supplier_name") or "", f"{po.get('warehouse_name') or ''} ({po.get('warehouse_code')})",
+                                   po.get("eta_date") or "", i.get("sku") or "", i.get("name") or "", ordered, received,
+                                   max(0, ordered - received), i.get("unit") or ""]
+                if cc:
+                    uc = i.get("unit_cost")
+                    line += ["" if uc is None else uc, "" if uc is None else round(float(uc) * ordered, 2)]
+                line += [po.get("note") or "", _uo21_time(po.get("created_at")) or "", po.get("created_by") or ""]
+                out.append(line)
+        return _export_response(format, "purchase-orders", "ใบสั่งซื้อ", headers, out)
+
+    @app.get("/api/admin/po/{po_id}")
+    async def po_get_api(po_id: str, request: Request) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        po = await db.get_po(po_id)
+        if not po:
+            raise _admin_error(404, "ไม่พบใบสั่งซื้อนี้")
+        cc = await db.can_view_cost(user)
+        return JSONResponse({"ok": True, "po": _po_item_out(po, cc), "caps": po_caps(user, cc), "canViewCost": cc},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/po/{po_id}")
+    async def po_update_api(po_id: str, payload: PoRequest, request: Request) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.update_draft_po(po_id, _po_fields(payload, True), me)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "po": _po_item_out(st, True)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/po/{po_id}/order")
+    async def po_order_api(po_id: str, request: Request) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.order_po(po_id, me)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "po": _po_item_out(st, True)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/po/{po_id}/receive")
+    async def po_receive_api(po_id: str, payload: PoReceiveRequest, request: Request) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        _check_admin_csrf(request)
+        if not po_caps(user)["canReceive"]:
+            raise _admin_error(403, PO_RECEIVE_FORBIDDEN_MSG)
+        if not payload.confirm:
+            raise _admin_error(400, "กรุณายืนยันการรับสินค้า (confirm) ก่อนบันทึก")
+        lines = None
+        if payload.items is not None:
+            lines = [x.model_dump() for x in payload.items]
+        try:
+            st = await db.receive_po(po_id, lines, user, source="web", note=payload.note)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        except db.RmaError as exc:
+            raise _admin_error(exc.status, "ยอดคงเหลือหลังรับเข้าสูงเกินกว่าที่ระบบรองรับ") from None
+        cc = await db.can_view_cost(user)
+        return JSONResponse({"ok": True, "po": _po_item_out(st, cc),
+                             "received": [{"sku": x["sku"], "qty": x["qty"]} for x in st.get("_received") or []]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/po/{po_id}/cancel")
+    async def po_cancel_api(po_id: str, request: Request, payload: PoCancelRequest | None = None) -> JSONResponse:
+        me = await _uo22_require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            st = await db.cancel_po(po_id, me, note=(payload.note if payload else None))
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "po": _po_item_out(st, True)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/catalog/{product_id}/cost")
+    async def catalog_set_cost(product_id: int, payload: CostRequest, request: Request) -> JSONResponse:
+        user = await _uo22_session_user(request)
+        _check_admin_csrf(request)
+        if not await db.can_view_cost(user):
+            raise _admin_error(403, COST_FORBIDDEN_MSG)
+        if payload.cost_price in (None, ""):
+            raise _admin_error(400, "กรุณาระบุต้นทุน")
+        try:
+            st = await db.set_manual_cost(product_id, payload.cost_price, user)
+        except db.PoError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        except (TypeError, ValueError):
+            raise _admin_error(400, "ต้นทุนต้องเป็นตัวเลข") from None
+        product = await db.get_product_admin(product_id)
+        item = _catalog_item(product) if product else {"id": product_id}
+        await _attach_costs([item], "id", "sale_price")
+        return JSONResponse({"ok": True, "product": item, "cost": {"cost_price": st["cost_price"],
+                                                                   "method": st["method"]}},
+                            headers={"Cache-Control": "no-store"})
+
+
+# ---------------------------- UO-22 LINE
+async def po_list_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                           s: Settings) -> list[dict[str, Any]]:
+    cc = await db.can_view_cost(user)
+    if getattr(cmd, "query", ""):
+        po = await db.get_po(cmd.query)
+        rows = [po] if po else []
+    else:
+        rows, _c = await db.list_pos("incoming")
+    await _log(raw, user, line_user_id, None, "po_list_view")
+    if not rows:
+        return [flex.text_message("🛒 ยังไม่มีใบสั่งซื้อที่สั่งซื้อแล้ว/รับบางส่วน (ของกำลังเข้า)\n"
+                                  "สร้างและสั่งซื้อใบสั่งซื้อได้ที่หน้าเว็บ /admin/po")]
+    btns: dict[str, list[dict[str, Any]]] = {}
+    if user.get("role") in ("admin", "warehouse"):
+        for po in rows[:10]:
+            if po.get("status") in db.PO_ACTIVE_STATUSES:
+                btns[str(po["po_id"])] = [flex._ocr_btn("📥 รับสินค้า PO นี้", text=f"รับpo {po['po_id']}")]
+    btns = {k: [b for b in v if b] for k, v in btns.items()}
+    head = f"🛒 ของกำลังเข้า / ใบสั่งซื้อที่ยังรับไม่ครบ {len(rows)} ใบ"
+    if user.get("role") in ("admin", "warehouse"):
+        head += "\nรับสินค้า: พิมพ์  รับpo <PO-...> [SKU] [จำนวน]  แล้วกดยืนยัน"
+    return [flex.text_message(head), flex.po_list_carousel(rows, show_cost=cc, show_supplier=True, buttons_by_id=btns)]
+
+
+async def po_receive_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                              s: Settings) -> list[dict[str, Any]]:
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if user.get("role") not in ("admin", "warehouse"):
+        await _log(raw, user, line_user_id, None, "po_receive_forbidden")
+        return [flex.text_message("⛔ " + PO_RECEIVE_FORBIDDEN_MSG)]
+    po = await db.get_po(str(cmd.ref_no or ""))
+    if not po:
+        return [flex.text_message(f"ไม่พบใบสั่งซื้อ {cmd.ref_no}")]
+    if po.get("status") not in db.PO_ACTIVE_STATUSES:
+        return [flex.text_message(f"ใบสั่งซื้อ {po['po_id']} มีสถานะ \"{db.PO_STATUS_TH.get(po.get('status'))}\" รับสินค้าไม่ได้")]
+    items = po.get("items") or []
+    open_items = [i for i in items if db.po_item_remaining(i) > 0]
+    sku = (cmd.sku or "").strip()
+    if sku:
+        it = next((i for i in items if str(i["sku"]).upper() == sku.upper()), None)
+        if not it:
+            return [flex.text_message(f"ไม่พบสินค้า {sku} ในใบสั่งซื้อ {po['po_id']}")]
+        targets = [it]
+    elif len(open_items) == 1:
+        targets = open_items
+    else:
+        lines = [f"ใบสั่งซื้อ {po['po_id']} มีหลายรายการ กรุณาระบุ SKU:"]
+        lines += [f"• รับpo {po['po_id']} {i['sku']} {db.po_item_remaining(i)}  (เหลือรับ {db.po_item_remaining(i)})"
+                  for i in open_items]
+        lines.append(f"หรือรับทั้งหมดที่เหลือ: เปิดหน้าเว็บ /admin/po")
+        return [flex.text_message("\n".join(lines))]
+    confirm = []
+    for it in targets:
+        rem = db.po_item_remaining(it)
+        qty = int(cmd.qty or 0) or rem
+        if qty <= 0:
+            return [flex.text_message(f"{it['sku']} รับครบแล้ว")]
+        if qty > rem:
+            return [flex.text_message(f"⚠️ รับเกินจำนวนที่สั่งไม่ได้: {it['sku']} เหลือรับได้อีก {rem}")]
+        confirm.append({"sku": it["sku"], "qty": qty, "unit": it.get("unit"),
+                        "received_before": int(it.get("received_qty") or 0)})
+    data = po_postback(s.action_signing_secret, "por", int(user["id"]), str(po["po_id"]), confirm)
+    btn = flex._ocr_btn("✅ ยืนยันรับสินค้า", data=data, style="primary", color=flex.BRAND)
+    cancel = flex._ocr_btn("ยกเลิก", text="ของกำลังเข้า")
+    cc = await db.can_view_cost(user)
+    await _log(raw, user, line_user_id, None, "po_receive_preview")
+    return [flex.po_card(po, show_cost=cc, buttons=[b for b in (btn, cancel) if b], confirm_lines=confirm)]
+
+
+async def handle_po_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                             line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    invalid = "ปุ่มนี้ไม่ถูกต้อง กรุณาพิมพ์  รับpo  ใหม่"
+    uid_ = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    pid = (params.get("i") or [""])[0]
+    enc = (params.get("l") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if uid_ is None or exp is None or not pid or not enc:
+        return [flex.text_message(invalid)]
+    if not hmac.compare_digest(sig, _po_sig(s.action_signing_secret, act, uid_, exp, pid, enc)):
+        return [flex.text_message(invalid)]
+    if uid_ != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาพิมพ์  รับpo  ใหม่")]
+    live = await db.get_user_by_id(int(user["id"])) or user
+    if live.get("role") not in ("admin", "warehouse") or not live.get("is_active", True):
+        await _log("[postback] po receive denied", user, line_user_id, None, "po_receive_forbidden")
+        return [flex.text_message("⛔ " + PO_RECEIVE_FORBIDDEN_MSG)]
+    lines = _po_decode_lines(enc)
+    if not lines:
+        return [flex.text_message(invalid)]
+    expected = {x["sku"]: x["received_before"] for x in lines}
+    try:
+        st = await db.receive_po(pid, [{"sku": x["sku"], "qty": x["qty"]} for x in lines], live, source="line",
+                                 line_user_id=line_user_id, expected=expected)
+    except db.PoError as exc:
+        cur = await db.get_po(pid)
+        msgs = [flex.text_message("⚠️ " + exc.message)]
+        if cur:
+            msgs.append(flex.po_card(cur, show_cost=await db.can_view_cost(live)))
+        return msgs
+    got = ", ".join(f"{x['sku']} x{x['qty']}" for x in st.get("_received") or [])
+    await _log(f"[postback] po receive {pid}: {got}", live, line_user_id, None, "po_received")
+    head = f"✅ รับสินค้าเข้าคลัง {st.get('warehouse_code')} จาก {pid}: {got}\nสถานะ: {db.PO_STATUS_TH.get(st.get('status'))}"
+    return [flex.po_card(st, show_cost=await db.can_view_cost(live), headline=head)]
+
+
+
+
 app = create_app()

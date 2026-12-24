@@ -183,6 +183,7 @@
         <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
         <a href="/admin/rma">↩️ คืน/ชำรุด</a>
         <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
         <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
@@ -376,7 +377,7 @@
 
       var state = {
         me: null, products: [], categories: [], counts: {}, storageEnabled: false, maxUploadMb: 5,
-        missingOnly: false, editingId: null, photoProduct: null, searchTimer: null, pendingDelete: null, uploading: false
+        canViewCost: false, missingOnly: false, editingId: null, photoProduct: null, searchTimer: null, pendingDelete: null, uploading: false
       };
 
       function $(id) { return document.getElementById(id); }
@@ -508,6 +509,7 @@
           missing_image: state.missingOnly ? "true" : "", limit: 1000
         }));
         state.products = data.products || [];
+        state.canViewCost = data.canViewCost === true;
         state.counts = data.counts || {};
         state.storageEnabled = !!data.storageUploadEnabled;
         state.maxUploadMb = data.maxUploadMb || 5;
@@ -631,6 +633,29 @@
         }
       });
 
+      function costText(p) {
+        var c = p.cost_price === null || p.cost_price === undefined ? "ยังไม่กำหนด" : fmtMoney(p.cost_price) + " บาท";
+        var m = (p.margin === null || p.margin === undefined) ? "-" : fmtMoney(p.margin) + " บาท" + (p.margin_pct === null || p.margin_pct === undefined ? "" : " (" + fmtMoney(p.margin_pct) + "%)");
+        return "💰 ต้นทุน: " + c + " · กำไรขั้นต้น: " + m;
+      }
+      function costLine(p) {
+        var d = el("div", "meta cost-line", costText(p));
+        d.style.color = "#7c3aed";
+        return d;
+      }
+      async function editCost(p) {
+        var cur = p.cost_price === null || p.cost_price === undefined ? "" : String(p.cost_price);
+        var v = prompt("กำหนดต้นทุน/หน่วยของ " + p.sku + " (บาท)", cur);
+        if (v === null) return;
+        v = String(v).replace(/,/g, "").trim();
+        if (v === "" || isNaN(Number(v)) || Number(v) < 0) { toast("ต้นทุนต้องเป็นตัวเลขไม่ติดลบ", "err"); return; }
+        try {
+          await api("/api/admin/catalog/" + encodeURIComponent(p.id) + "/cost", { method: "POST", body: { cost_price: Number(v) } });
+          toast("บันทึกต้นทุน " + p.sku + " แล้ว", "ok");
+          await loadProducts();
+        } catch (err) { toast(err.message, "err"); }
+      }
+
       function actionButtons(p) {
         var box = el("div", "actions");
         var ph = el("button", "btn small " + (p.image_count ? "blue" : "primary"), p.image_count ? "จัดการรูป" : "+ เพิ่มรูป");
@@ -643,6 +668,12 @@
         sp.type = "button";
         sp.addEventListener("click", function () { openSpecShare(p); });
         box.appendChild(sp);
+        if (state.canViewCost) {
+          var cb = el("button", "btn small", "💰 ต้นทุน");
+          cb.type = "button";
+          cb.addEventListener("click", function () { editCost(p); });
+          box.appendChild(cb);
+        }
         if (canEdit()) { box.appendChild(ph); box.appendChild(ed); }
         if (canDelete()) {
           var del = el("button", "btn small danger", "ลบสินค้า");
@@ -672,6 +703,7 @@
           tdName.appendChild(el("div", "pname", p.name));
           var sub = [p.brand, p.barcode ? "บาร์โค้ด " + p.barcode : ""].filter(Boolean).join(" · ");
           if (sub) tdName.appendChild(el("div", "meta", sub));
+          if (state.canViewCost) tdName.appendChild(costLine(p));
           tr.appendChild(tdName);
           tr.appendChild(el("td", "", p.category_name || "-"));
           tr.appendChild(el("td", "num", fmtMoney(p.sale_price)));
@@ -694,6 +726,7 @@
           body.appendChild(el("div", "pname", p.name));
           var meta = [p.brand, p.category_name, fmtMoney(p.sale_price) + " บาท", "สต็อก " + fmtInt(p.total_on_hand) + " " + (p.unit || "")].filter(Boolean).join(" · ");
           body.appendChild(el("div", "meta", meta));
+          if (state.canViewCost) body.appendChild(costLine(p));
           body.appendChild(actionButtons(p));
           card.appendChild(body);
           cards.appendChild(card);

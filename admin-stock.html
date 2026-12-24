@@ -177,6 +177,7 @@
         <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
         <a href="/admin/rma">↩️ คืน/ชำรุด</a>
         <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/po">🛒 ใบสั่งซื้อ/ต้นทุน</a>
         <a href="/admin/guide">📖 คู่มือ</a>
         <a href="/liff/scan">📷 สแกน</a>
       </div>
@@ -207,7 +208,7 @@
             <thead>
               <tr>
                 <th>SKU</th><th>สินค้า</th><th>คลัง</th><th class="num">คงเหลือจริง (On Hand)</th><th class="num">ติดจอง (Reserved)</th>
-                <th class="num">ขายได้จริง (Available)</th><th>จัดการ</th>
+                <th class="num">ขายได้จริง (Available)</th><th class="num">กำลังเข้า (ETA)</th><th>จัดการ</th>
               </tr>
             </thead>
             <tbody id="invRows"></tbody>
@@ -680,6 +681,7 @@
           tr.appendChild(el("td", "num", fmt(it.on_hand_qty)));
           tr.appendChild(el("td", "num", fmt(it.reserved_qty)));
           tr.appendChild(el("td", "num" + (it.available_qty <= 0 ? " low" : ""), fmt(it.available_qty)));
+          tr.appendChild(el("td", "num", fmt(it.incoming_qty) + (it.incoming_eta_display ? " · " + it.incoming_eta_display : "")));
           var tdA = el("td"); tdA.appendChild(rowButtons(it)); tr.appendChild(tdA);
           tbody.appendChild(tr);
 
@@ -700,6 +702,7 @@
             g.appendChild(d);
           });
           c.appendChild(g);
+          if (Number(it.incoming_qty || 0) > 0 || it.incoming_eta_display) c.appendChild(el("div", "hint", "🚚 กำลังเข้า " + fmt(it.incoming_qty) + (it.incoming_eta_display ? " · คาดว่าจะได้รับ " + it.incoming_eta_display : "")));
           c.appendChild(rowButtons(it));
           cards.appendChild(c);
         });

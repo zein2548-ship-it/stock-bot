@@ -2325,6 +2325,7 @@ AUDIT_LOG_TYPES = (
     "user_perm_logistics", "shipment_event",  # UO-19
     "user_perm_ocr", "ocr_scan", "accounting_entry",  # UO-20
     "rma_event", "stocktake_event",  # UO-21
+    "user_perm_cost", "supplier_event", "po_event", "product_cost_event",  # UO-22
 )
 
 
@@ -4755,3 +4756,721 @@ async def clear_pending_rma_photo(user_id: int, line_user_id: str) -> None:
         "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
         (user_id, line_user_id, "[rma photo] cleared", RMA_PHOTO_CLEARED),
     )
+
+
+# ------------------------------------------------------------------ UO-22: suppliers, purchase orders (PO), incoming stock, cost / margin
+# All stored as append-only JSON events in chatbot_logs (no schema change):
+#   supplier_event      latest row per supplier_id = current supplier
+#   po_event            latest row per po_id = current PO state (full snapshot each time)
+#   product_cost_event  latest row per product_id = current cost price
+#   user_perm_cost      latest row per target_user_id = can_view_cost override
+COST_PERM_EVENT = "user_perm_cost"
+SUPPLIER_EVENT = "supplier_event"
+PO_EVENT = "po_event"
+COST_EVENT = "product_cost_event"
+PO_STATUSES = ("draft", "ordered", "partial_received", "received", "cancelled")
+PO_STATUS_TH = {"draft": "ร่าง", "ordered": "สั่งซื้อแล้ว", "partial_received": "รับบางส่วน",
+                "received": "รับครบแล้ว", "cancelled": "ยกเลิก"}
+PO_ACTIVE_STATUSES = ("ordered", "partial_received")
+_UO22_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
+
+
+class PoError(Exception):
+    def __init__(self, message: str, status: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status = status
+
+
+def default_cost_permission(role: str | None) -> bool:
+    return role == "admin"
+
+
+async def get_cost_permission(user_id: int, role: str | None) -> dict[str, bool]:
+    """Live effective can_view_cost (admin always True; others default False)."""
+    import json
+
+    if role == "admin":
+        return {"can_view_cost": True, "cost_overridden": False}
+    try:
+        row = await fetch_one(
+            """
+            SELECT raw_query FROM chatbot_logs
+            WHERE response_type = %s AND raw_query LIKE %s
+              AND (raw_query::jsonb ->> 'target_user_id')::int = %s
+            ORDER BY id DESC LIMIT 1
+            """,
+            (COST_PERM_EVENT, "{%", int(user_id)),
+        )
+    except RuntimeError:
+        row = None  # pool not initialised (unit tests with fake DB)
+    except Exception:
+        log.exception("cost permission read failed")
+        row = None
+    if row:
+        try:
+            v = json.loads(row["raw_query"]).get("can_view_cost")
+        except Exception:
+            v = None
+        if isinstance(v, bool):
+            return {"can_view_cost": v, "cost_overridden": True}
+    return {"can_view_cost": default_cost_permission(role), "cost_overridden": False}
+
+
+async def can_view_cost(user: dict[str, Any] | None) -> bool:
+    if not user or not user.get("is_active", True):
+        return False
+    if user.get("role") == "admin":
+        return True
+    try:
+        return (await get_cost_permission(int(user["id"]), user.get("role")))["can_view_cost"]
+    except Exception:
+        return False
+
+
+async def list_cost_permission_overrides() -> dict[int, bool]:
+    import json
+
+    try:
+        rows = await fetch_all("SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+                               (COST_PERM_EVENT,))
+    except RuntimeError:
+        rows = []
+    except Exception:
+        log.exception("cost permission list failed")
+        rows = []
+    out: dict[int, bool] = {}
+    for r in rows:
+        try:
+            d = json.loads(r["raw_query"] or "{}")
+            if isinstance(d.get("can_view_cost"), bool):
+                out[int(d["target_user_id"])] = d["can_view_cost"]
+        except Exception:
+            continue
+    return out
+
+
+async def set_cost_permission(target_user_id: int, actor_user_id: int, value: bool) -> None:
+    import json
+
+    payload = json.dumps({"target_user_id": int(target_user_id), "can_view_cost": bool(value),
+                          "by": int(actor_user_id)}, ensure_ascii=False)
+    await execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                  (actor_user_id, payload, COST_PERM_EVENT))
+
+
+def _uo22_now() -> str:
+    return _uo21_now()
+
+
+async def _uo22_lock(conn: Any, key: str) -> None:
+    await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo22:" + key,))
+
+
+def _uo22_num(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f != f or f in (float("inf"), float("-inf")):
+        return None
+    return f
+
+
+def _uo22_round(v: float | None, nd: int = 4) -> float | None:
+    if v is None:
+        return None
+    from decimal import ROUND_HALF_UP
+
+    q = Decimal(1).scaleb(-nd)
+    return float(Decimal(str(v)).quantize(q, rounding=ROUND_HALF_UP))
+
+
+# ---------------------------------------------------------------- cost price (per SKU)
+async def latest_costs() -> dict[int, dict[str, Any]]:
+    try:
+        rows = await _rows_of_type(COST_EVENT)
+    except RuntimeError:
+        return {}
+    except Exception:
+        log.exception("cost read failed")
+        return {}
+    out: dict[int, dict[str, Any]] = {}
+    for d in rows:
+        try:
+            out[int(d["product_id"])] = d
+        except Exception:
+            continue
+    return out
+
+
+async def _cost_on_conn(conn: Any, product_id: int) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        "SELECT raw_query FROM chatbot_logs WHERE response_type = %s AND raw_query LIKE %s "
+        "AND (raw_query::jsonb ->> 'product_id')::int = %s ORDER BY id DESC LIMIT 1",
+        (COST_EVENT, "{%", int(product_id)))
+    row = await cur.fetchone()
+    if not row:
+        return None
+    import json
+
+    try:
+        return json.loads(row["raw_query"])
+    except Exception:
+        return None
+
+
+async def _append_cost(conn: Any, product_id: int, sku: str, cost: float, method: str, source_ref: str | None,
+                       actor: dict[str, Any], extra: dict[str, Any] | None = None) -> dict[str, Any]:
+    import json
+
+    state = {"product_id": int(product_id), "sku": sku, "cost_price": _uo22_round(cost), "method": method,
+             "source_ref": source_ref, "updated_by": actor.get("username"), "updated_by_id": actor.get("id"),
+             "updated_at": _uo22_now()}
+    if extra:
+        state.update(extra)
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, raw_query, response_type, matched_product_id) VALUES (%s, %s, %s, %s)",
+        (actor.get("id"), json.dumps(state, ensure_ascii=False, default=str), COST_EVENT, int(product_id)))
+    return state
+
+
+def moving_average_cost(prior_on_hand: int, prior_cost: float | None, qty: int, unit_cost: float) -> float:
+    """Weighted moving average. If there is no prior stock (<= 0) or no prior cost, the PO unit cost is used."""
+    if prior_cost is None or int(prior_on_hand) <= 0:
+        return float(unit_cost)
+    total = int(prior_on_hand) + int(qty)
+    if total <= 0:
+        return float(unit_cost)
+    return (int(prior_on_hand) * float(prior_cost) + int(qty) * float(unit_cost)) / total
+
+
+async def set_manual_cost(product_id: int, cost_price: float, actor: dict[str, Any]) -> dict[str, Any]:
+    c = _uo22_num(cost_price)
+    if c is None or c < 0:
+        raise PoError("ต้นทุนต้องเป็นตัวเลขไม่ติดลบ")
+    if c > 100_000_000:
+        raise PoError("ต้นทุนสูงเกินไป")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute("SELECT id, sku FROM products WHERE id = %s", (int(product_id),))
+            p = await cur.fetchone()
+            if not p:
+                raise PoError("ไม่พบสินค้านี้", 404)
+            await _uo22_lock(conn, f"cost:{int(product_id)}")
+            return await _append_cost(conn, int(p["id"]), p["sku"], c, "manual", None, actor)
+
+
+def cost_margin(price: Any, cost: Any) -> tuple[float | None, float | None]:
+    p = _uo22_num(price)
+    c = _uo22_num(cost)
+    if p is None or c is None or p <= 0:
+        return None, None
+    m = p - c
+    return _uo22_round(m, 2), _uo22_round(m / p * 100, 2)
+
+
+async def cost_overview() -> dict[str, Any]:
+    """Inventory valuation (on_hand x cost) and average gross margin over SKUs that have a cost."""
+    costs = await latest_costs()
+    try:
+        rows = await fetch_all(
+            "SELECT p.id, p.sku, p.sale_price, COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i "
+            "WHERE i.product_id = p.id), 0) AS on_hand FROM products p WHERE p.is_active = TRUE")
+    except RuntimeError:
+        rows = []
+    value = 0.0
+    with_cost = 0
+    margins: list[float] = []
+    units_valued = 0
+    for r in rows:
+        c = costs.get(int(r["id"]))
+        if not c:
+            continue
+        cp = _uo22_num(c.get("cost_price"))
+        if cp is None:
+            continue
+        with_cost += 1
+        oh = int(r["on_hand"] or 0)
+        value += oh * cp
+        units_valued += oh
+        _m, pct = cost_margin(r["sale_price"], cp)
+        if pct is not None:
+            margins.append(pct)
+    return {"inventory_cost_value": _uo22_round(value, 2), "skus_with_cost": with_cost,
+            "skus_total": len(rows), "units_valued": units_valued,
+            "avg_margin_pct": _uo22_round(sum(margins) / len(margins), 2) if margins else None}
+
+
+# ---------------------------------------------------------------- suppliers
+async def list_suppliers(include_inactive: bool = True) -> list[dict[str, Any]]:
+    latest = await _uo21_latest(SUPPLIER_EVENT, "supplier_id")
+    out = [dict(v) for v in latest.values()]
+    if not include_inactive:
+        out = [s for s in out if s.get("is_active", True)]
+    out.sort(key=lambda s: str(s.get("supplier_id") or ""))
+    return out
+
+
+async def get_supplier(supplier_id: str) -> dict[str, Any] | None:
+    latest = await _uo21_latest(SUPPLIER_EVENT, "supplier_id")
+    s = latest.get(str(supplier_id or "").strip().upper())
+    return dict(s) if s else None
+
+
+def _supplier_fields(fields: dict[str, Any], partial: bool) -> dict[str, Any]:
+    limits = {"name": 200, "contact_name": 200, "phone": 50, "email": 200, "payment_terms": 200, "note": 500}
+    out: dict[str, Any] = {}
+    for k, lim in limits.items():
+        if partial and k not in fields:
+            continue
+        v = str(fields.get(k) or "").strip()
+        if len(v) > lim:
+            raise PoError(f"ข้อมูลยาวเกิน {lim} ตัวอักษร")
+        out[k] = v or None
+    if "lead_time_days" in fields or not partial:
+        v = fields.get("lead_time_days")
+        if v is None or v == "":
+            out["lead_time_days"] = None
+        else:
+            try:
+                n = int(v)
+            except (TypeError, ValueError):
+                raise PoError("ระยะเวลาส่ง (วัน) ต้องเป็นจำนวนเต็ม") from None
+            if n < 0 or n > 3650:
+                raise PoError("ระยะเวลาส่ง (วัน) ไม่ถูกต้อง")
+            out["lead_time_days"] = n
+    if "is_active" in fields and fields.get("is_active") is not None:
+        out["is_active"] = bool(fields.get("is_active"))
+    if not partial and not out.get("name"):
+        raise PoError("กรุณาระบุชื่อซัพพลายเออร์")
+    if partial and "name" in out and not out["name"]:
+        raise PoError("กรุณาระบุชื่อซัพพลายเออร์")
+    return out
+
+
+async def save_supplier(fields: dict[str, Any], actor: dict[str, Any], supplier_id: str | None = None) -> dict[str, Any]:
+    clean = _supplier_fields(fields, partial=bool(supplier_id))
+    now = _uo22_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _uo22_lock(conn, "supplier")
+            latest = await _uo21_latest(SUPPLIER_EVENT, "supplier_id", conn)
+            if supplier_id:
+                sid = supplier_id.strip().upper()
+                if sid not in latest:
+                    raise PoError("ไม่พบซัพพลายเออร์นี้", 404)
+                state = dict(latest[sid])
+                state.update(clean)
+                state["last_event"] = "update"
+            else:
+                nums = [int(k[4:]) for k in latest if k.startswith("SUP-") and k[4:].isdigit()]
+                sid = f"SUP-{(max(nums) + 1 if nums else 1):03d}"
+                state = {"supplier_id": sid, "name": None, "contact_name": None, "phone": None, "email": None,
+                         "lead_time_days": None, "payment_terms": None, "note": None, "is_active": True,
+                         "created_at": now, "created_by": actor.get("username")}
+                state.update(clean)
+                state["last_event"] = "create"
+            if not supplier_id or "is_active" not in clean:
+                pass
+            elif not clean["is_active"]:
+                state["last_event"] = "deactivate"
+            state["updated_at"] = now
+            state["updated_by"] = actor.get("username")
+            await _uo21_append(conn, SUPPLIER_EVENT, state, actor, None)
+    return state
+
+
+# ---------------------------------------------------------------- purchase orders
+async def _po_latest(conn: Any | None = None) -> dict[str, dict[str, Any]]:
+    return await _uo21_latest(PO_EVENT, "po_id", conn)
+
+
+async def get_po(po_id: str) -> dict[str, Any] | None:
+    latest = await _po_latest()
+    p = latest.get(str(po_id or "").strip().upper())
+    return dict(p) if p else None
+
+
+def po_item_remaining(it: dict[str, Any]) -> int:
+    return max(0, int(it.get("ordered_qty") or 0) - int(it.get("received_qty") or 0))
+
+
+def po_counts(rows: list[dict[str, Any]]) -> dict[str, int]:
+    c = {s: 0 for s in PO_STATUSES}
+    for r in rows:
+        if r.get("status") in c:
+            c[r["status"]] += 1
+    c["open"] = c["draft"] + c["ordered"] + c["partial_received"]
+    c["incoming"] = c["ordered"] + c["partial_received"]
+    return c
+
+
+async def list_pos(status: str | None = None, q: str | None = None) -> tuple[list[dict[str, Any]], dict[str, int]]:
+    rows = [dict(v) for v in (await _po_latest()).values()]
+    counts = po_counts(rows)
+    if status and status != "all":
+        if status == "incoming":
+            rows = [r for r in rows if r.get("status") in PO_ACTIVE_STATUSES]
+        else:
+            rows = [r for r in rows if r.get("status") == status]
+    if q:
+        ql = q.strip().lower()
+        rows = [r for r in rows if ql in " ".join(
+            [str(r.get("po_id") or ""), str(r.get("supplier_name") or ""), str(r.get("supplier_id") or ""),
+             str(r.get("warehouse_code") or ""), str(r.get("note") or "")]
+            + [str(i.get("sku") or "") + " " + str(i.get("name") or "") for i in r.get("items") or []]).lower()]
+    rows.sort(key=lambda r: str(r.get("updated_at") or ""), reverse=True)
+    return rows, counts
+
+
+async def _po_build_items(conn: Any, items: Any) -> list[dict[str, Any]]:
+    if not isinstance(items, list) or not items:
+        raise PoError("กรุณาเพิ่มรายการสินค้าอย่างน้อย 1 รายการ")
+    if len(items) > 100:
+        raise PoError("รายการสินค้ามากเกินไป (สูงสุด 100 รายการ)")
+    out: list[dict[str, Any]] = []
+    seen: set[int] = set()
+    for raw in items:
+        if not isinstance(raw, dict):
+            raise PoError("รูปแบบรายการสินค้าไม่ถูกต้อง")
+        prod = None
+        if raw.get("product_id"):
+            cur = await conn.execute("SELECT id, sku, name, unit FROM products WHERE id = %s AND is_active = TRUE",
+                                     (int(raw["product_id"]),))
+            prod = await cur.fetchone()
+        if prod is None:
+            sku = str(raw.get("sku") or "").strip()
+            if not sku:
+                raise PoError("กรุณาระบุรหัสสินค้า (SKU) ในทุกรายการ")
+            prod = await _uo21_product(conn, sku)
+            if not prod:
+                raise PoError(f"ไม่พบรหัสสินค้า {sku}", 404)
+        if int(prod["id"]) in seen:
+            raise PoError(f"สินค้า {prod['sku']} ซ้ำในใบสั่งซื้อเดียวกัน")
+        seen.add(int(prod["id"]))
+        try:
+            qty = int(raw.get("ordered_qty"))
+        except (TypeError, ValueError):
+            raise PoError(f"จำนวนสั่งซื้อของ {prod['sku']} ต้องเป็นจำนวนเต็ม") from None
+        if qty <= 0:
+            raise PoError(f"จำนวนสั่งซื้อของ {prod['sku']} ต้องมากกว่า 0")
+        if qty > MAX_STOCK_QTY:
+            raise PoError("จำนวนมากเกินไป")
+        uc = None
+        if raw.get("unit_cost") not in (None, ""):
+            uc = _uo22_num(raw.get("unit_cost"))
+            if uc is None or uc < 0:
+                raise PoError(f"ต้นทุนต่อหน่วยของ {prod['sku']} ต้องเป็นตัวเลขไม่ติดลบ")
+            if uc > 100_000_000:
+                raise PoError("ต้นทุนต่อหน่วยสูงเกินไป")
+            uc = _uo22_round(uc)
+        note = str(raw.get("note") or "").strip()[:300] or None
+        out.append({"product_id": int(prod["id"]), "sku": prod["sku"], "name": prod["name"],
+                    "unit": prod.get("unit") or "ชิ้น", "ordered_qty": qty, "received_qty": 0,
+                    "unit_cost": uc, "note": note})
+    return out
+
+
+def _po_eta(v: Any) -> str | None:
+    from datetime import date
+
+    s = str(v or "").strip()
+    if not s:
+        return None
+    try:
+        return date.fromisoformat(s[:10]).isoformat()
+    except ValueError:
+        raise PoError("วันที่คาดว่าจะได้รับต้องเป็นรูปแบบ YYYY-MM-DD") from None
+
+
+async def _po_supplier(conn: Any, fields: dict[str, Any]) -> tuple[str | None, str | None]:
+    sid = str(fields.get("supplier_id") or "").strip().upper()
+    if sid:
+        latest = await _uo21_latest(SUPPLIER_EVENT, "supplier_id", conn)
+        s = latest.get(sid)
+        if not s:
+            raise PoError("ไม่พบซัพพลายเออร์นี้", 404)
+        if not s.get("is_active", True):
+            raise PoError("ซัพพลายเออร์นี้ถูกปิดใช้งานแล้ว", 409)
+        return sid, s.get("name")
+    name = str(fields.get("supplier_name") or "").strip()[:200]
+    return None, (name or None)
+
+
+async def create_po(fields: dict[str, Any], actor: dict[str, Any], source: str = "web") -> dict[str, Any]:
+    wh_code = str(fields.get("warehouse_code") or "WH-01").strip() or "WH-01"
+    eta = _po_eta(fields.get("eta_date"))
+    note = str(fields.get("note") or "").strip()[:500] or None
+    now = _uo22_now()
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await _uo22_lock(conn, "po:create")
+            wh = await _uo21_warehouse(conn, wh_code)
+            if not wh:
+                raise PoError(f"ไม่พบรหัสคลัง {wh_code}", 404)
+            sid, sname = await _po_supplier(conn, fields)
+            items = await _po_build_items(conn, fields.get("items"))
+            existing = await _po_latest(conn)
+            import secrets
+
+            day = _bkk_today().strftime("%y%m%d")
+            pid = None
+            for _ in range(80):
+                cand = f"PO-{day}-" + "".join(secrets.choice(_UO22_ALPHABET) for _ in range(4))
+                if cand not in existing:
+                    pid = cand
+                    break
+            if not pid:
+                raise PoError("สร้างเลขที่ใบสั่งซื้อไม่สำเร็จ กรุณาลองใหม่", 500)
+            state = {"po_id": pid, "supplier_id": sid, "supplier_name": sname,
+                     "warehouse_id": int(wh["id"]), "warehouse_code": wh["code"], "warehouse_name": wh["name"],
+                     "eta_date": eta, "status": "draft", "items": items, "note": note,
+                     "incoming_applied": False, "created_at": now, "updated_at": now,
+                     "created_by": actor.get("username"), "source": source, "last_event": "create",
+                     "history": [{"at": now, "event": "create", "status": "draft", "from_status": None,
+                                  "source": source, **_uo21_actor(actor)}]}
+            await _uo21_append(conn, PO_EVENT, state, actor, None)
+    return state
+
+
+async def update_draft_po(po_id: str, fields: dict[str, Any], actor: dict[str, Any]) -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _po_locked(conn, po_id)
+            if cur.get("status") != "draft":
+                raise PoError("แก้ไขได้เฉพาะใบสั่งซื้อสถานะร่างเท่านั้น", 409)
+            if "warehouse_code" in fields and fields.get("warehouse_code"):
+                wh = await _uo21_warehouse(conn, str(fields["warehouse_code"]))
+                if not wh:
+                    raise PoError(f"ไม่พบรหัสคลัง {fields['warehouse_code']}", 404)
+                cur.update({"warehouse_id": int(wh["id"]), "warehouse_code": wh["code"], "warehouse_name": wh["name"]})
+            if "supplier_id" in fields or "supplier_name" in fields:
+                sid, sname = await _po_supplier(conn, fields)
+                cur["supplier_id"], cur["supplier_name"] = sid, sname
+            if "eta_date" in fields:
+                cur["eta_date"] = _po_eta(fields.get("eta_date"))
+            if "note" in fields:
+                cur["note"] = str(fields.get("note") or "").strip()[:500] or None
+            if "items" in fields and fields.get("items") is not None:
+                old_costs = {int(i["product_id"]): i.get("unit_cost") for i in cur.get("items") or []}
+                items = await _po_build_items(conn, fields.get("items"))
+                if fields.get("_keep_costs"):
+                    for i in items:
+                        if i.get("unit_cost") is None:
+                            i["unit_cost"] = old_costs.get(int(i["product_id"]))
+                cur["items"] = items
+            now = _uo22_now()
+            cur["updated_at"] = now
+            cur["last_event"] = "edit"
+            _uo21_hist(cur, {"at": now, "event": "edit", "status": "draft", "from_status": "draft",
+                             "source": "web", **_uo21_actor(actor)})
+            await _uo21_append(conn, PO_EVENT, cur, actor, None)
+            return cur
+
+
+async def _po_locked(conn: Any, po_id: str) -> dict[str, Any]:
+    pid = str(po_id or "").strip().upper()
+    await _uo22_lock(conn, "po:" + pid)
+    latest = await _po_latest(conn)
+    if pid not in latest:
+        raise PoError(f"ไม่พบใบสั่งซื้อ {pid}", 404)
+    return dict(latest[pid])
+
+
+async def _incoming_add(conn: Any, product_id: int, warehouse_id: int, delta: int) -> int:
+    await _lock_inventory(conn, product_id, warehouse_id)
+    cur = await conn.execute("SELECT incoming_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s",
+                             (product_id, warehouse_id))
+    row = await cur.fetchone()
+    cur_in = int(row["incoming_qty"]) if row else 0
+    new_in = max(0, cur_in + int(delta))
+    await conn.execute("UPDATE inventory SET incoming_qty = %s, updated_at = NOW() "
+                       "WHERE product_id = %s AND warehouse_id = %s", (new_in, product_id, warehouse_id))
+    return new_in
+
+
+async def order_po(po_id: str, actor: dict[str, Any], source: str = "web") -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _po_locked(conn, po_id)
+            if cur.get("status") != "draft":
+                raise PoError(f"สั่งซื้อได้เฉพาะใบสถานะร่าง (ปัจจุบัน: {PO_STATUS_TH.get(cur.get('status'))})", 409)
+            items = sorted(cur.get("items") or [], key=lambda i: int(i["product_id"]))
+            if not items:
+                raise PoError("ใบสั่งซื้อไม่มีรายการสินค้า")
+            for it in items:
+                c2 = await conn.execute("SELECT id FROM products WHERE id = %s AND is_active = TRUE",
+                                        (int(it["product_id"]),))
+                if not await c2.fetchone():
+                    raise PoError(f"สินค้า {it.get('sku')} ถูกปิดใช้งานแล้ว สั่งซื้อไม่ได้", 409)
+                await _incoming_add(conn, int(it["product_id"]), int(cur["warehouse_id"]), int(it["ordered_qty"]))
+            now = _uo22_now()
+            cur["status"] = "ordered"
+            cur["incoming_applied"] = True
+            cur["ordered_at"] = now
+            cur["ordered_by"] = actor.get("username")
+            cur["updated_at"] = now
+            cur["last_event"] = "order"
+            _uo21_hist(cur, {"at": now, "event": "order", "status": "ordered", "from_status": "draft",
+                             "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, PO_EVENT, cur, actor, None)
+            return cur
+
+
+async def receive_po(po_id: str, lines: list[dict[str, Any]] | None, actor: dict[str, Any], source: str = "web",
+                     line_user_id: str | None = None, expected: dict[str, int] | None = None,
+                     note: str | None = None) -> dict[str, Any]:
+    """Receive goods for a PO (partial or full) in ONE transaction: IN movement (ref_no = po_id), incoming_qty
+    decrement, moving-average cost update and PO state. 'expected' = {sku: received_qty_at_preview} guards
+    against double taps of the same confirmation."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _po_locked(conn, po_id)
+            st = cur.get("status")
+            if st == "received":
+                raise PoError("ใบสั่งซื้อนี้รับครบแล้ว ไม่บันทึกรับซ้ำ", 409)
+            if st == "cancelled":
+                raise PoError("ใบสั่งซื้อนี้ถูกยกเลิกแล้ว รับสินค้าไม่ได้", 409)
+            if st == "draft":
+                raise PoError("ใบสั่งซื้อยังเป็นร่าง ต้องกดสั่งซื้อก่อนจึงจะรับสินค้าได้", 409)
+            items = [dict(i) for i in cur.get("items") or []]
+            by_sku = {str(i["sku"]).upper(): i for i in items}
+            if expected:
+                for sku, rq in expected.items():
+                    it = by_sku.get(str(sku).upper())
+                    if it is None or int(it.get("received_qty") or 0) != int(rq):
+                        raise PoError("รายการนี้ถูกรับไปแล้ว หรือยอดรับเปลี่ยนไปแล้ว ไม่บันทึกซ้ำ", 409)
+            wanted: list[tuple[dict[str, Any], int]] = []
+            if not lines:
+                wanted = [(i, po_item_remaining(i)) for i in items if po_item_remaining(i) > 0]
+            else:
+                agg: dict[str, int] = {}
+                for ln in lines:
+                    key = str(ln.get("sku") or "").strip().upper()
+                    if not key and ln.get("product_id"):
+                        m = next((i for i in items if int(i["product_id"]) == int(ln["product_id"])), None)
+                        key = str(m["sku"]).upper() if m else ""
+                    if key not in by_sku:
+                        raise PoError(f"ไม่พบสินค้า {ln.get('sku') or ''} ในใบสั่งซื้อนี้", 404)
+                    try:
+                        q = int(ln.get("qty"))
+                    except (TypeError, ValueError):
+                        raise PoError("จำนวนรับต้องเป็นจำนวนเต็ม") from None
+                    if q < 0:
+                        raise PoError("จำนวนรับต้องไม่ติดลบ")
+                    agg[key] = agg.get(key, 0) + q
+                for key, q in agg.items():
+                    if q > 0:
+                        wanted.append((by_sku[key], q))
+            if not wanted:
+                raise PoError("กรุณาระบุจำนวนรับอย่างน้อย 1 รายการ (มากกว่า 0)")
+            for it, q in wanted:
+                rem = po_item_remaining(it)
+                if q > rem:
+                    raise PoError(f"รับเกินจำนวนที่สั่งไม่ได้: {it['sku']} เหลือรับได้อีก {rem} แต่ระบุ {q}", 409)
+            now = _uo22_now()
+            seq = len(cur.get("receipts") or []) + 1
+            received_detail = []
+            wh_id = int(cur["warehouse_id"])
+            for it, q in sorted(wanted, key=lambda x: int(x[0]["product_id"])):
+                pid = int(it["product_id"])
+                # lock every inventory row of this product (deterministic) and compute total on-hand BEFORE receipt
+                await _lock_inventory(conn, pid, wh_id)
+                c3 = await conn.execute("SELECT COALESCE(SUM(on_hand_qty), 0) AS t FROM inventory WHERE product_id = %s",
+                                        (pid,))
+                prior_total = int((await c3.fetchone())["t"])
+                posted = await _uo21_post_in(conn, pid, wh_id, q, str(cur["po_id"]),
+                                             f"รับสินค้าจากใบสั่งซื้อ {cur['po_id']}", int(actor["id"]),
+                                             f"po-receive:{cur['po_id']}:{seq}:{pid}")
+                if posted.get("already"):
+                    raise PoError("รายการรับนี้ถูกบันทึกไปแล้ว ไม่บันทึกซ้ำ", 409)
+                c4 = await conn.execute("SELECT incoming_qty FROM inventory WHERE product_id = %s AND warehouse_id = %s",
+                                        (pid, wh_id))
+                inc_before = int((await c4.fetchone())["incoming_qty"])
+                dec = min(q, inc_before)
+                await conn.execute("UPDATE inventory SET incoming_qty = GREATEST(incoming_qty - %s, 0), "
+                                   "updated_at = NOW() WHERE product_id = %s AND warehouse_id = %s", (dec, pid, wh_id))
+                it["received_qty"] = int(it.get("received_qty") or 0) + q
+                d = {"sku": it["sku"], "qty": q, "movement_id": posted.get("movement_id"),
+                     "on_hand_after": posted.get("on_hand_after")}
+                uc = _uo22_num(it.get("unit_cost"))
+                if uc is not None:
+                    await _uo22_lock(conn, f"cost:{pid}")
+                    pc = await _cost_on_conn(conn, pid)
+                    prior_cost = _uo22_num((pc or {}).get("cost_price"))
+                    new_cost = moving_average_cost(prior_total, prior_cost, q, uc)
+                    await _append_cost(conn, pid, it["sku"], new_cost, "po_moving_avg", str(cur["po_id"]), actor,
+                                       {"qty_received": q, "po_unit_cost": uc, "prior_on_hand": prior_total,
+                                        "prior_cost": prior_cost})
+                    d["cost_updated"] = True
+                received_detail.append(d)
+            cur["items"] = items
+            done = all(po_item_remaining(i) == 0 for i in items)
+            old = st
+            cur["status"] = "received" if done else "partial_received"
+            if done:
+                cur["incoming_applied"] = False
+                cur["received_at"] = now
+            receipts = list(cur.get("receipts") or [])
+            receipts.append({"seq": seq, "at": now, "by": actor.get("username"), "source": source,
+                             "lines": received_detail, "note": (note or "").strip()[:300] or None})
+            cur["receipts"] = receipts[-100:]
+            cur["updated_at"] = now
+            cur["last_event"] = "receive"
+            _uo21_hist(cur, {"at": now, "event": "receive", "status": cur["status"], "from_status": old,
+                             "lines": [{"sku": d["sku"], "qty": d["qty"]} for d in received_detail],
+                             "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, PO_EVENT, cur, actor, line_user_id)
+            cur["_received"] = received_detail
+            return cur
+
+
+async def cancel_po(po_id: str, actor: dict[str, Any], source: str = "web", note: str | None = None) -> dict[str, Any]:
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await _po_locked(conn, po_id)
+            st = cur.get("status")
+            if st in ("received", "cancelled"):
+                raise PoError(f"ใบสั่งซื้อนี้{PO_STATUS_TH.get(st)}แล้ว ยกเลิกไม่ได้", 409)
+            if st in PO_ACTIVE_STATUSES and cur.get("incoming_applied"):
+                for it in sorted(cur.get("items") or [], key=lambda i: int(i["product_id"])):
+                    rem = po_item_remaining(it)
+                    if rem > 0:
+                        await _incoming_add(conn, int(it["product_id"]), int(cur["warehouse_id"]), -rem)
+            now = _uo22_now()
+            cur["status"] = "cancelled"
+            cur["incoming_applied"] = False
+            cur["cancelled_at"] = now
+            cur["cancel_note"] = (note or "").strip()[:300] or None
+            cur["updated_at"] = now
+            cur["last_event"] = "cancel"
+            _uo21_hist(cur, {"at": now, "event": "cancel", "status": "cancelled", "from_status": st,
+                             "source": source, **_uo21_actor(actor)})
+            await _uo21_append(conn, PO_EVENT, cur, actor, None)
+            return cur
+
+
+async def incoming_eta_map() -> dict[tuple[int, int], str]:
+    """(product_id, warehouse_id) -> nearest ETA (YYYY-MM-DD) among open ordered/partial POs with remaining qty."""
+    out: dict[tuple[int, int], str] = {}
+    for po in (await _po_latest()).values():
+        if po.get("status") not in PO_ACTIVE_STATUSES or not po.get("eta_date"):
+            continue
+        for it in po.get("items") or []:
+            if po_item_remaining(it) <= 0:
+                continue
+            try:
+                k = (int(it["product_id"]), int(po["warehouse_id"]))
+            except Exception:
+                continue
+            if k not in out or str(po["eta_date"]) < out[k]:
+                out[k] = str(po["eta_date"])
+    return out
+
+
+async def incoming_eta_for_product(product_id: int) -> dict[int, str]:
+    m = await incoming_eta_map()
+    return {wh: eta for (pid, wh), eta in m.items() if pid == int(product_id)}

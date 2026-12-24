@@ -124,6 +124,11 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-22: PO / incoming stock commands (checked before search).
+    _u22 = _parse_uo22(cleaned, low)
+    if _u22 is not None:
+        return _u22
+
     # UO-21: RMA / stock take commands (checked before search).
     _u21 = _parse_uo21(cleaned, low)
     if _u21 is not None:
@@ -697,4 +702,43 @@ def _parse_uo21(cleaned: str, low: str) -> Command | None:
             return Command("st_count", error="จำนวนที่นับต้องเป็นตัวเลข · " + STOCKTAKE_COUNT_USAGE)
         target = normalize_warehouse(toks[0]) or toks[0].upper()
         return Command("st_count", query=target, sku=toks[1], qty=int(m.group(1)), note=" ".join(toks[3:]) or None)
+    return None
+
+
+# ------------------------------------------------------------------ UO-22: purchase orders / incoming stock
+PO_LIST_WORDS = {"ของกำลังเข้า", "po", "ใบสั่งซื้อ", "รายการ po", "รายการpo", "รายการใบสั่งซื้อ", "ของเข้า",
+                 "purchase order", "purchase orders"}
+PO_RECEIVE_PREFIXES = ("รับpo", "รับ po", "รับใบสั่งซื้อ", "รับของ po", "รับของpo")
+PO_RECEIVE_USAGE = "รูปแบบ: รับpo <PO-...> [SKU] [จำนวน] เช่น  รับpo PO-261224-AB12 SKU-101 5"
+
+
+def _parse_uo22(cleaned: str, low: str) -> Command | None:
+    if low in PO_LIST_WORDS:
+        return Command("po_list")
+    rest = _starts_with_prefix(cleaned, PO_RECEIVE_PREFIXES)
+    if rest is None and low.startswith("รับpo") and len(low) > 4 and low[4] not in " " and not ("\u0e00" <= low[4] <= "\u0e7f"):
+        rest = cleaned[4:].strip()
+    if rest is not None:
+        toks = rest.split()
+        if not toks:
+            return Command("po_receive", error=PO_RECEIVE_USAGE)
+        qty = 0
+        sku = ""
+        if len(toks) >= 3:
+            m = QTY_RE.match(toks[2])
+            if not m:
+                return Command("po_receive", error="จำนวนต้องเป็นตัวเลข · " + PO_RECEIVE_USAGE)
+            qty = int(m.group(1))
+            if qty <= 0:
+                return Command("po_receive", error="จำนวนต้องมากกว่า 0 · " + PO_RECEIVE_USAGE)
+            sku = toks[1]
+        elif len(toks) == 2:
+            if toks[1].isdigit():
+                qty = int(toks[1])
+            else:
+                sku = toks[1]
+        return Command("po_receive", ref_no=toks[0].upper(), sku=sku, qty=qty)
+    parts = cleaned.split()
+    if len(parts) == 2 and parts[0] == "ใบสั่งซื้อ" and parts[1].upper().startswith("PO-"):
+        return Command("po_list", query=parts[1].upper())
     return None

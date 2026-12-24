@@ -109,6 +109,7 @@ def product_stock_card(
     stock_menu_buttons: list[tuple[str, str]] | None = None,
     extra_buttons: list[tuple[str, Any]] | None = None,
     manage_buttons: list[tuple[str, Any]] | None = None,
+    incoming_note: str | None = None,
 ) -> dict[str, Any]:
     """stock_menu_buttons: list of (label, signed postback data) for รับเข้า / ตัดสต็อก / ปรับยอด."""
     unit = product.get("unit") or "ชิ้น"
@@ -174,6 +175,8 @@ def product_stock_card(
     total_reserved = sum(int(r.get("reserved_qty") or 0) for r in stock_rows)
     rows.append(_txt(f"คงเหลือจริง {_fmt_qty(total_on_hand)} · ติดจอง {_fmt_qty(total_reserved)} · "
                      f"ขายได้จริง {_fmt_qty(total_available)} {unit}", size="xs", color=MUTED, margin="sm"))
+    if incoming_note:
+        rows.append(_txt(incoming_note, size="xs", color="#2563EB", margin="sm"))
     if min_level and total_available <= min_level:
         rows.append(_txt(f"⚠️ สต็อกต่ำกว่าจุดสั่งซื้อ ({_fmt_qty(min_level)} {unit})", size="xs", color=DANGER,
                          margin="sm"))
@@ -1794,7 +1797,9 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "📋 นับสต็อก: พิมพ์  นับสต็อก · เปิดรอบ: เปิดนับ <WH-01>",
         "🔢 บันทึกยอดนับ: นับ <ST-... หรือ WH-01> <SKU> <จำนวน> (แจ้ง ตรง/ขาด/เกิน)",
         "✅ ส่งอนุมัติ <ST-...> แล้วผู้ดูแลระบบอนุมัติบนเว็บ /admin/stocktake",
-    ], "buttons": [("↩️ รับคืน", "รับคืน"), ("📋 นับสต็อก", "นับสต็อก")]},
+        "🛒 ของกำลังเข้า/ใบสั่งซื้อ: พิมพ์  ของกำลังเข้า  หรือ  po · รับสินค้า: รับpo <PO-...> [SKU] [จำนวน] แล้วกดยืนยัน",
+        "💰 ต้นทุน/กำไร เห็นเฉพาะผู้มีสิทธิ์ ดูต้นทุน/กำไร · หน้าเว็บ /admin/po",
+    ], "buttons": [("↩️ รับคืน", "รับคืน"), ("🛒 ของกำลังเข้า", "ของกำลังเข้า")]},
     {"title": "4️⃣ สแกนใบเสร็จ/สลิป/PO & บัญชี", "lines": [
         "🧾 เริ่มสแกน: พิมพ์  สแกนเอกสาร  (หรือ สแกนสลิป / สแกนใบเสร็จ / ocr) แล้วส่งรูปเอกสาร",
         "🔍 ระบบอ่านข้อมูลด้วย AI แล้วส่งการ์ดสรุปให้ตรวจสอบ (ยังไม่บันทึกอะไรทั้งสิ้น)",
@@ -1965,3 +1970,90 @@ def stocktake_card(st: dict[str, Any], buttons: list[dict[str, Any]] | None = No
                    headline: str | None = None) -> dict[str, Any]:
     return _flex(f"นับสต็อก {st.get('count_id')} · {ST_STATUS_TH.get(st.get('status'), '')}",
                  stocktake_bubble(st, buttons, headline))
+
+
+# ------------------------------------------------------------------ UO-22: purchase order cards
+PO_STATUS_TH = {"draft": "ร่าง", "ordered": "สั่งซื้อแล้ว", "partial_received": "รับบางส่วน",
+                "received": "รับครบแล้ว", "cancelled": "ยกเลิก"}
+PO_STATUS_COLOR = {"draft": "#6B7280", "ordered": "#2563EB", "partial_received": "#D97706",
+                   "received": "#059669", "cancelled": "#DC2626"}
+
+
+def _po_date(v: Any) -> str:
+    s = str(v or "")
+    if len(s) >= 10 and s[4] == "-" and s[7] == "-":
+        return f"{s[8:10]}/{s[5:7]}/{s[0:4]}"
+    return s or "-"
+
+
+def po_bubble(po: dict[str, Any], show_cost: bool = False, show_supplier: bool = True,
+              buttons: list[dict[str, Any]] | None = None, headline: str | None = None,
+              confirm_lines: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    status = po.get("status") or "draft"
+    body: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "contents": [
+            _txt(f"🛒 {po.get('po_id')}", weight="bold", size="md", color=BRAND, flex=3),
+            _txt(PO_STATUS_TH.get(status, status), size="xs", weight="bold", align="end",
+                 color=PO_STATUS_COLOR.get(status, DARK), flex=3),
+        ]},
+    ]
+    meta = f"คลัง {po.get('warehouse_code') or '-'}"
+    if show_supplier and po.get("supplier_name"):
+        meta = f"ซัพพลายเออร์ {_short_text(po.get('supplier_name'), 30)} · " + meta
+    body.append(_txt(meta, size="sm", margin="sm"))
+    body.append(_txt(f"📅 คาดว่าจะได้รับ: {_po_date(po.get('eta_date')) if po.get('eta_date') else 'ยังไม่ระบุ'}",
+                     size="sm", margin="xs"))
+    body.append({"type": "separator", "margin": "md"})
+    items = po.get("items") or []
+    total_cost = 0.0
+    have_cost = False
+    for it in items[:10]:
+        ordered = int(it.get("ordered_qty") or 0)
+        received = int(it.get("received_qty") or 0)
+        rem = max(0, ordered - received)
+        unit = it.get("unit") or "ชิ้น"
+        right = f"เหลือ {rem} {unit}" if status in ("ordered", "partial_received") else f"{ordered} {unit}"
+        body.append({"type": "box", "layout": "horizontal", "margin": "xs", "contents": [
+            _txt(f"{it.get('sku')} · {_short_text(it.get('name') or '', 24)}", size="xs", flex=4),
+            _txt(right, size="xs", align="end", weight="bold", flex=2),
+        ]})
+        detail = f"สั่ง {ordered} · รับแล้ว {received}"
+        if show_cost and it.get("unit_cost") is not None:
+            detail += f" · ทุน/หน่วย {_fmt_price(it.get('unit_cost'))}"
+            total_cost += float(it.get("unit_cost")) * ordered
+            have_cost = True
+        body.append(_txt(detail, size="xxs", color=MUTED, margin="none"))
+    if len(items) > 10:
+        body.append(_txt(f"… และอีก {len(items) - 10} รายการ (ดูทั้งหมดบนเว็บ)", size="xxs", color=MUTED, margin="xs"))
+    if show_cost and have_cost:
+        body.append(_txt(f"💰 มูลค่าสั่งซื้อรวม {_fmt_price(total_cost)} บาท", size="xs", weight="bold", margin="sm"))
+    if confirm_lines:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("📥 ยืนยันรับสินค้าเข้าคลัง", weight="bold", size="sm", margin="md", color="#D97706"))
+        for ln in confirm_lines:
+            body.append(_txt(f"• {ln.get('sku')} จำนวน {ln.get('qty')} {ln.get('unit') or 'ชิ้น'}", size="sm",
+                             margin="xs"))
+        body.append(_txt("กดปุ่ม ✅ ยืนยันรับสินค้า ด้านล่างเท่านั้น ระบบจะยังไม่บันทึกจนกว่าจะกด (ปุ่มหมดอายุใน 10 นาที)",
+                         size="xxs", color=MUTED, margin="sm", wrap=True))
+    bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if headline:
+        bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
+            _txt(headline, size="sm", weight="bold", wrap=True)]}
+    if buttons:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": list(buttons)[:4]}
+    return bubble
+
+
+def po_card(po: dict[str, Any], show_cost: bool = False, show_supplier: bool = True,
+            buttons: list[dict[str, Any]] | None = None, headline: str | None = None,
+            confirm_lines: list[dict[str, Any]] | None = None) -> dict[str, Any]:
+    return _flex(f"ใบสั่งซื้อ {po.get('po_id')} · {PO_STATUS_TH.get(po.get('status'), '')}",
+                 po_bubble(po, show_cost, show_supplier, buttons, headline, confirm_lines))
+
+
+def po_list_carousel(items: list[dict[str, Any]], show_cost: bool = False, show_supplier: bool = True,
+                     buttons_by_id: dict[str, list[dict[str, Any]]] | None = None) -> dict[str, Any]:
+    buttons_by_id = buttons_by_id or {}
+    bubbles = [po_bubble(po, show_cost, show_supplier, buttons_by_id.get(str(po.get("po_id")))) for po in items[:10]]
+    return _flex(f"🛒 ใบสั่งซื้อ / ของกำลังเข้า {len(items)} รายการ", {"type": "carousel", "contents": bubbles})
