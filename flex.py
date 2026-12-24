@@ -108,6 +108,7 @@ def product_stock_card(
     user_role: str = "viewer",
     stock_menu_buttons: list[tuple[str, str]] | None = None,
     extra_buttons: list[tuple[str, Any]] | None = None,
+    manage_buttons: list[tuple[str, Any]] | None = None,
 ) -> dict[str, Any]:
     """stock_menu_buttons: list of (label, signed postback data) for รับเข้า / ตัดสต็อก / ปรับยอด."""
     unit = product.get("unit") or "ชิ้น"
@@ -223,9 +224,27 @@ def product_stock_card(
                 for label, data in extra
             ],
         })
+    manage = manage_buttons or []
+    if manage:
+        footer_rows.append({
+            "type": "box",
+            "layout": "horizontal",
+            "spacing": "sm",
+            "margin": "sm" if footer_rows else "none",
+            "contents": [
+                {
+                    "type": "button",
+                    "style": "secondary",
+                    "height": "sm",
+                    "action": (dict(data, label=label[:20]) if isinstance(data, dict)
+                               else {"type": "postback", "label": label[:20], "data": data}),
+                }
+                for label, data in manage
+            ],
+        })
     if footer_rows:
         bubble["footer"] = ({"type": "box", "layout": "vertical", "contents": footer_rows}
-                            if (extra or len(footer_rows) > 1) else footer_rows[0])
+                            if (extra or manage or len(footer_rows) > 1) else footer_rows[0])
 
     alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
     return _flex(alt, bubble)
@@ -959,3 +978,130 @@ def delete_photo_confirm_card(product: dict[str, Any], image: dict[str, Any], co
     if hero:
         bubble["hero"] = hero
     return _flex(f"ยืนยันการลบรูปสินค้า {sku}", bubble)
+
+
+# ------------------------------------------------------------------ UO-15: product edit / delete cards
+def _postback_button(label: str, data: str, style: str = "secondary", color: str | None = None) -> dict[str, Any]:
+    b: dict[str, Any] = {"type": "button", "style": style, "height": "sm",
+                         "action": {"type": "postback", "label": label[:20], "data": data}}
+    if color:
+        b["color"] = color
+    return b
+
+
+def _message_button(label: str, text: str) -> dict[str, Any]:
+    return {"type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": label[:20], "text": text[:300]}}
+
+
+def product_edit_card(product: dict[str, Any], field_buttons: list[tuple[str, str]], cancel_data: str,
+                      note: str | None = None) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    active = product.get("is_active", True)
+    body: list[dict[str, Any]] = [
+        _txt("✏️ แก้ไขสินค้า", weight="bold", size="lg", color=BRAND),
+        _kv_row("SKU", str(product.get("sku", "-")), bold=True),
+        _kv_row("ชื่อ", _short(product.get("name"))),
+        _kv_row("แบรนด์", str(product.get("brand") or "-")),
+        _kv_row("หมวดหมู่", str(product.get("category_name") or "-")),
+        _kv_row("หน่วย", str(unit)),
+        _kv_row("ราคา", f"{_fmt_price(product.get('sale_price', 0))} บาท"),
+        _kv_row("จุดแจ้งเตือน", _fmt_qty(product.get("min_stock_level") or 0)),
+        _kv_row("บาร์โค้ด", str(product.get("barcode") or "-")),
+        _kv_row("คำค้นหา", _short(product.get("search_keywords") or "-", 80)),
+        _kv_row("สถานะ", "เปิดใช้งาน" if active else "ปิดใช้งาน"),
+        {"type": "separator", "margin": "md"},
+        _txt(note or "กดเลือกข้อมูลที่ต้องการแก้ หรือพิมพ์เช่น  ราคา=120  (พิมพ์ ยกเลิก เพื่อจบ)", size="xs",
+             color=MUTED, margin="md"),
+    ]
+    rows: list[dict[str, Any]] = []
+    btns = [_postback_button(lbl, data) for lbl, data in field_buttons]
+    for i in range(0, len(btns), 2):
+        rows.append({"type": "box", "layout": "horizontal", "spacing": "sm", "contents": btns[i:i + 2]})
+    rows.append(_postback_button("ยกเลิก", cancel_data))
+    bubble = {"type": "bubble", "size": "mega",
+              "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": rows}}
+    return _flex(f"แก้ไขสินค้า {product.get('sku', '')}", bubble)
+
+
+def product_updated_card(product: dict[str, Any], changed_label: str) -> dict[str, Any]:
+    sku = str(product.get("sku", "-"))
+    body = [
+        _txt(f"✅ แก้ไข{changed_label}แล้ว", weight="bold", size="lg", color=BRAND),
+        _kv_row("SKU", sku, bold=True),
+        _kv_row("ชื่อ", _short(product.get("name"))),
+        _kv_row("ราคา", f"{_fmt_price(product.get('sale_price', 0))} บาท / {product.get('unit') or 'ชิ้น'}"),
+        _kv_row("สถานะ", "เปิดใช้งาน" if product.get("is_active", True) else "ปิดใช้งาน"),
+    ]
+    bubble = {"type": "bubble",
+              "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+                  _message_button("✏️ แก้ไขต่อ", f"แก้สินค้า {sku}"),
+                  _message_button("เช็กสต็อก", sku),
+              ]}}
+    return _flex(f"แก้ไขสินค้า {sku} แล้ว", bubble)
+
+
+def product_delete_confirm_card(product: dict[str, Any], info: dict[str, Any], *, mode: str,
+                                confirm_data: str | None, cancel_data: str, note: str | None = None) -> dict[str, Any]:
+    """mode: 'hard' (safe permanent delete), 'archive' (release SKU), 'blocked' (no permission to release)."""
+    sku = str(product.get("sku", "-"))
+    body: list[dict[str, Any]] = [
+        _txt("🗑️ ยืนยันการลบสินค้า" if mode == "hard" else "🗑️ ลบสินค้า / ปลดรหัส SKU", weight="bold", size="lg",
+             color=DANGER),
+        _kv_row("SKU", sku, bold=True),
+        _txt(_short(product.get("name")), size="sm", margin="sm"),
+        _kv_row("สต็อกคงเหลือรวม", f"{_fmt_qty(info.get('total_on_hand', 0))} {product.get('unit') or 'ชิ้น'}"),
+        _kv_row("จำนวนรูป", f"{int(info.get('image_count') or 0)} รูป"),
+        _kv_row("ประวัติเข้า-ออก", f"{int(info.get('movements_count') or 0)} รายการ"),
+    ]
+    if int(info.get("reservations_count") or 0):
+        body.append(_kv_row("รายการจอง", f"{int(info['reservations_count'])} รายการ"))
+    if mode == "hard":
+        body.append(_txt("⚠️ การลบถาวรจะลบสินค้าและรูปทั้งหมด และรหัส SKU จะว่างให้สร้างสินค้าใหม่ด้วยรหัสเดิมได้ทันที",
+                         size="xs", color=DANGER, margin="md"))
+        confirm_label = "ยืนยันลบถาวร"
+    else:
+        reasons = []
+        if int(info.get("movements_count") or 0):
+            reasons.append("มีประวัติเข้า-ออก")
+        if int(info.get("total_on_hand") or 0) or int(info.get("total_reserved") or 0) or int(info.get("total_incoming") or 0):
+            reasons.append("ยังมียอดสต็อกค้างอยู่")
+        if int(info.get("reservations_count") or 0):
+            reasons.append("มีรายการจอง")
+        body.append(_txt("⚠️ ลบถาวรไม่ได้ เพราะสินค้านี้" + " และ".join(reasons or ["มีข้อมูลสต็อก"]) +
+                         " (ระบบเก็บประวัติสต็อกไว้)", size="xs", color=DANGER, margin="md"))
+        if mode == "archive":
+            body.append(_txt("ปลดรหัส & ปิดใช้งาน: เปลี่ยนรหัสเดิมเป็นรหัสเก็บถาวรและปิดใช้งานสินค้า "
+                             "ประวัติเข้า-ออกยังอยู่ครบ และรหัส " + sku + " จะว่างให้สร้างสินค้าใหม่ได้ทันที",
+                             size="xs", color=MUTED, margin="sm"))
+        confirm_label = "ปลดรหัส & ปิดใช้งาน"
+    if note:
+        body.append(_txt(note, size="xs", color=MUTED, margin="sm"))
+    footer: list[dict[str, Any]] = [_postback_button("ยกเลิก", cancel_data)]
+    if confirm_data and mode in ("hard", "archive"):
+        footer.append(_postback_button(confirm_label, confirm_data, "primary", DANGER))
+    bubble = {"type": "bubble", "size": "mega",
+              "body": {"type": "box", "layout": "vertical", "contents": body},
+              "footer": {"type": "box", "layout": "horizontal" if len(footer) > 1 else "vertical",
+                         "spacing": "sm", "contents": footer}}
+    return _flex(f"ยืนยันการลบสินค้า {sku}", bubble)
+
+
+def product_deleted_message(sku: str, archived_sku: str | None = None) -> dict[str, Any]:
+    nl = chr(10)
+    if archived_sku:
+        text = nl.join([f"✅ ปลดรหัส {sku} และปิดใช้งานสินค้าเดิมแล้ว",
+                        f"(สินค้าเดิมถูกเก็บเป็น {archived_sku} พร้อมประวัติครบ)",
+                        f"ตอนนี้สร้างสินค้าใหม่ด้วยรหัส {sku} ได้ทันที"])
+    else:
+        text = nl.join([f"✅ ลบสินค้า {sku} ถาวรแล้ว", f"ตอนนี้สร้างสินค้าใหม่ด้วยรหัส {sku} ได้ทันที"])
+    return {
+        "type": "text",
+        "text": text,
+        "quickReply": {"items": [
+            {"type": "action", "action": {"type": "message", "label": "➕ เพิ่มสินค้าใหม่",
+                                          "text": f"สร้างสินค้า {sku} "[:300]}},
+        ]},
+    }

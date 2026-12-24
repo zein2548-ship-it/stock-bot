@@ -77,6 +77,13 @@
     .badge.unlinked { background: #f3f4f6; color: #6b7280; }
     .badge.you { background: #ecfdf5; color: #047857; margin-left: 4px; }
     .actions { display: flex; gap: 6px; flex-wrap: wrap; }
+    .permbox { display: flex; flex-direction: column; gap: 6px; min-width: 168px; }
+    .perm-toggle { display: inline-flex; align-items: center; justify-content: space-between; gap: 8px; border: 1px solid var(--border); border-radius: 999px; padding: 6px 10px; font-size: 13px; font-weight: 600; cursor: pointer; background: #f3f4f6; color: #374151; min-height: 36px; }
+    .perm-toggle.on { background: #dcfce7; border-color: #86efac; color: #166534; }
+    .perm-toggle.off { background: #fef2f2; border-color: #fecaca; color: #991b1b; }
+    .perm-toggle:disabled { opacity: .6; cursor: wait; }
+    .perm-note { font-size: 11px; color: var(--muted); }
+    .perm-full { font-size: 13px; font-weight: 700; color: #5b21b6; }
     .wh-list { font-size: 13px; }
     .empty { text-align: center; color: var(--muted); padding: 28px 12px; }
     .cards { display: none; gap: 10px; }
@@ -166,6 +173,7 @@
         <span class="pill on">เปิดใช้งาน<b id="countOn">0</b></span>
         <span class="pill off">ปิดใช้งาน<b id="countOff">0</b></span>
       </div>
+      <p class="hint">สิทธิ์สินค้า: กดปุ่ม <b>แก้สินค้า/รูป</b> หรือ <b>ลบ/ปลดรหัสสินค้า</b> ของแต่ละคนเพื่อเปิด/ปิดได้ทันที (บันทึกอัตโนมัติ) · ค่าเริ่มต้น: พนักงานคลังและฝ่ายขายแก้สินค้า/รูปได้แต่ลบไม่ได้ · ผู้ดูข้อมูลทำไม่ได้ทั้งสองอย่าง · ผู้ดูแลระบบมีสิทธิ์เต็มเสมอ</p>
       <div class="toolbar">
         <input id="searchBox" type="search" placeholder="ค้นหาชื่อผู้ใช้ / ชื่อ-สกุล / ตำแหน่ง" aria-label="ค้นหาผู้ใช้" />
         <button id="addBtn" type="button" class="btn primary">+ เพิ่มผู้ใช้ใหม่</button>
@@ -176,7 +184,7 @@
           <thead>
             <tr>
               <th>ชื่อผู้ใช้</th><th>ชื่อ-สกุล</th><th>ตำแหน่ง</th><th>คลังที่เข้าได้</th><th>สถานะ LINE</th>
-              <th>สถานะบัญชี</th><th>เข้าใช้งานล่าสุด</th><th>จัดการ</th>
+              <th>สถานะบัญชี</th><th>สิทธิ์สินค้า</th><th>เข้าใช้งานล่าสุด</th><th>จัดการ</th>
             </tr>
           </thead>
           <tbody id="userRows"></tbody>
@@ -413,6 +421,47 @@
 
       function badge(cls, text) { return el("span", "badge " + cls, text); }
 
+      function permControls(u) {
+        var box = el("div", "permbox");
+        if (u.role === "admin") {
+          box.appendChild(el("span", "perm-full", "สิทธิ์เต็ม (แอดมิน)"));
+          return box;
+        }
+        [["can_edit_products", "แก้สินค้า/รูป"], ["can_delete_products", "ลบ/ปลดรหัสสินค้า"]].forEach(function (pair) {
+          var key = pair[0];
+          var on = u[key] === true;
+          var b = el("button", "perm-toggle " + (on ? "on" : "off"), pair[1] + ": " + (on ? "ได้ ✓" : "ไม่ได้ ✕"));
+          b.type = "button";
+          b.setAttribute("aria-pressed", on ? "true" : "false");
+          b.title = "กดเพื่อ" + (on ? "ปิด" : "เปิด") + "สิทธิ์นี้";
+          b.addEventListener("click", function () { togglePerm(u, key, b); });
+          box.appendChild(b);
+        });
+        box.appendChild(el("span", "perm-note", u.productPermsOverridden ? "กำหนดเองโดยผู้ดูแล" : "ค่าเริ่มต้นตามตำแหน่ง"));
+        return box;
+      }
+
+      async function togglePerm(u, key, btn) {
+        var body = { can_edit_products: u.can_edit_products === true, can_delete_products: u.can_delete_products === true };
+        body[key] = !body[key];
+        btn.disabled = true;
+        try {
+          var res = await api("/api/admin/users/" + encodeURIComponent(u.id) + "/permissions", { method: "POST", body: body });
+          var upd = res.user || {};
+          u.can_edit_products = upd.can_edit_products === true;
+          u.can_delete_products = upd.can_delete_products === true;
+          u.productPermsOverridden = true;
+          var label = key === "can_edit_products" ? "แก้สินค้า/รูป" : "ลบ/ปลดรหัสสินค้า";
+          toast(u.username + ": " + label + " = " + (u[key] ? "ได้" : "ไม่ได้"), "ok");
+          render();
+        } catch (err) {
+          btn.disabled = false;
+          if (err.status === 401 || err.status === 403) { handleApiError(err); return; }
+          toast(err.message, "err");
+          loadAll().catch(function () {});
+        }
+      }
+
       function actionButtons(u) {
         var box = el("div", "actions");
         var edit = el("button", "btn small", "แก้ไข");
@@ -463,6 +512,7 @@
           tr.appendChild(el("td", "wh-list", warehouseText(u)));
           var tdLine = el("td"); tdLine.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม")); tr.appendChild(tdLine);
           var tdAct = el("td"); tdAct.appendChild(badge(u.is_active ? "on" : "off", u.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน")); tr.appendChild(tdAct);
+          var tdPerm = el("td"); tdPerm.appendChild(permControls(u)); tr.appendChild(tdPerm);
           tr.appendChild(el("td", "", fmtDate(u.last_login_at)));
           var tdBtns = el("td"); tdBtns.appendChild(actionButtons(u)); tr.appendChild(tdBtns);
           tbody.appendChild(tr);
@@ -485,6 +535,7 @@
           kvRow("คลังที่เข้าได้", warehouseText(u));
           var lineWrap = el("div"); lineWrap.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"));
           kvRow("สถานะ LINE", lineWrap);
+          kvRow("สิทธิ์สินค้า", permControls(u));
           if (u.email) kvRow("อีเมล", u.email);
           kvRow("เข้าใช้ล่าสุด", fmtDate(u.last_login_at));
           card.appendChild(kv);

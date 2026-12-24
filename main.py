@@ -221,8 +221,17 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user = await db.get_web_session_user(hash_token(token))
         if user is None:
             raise _admin_error(401, "เซสชันหมดอายุหรือถูกยกเลิก กรุณาเข้าสู่ระบบใหม่")
-        if user["role"] not in PRODUCT_EDITOR_ROLES:
+        perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        if not (perms["can_edit_products"] or perms["can_delete_products"]):
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์จัดการสินค้า")
+        user = dict(user, **perms)
+        return user
+
+
+    async def require_product_edit(request: Request) -> dict[str, Any]:
+        user = await require_product_editor(request)
+        if not user.get("can_edit_products"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไขสินค้า/รูป (ติดต่อผู้ดูแลระบบ)")
         return user
 
     @app.get("/admin/users", response_class=HTMLResponse)
@@ -248,7 +257,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(401, "ชื่อผู้ใช้หรือรหัสผ่านไม่ถูกต้อง")
         if not user["is_active"]:
             raise _admin_error(403, "บัญชีนี้ถูกปิดใช้งาน")
-        if user["role"] not in PRODUCT_EDITOR_ROLES:
+        _login_perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"]):
             if user["role"] == "viewer":
                 raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
@@ -292,7 +302,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
                                   "full_name": user["full_name"], "role": user["role"]},
              "canManageUsers": is_admin, "canManageStock": is_admin,
-             "canManageProducts": user["role"] in PRODUCT_EDITOR_ROLES,
+             "canManageProducts": bool(user.get("can_edit_products")),
+             "canEditProducts": bool(user.get("can_edit_products")),
+             "canDeleteProducts": bool(user.get("can_delete_products")),
              "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
@@ -311,10 +323,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_list_users(request: Request) -> JSONResponse:
         me = await require_admin(request)
         rows = await db.list_users_with_warehouses()
+        overrides = await db.list_product_permission_overrides()
+        users_out = []
+        for r in rows:
+            item = _admin_user_summary(r)
+            ov = overrides.get(int(r["id"]))
+            item.update(db.effective_product_permissions(r["role"], ov))
+            item["productPermsOverridden"] = bool(ov) and r["role"] != "admin"
+            users_out.append(item)
         return JSONResponse(
-            {"ok": True, "me": me["id"], "users": [_admin_user_summary(r) for r in rows]},
+            {"ok": True, "me": me["id"], "users": users_out},
             headers={"Cache-Control": "no-store"},
         )
+
+    @app.post("/api/admin/users/{user_id}/permissions")
+    async def admin_set_user_permissions(user_id: int, payload: AdminProductPermRequest,
+                                         request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        if target["role"] == "admin":
+            raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดสิทธิ์")
+        await db.set_product_permissions(user_id, int(me["id"]), payload.can_edit_products, payload.can_delete_products)
+        perms = await db.get_product_permissions(user_id, target["role"])
+        return JSONResponse({"ok": True, "user": dict(_admin_user_summary(target), **perms, productPermsOverridden=True)},
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users")
     async def admin_create_user(payload: AdminCreateUserRequest, request: Request) -> JSONResponse:
@@ -453,7 +488,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/categories")
     async def admin_create_category(payload: AdminCategoryRequest, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         name = _clean_text(payload.name, "ชื่อหมวดหมู่", 150, required=True) or ""
         cat = await db.create_category(name)
@@ -483,7 +518,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/catalog")
     async def admin_catalog_create(payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
         try:
@@ -494,7 +529,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/admin/catalog/{product_id}")
     async def admin_catalog_update(product_id: int, payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
         try:
@@ -507,7 +542,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_catalog_upload_image(product_id: int, payload: AdminImageUploadRequest,
                                          request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         if not s.storage_upload_enabled:
             raise _admin_error(503, STORAGE_NOT_CONFIGURED_MSG)
@@ -542,7 +577,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.post("/api/admin/catalog/{product_id}/images")
     async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
                                           request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         url = _validate_https_url(payload.image_url)
         alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
@@ -554,7 +589,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/catalog/{product_id}/images/{image_id}/primary")
     async def admin_catalog_set_primary(product_id: int, image_id: int, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         try:
             product = await db.set_primary_product_image(product_id, image_id)
@@ -567,7 +602,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/admin/catalog/{product_id}/images/{image_id}")
     async def admin_catalog_delete_image(product_id: int, image_id: int, request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_product_editor(request)
+        await require_product_edit(request)
         _check_admin_csrf(request)
         try:
             deleted = await db.delete_product_image(product_id, image_id)
@@ -579,6 +614,49 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if deleted.get("thumbnail_url") and deleted["thumbnail_url"] != deleted["image_url"]:
             await storage.delete_product_image_if_owned(s, deleted["thumbnail_url"])
         return _catalog_response(deleted["product"])
+
+    @app.delete("/api/admin/catalog/{product_id}")
+    async def admin_catalog_delete_product(product_id: int, request: Request,
+                                           mode: str | None = None) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        user = await require_product_editor(request)
+        _check_admin_csrf(request)
+        if not user.get("can_delete_products"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ลบ/ปลดรหัสสินค้า (ผู้ดูแลระบบต้องเปิดสิทธิ์ให้ก่อน)")
+        info = await db.get_product_delete_info(product_id)
+        if not info:
+            raise _admin_error(404, "ไม่พบสินค้านี้")
+        sku = str(info["product"]["sku"])
+        if (mode or "").lower() == "archive":
+            if info["can_hard_delete"]:
+                pass  # archive is allowed too, but hard delete is preferred; still permit explicit archive
+            res = await db.archive_and_release_sku(product_id)
+            if res["status"] == "not_found":
+                raise _admin_error(404, "ไม่พบสินค้านี้")
+            if res["status"] != "archived":
+                raise _admin_error(409, "ปลดรหัสไม่สำเร็จ กรุณาลองใหม่")
+            await db.log_chat(f"[web] archive-release {sku} -> {res['archived_sku']} by {user['username']}",
+                              int(user["id"]), None, product_id, "prod_sku_released")
+            return JSONResponse({"ok": True, "mode": "archive", "sku": sku, "archivedSku": res["archived_sku"],
+                                 "message": f"ปลดรหัส {sku} และปิดใช้งานสินค้าเดิมแล้ว สร้างสินค้าใหม่ด้วยรหัส {sku} ได้ทันที"},
+                                headers={"Cache-Control": "no-store"})
+        res = await db.delete_product_if_safe(product_id)
+        if res["status"] == "not_found":
+            raise _admin_error(404, "ไม่พบสินค้านี้")
+        if res["status"] == "blocked":
+            info = await db.get_product_delete_info(product_id) or info
+            return JSONResponse(
+                {"ok": False, "detail": _delete_blocked_message(sku, info), "code": "has_history_or_stock",
+                 "stock_movements_count": info["movements_count"], "total_on_hand": info["total_on_hand"],
+                 "reservations_count": info["reservations_count"], "can_archive_release": True},
+                status_code=409, headers={"Cache-Control": "no-store"})
+        for url in res.get("image_urls", []):
+            await storage.delete_product_image_if_owned(s, url)
+        await db.log_chat(f"[web] delete product {sku} by {user['username']}", int(user["id"]), None, None,
+                          "product_deleted")
+        return JSONResponse({"ok": True, "mode": "delete", "sku": sku,
+                             "message": f"ลบสินค้า {sku} ถาวรแล้ว สร้างสินค้าใหม่ด้วยรหัส {sku} ได้ทันที"},
+                            headers={"Cache-Control": "no-store"})
 
     return app
 
@@ -973,13 +1051,24 @@ def draft_postback_data(secret: str, act: str, log_id: int) -> str:
     return f"act={act}&id={int(log_id)}&sig={_draft_sig(secret, act, log_id)}"
 
 
-def _can_edit_products(user: dict[str, Any] | None) -> bool:
-    return bool(user) and user.get("role") in PRODUCT_EDITOR_ROLES
+async def _product_perms(user: dict[str, Any] | None) -> dict[str, bool]:
+    """Live effective per-user product permissions (admin always full)."""
+    if not user:
+        return {"can_edit_products": False, "can_delete_products": False}
+    return await db.get_product_permissions(int(user["id"]), user.get("role"))
+
+
+async def _can_edit_products(user: dict[str, Any] | None) -> bool:
+    return (await _product_perms(user))["can_edit_products"]
+
+
+async def _can_delete_products(user: dict[str, Any] | None) -> bool:
+    return (await _product_perms(user))["can_delete_products"]
 
 
 async def handle_create_product_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                                         s: Settings) -> list[dict[str, Any]]:
-    if not _can_edit_products(user):
+    if not await _can_edit_products(user):
         await _log(raw, user, line_user_id, None, "prod_create_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
     if cmd.error:
@@ -1011,7 +1100,7 @@ async def handle_product_draft_postback(act: str, params: dict[str, list[str]], 
     if not hmac.compare_digest(sig, _draft_sig(s.action_signing_secret, act, log_id)):
         await _log("[postback] product draft invalid sig", user, line_user_id, None, "prod_draft_bad_sig")
         return [flex.text_message("รายการยืนยันไม่ถูกต้อง กรุณาพิมพ์คำสั่งสร้างสินค้าใหม่อีกครั้ง")]
-    if not _can_edit_products(user):
+    if not await _can_edit_products(user):
         await _log("[postback] product draft forbidden", user, line_user_id, None, "prod_draft_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
 
@@ -1046,7 +1135,7 @@ async def handle_product_draft_postback(act: str, params: dict[str, list[str]], 
 
 async def handle_bind_photo_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                                     s: Settings) -> list[dict[str, Any]]:
-    if not _can_edit_products(user):
+    if not await _can_edit_products(user):
         await _log(raw, user, line_user_id, None, "photo_bind_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
     if cmd.error:
@@ -1077,7 +1166,7 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
     if user is None:
         return [flex.login_prompt_card(s.liff_url)]
-    if not _can_edit_products(user):
+    if not await _can_edit_products(user):
         await _log("[image]", user, line_user_id, None, "photo_forbidden")
         return [flex.text_message(LINE_PRODUCT_FORBIDDEN)]
     pending = await db.get_pending_photo(line_user_id, user["id"])
@@ -1122,7 +1211,7 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     await db.start_pending_photo(user["id"], line_user_id, product_id, sku)
     await _log("[image]", user, line_user_id, product_id, "photo_uploaded")
     delete_data = (photo_delete_postback(s.action_signing_secret, "dia", user["id"], int(product_id), int(added["image_id"]))
-                   if _can_delete_photos(user) else None)
+                   if await _can_delete_photos(user) else None)
     return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary, delete_data=delete_data)]
 
 
@@ -1433,6 +1522,19 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "delete_photo":
         return await handle_delete_photo_command(cmd, text, user, line_user_id, s)
 
+    edit_pending = await db.get_pending_edit(line_user_id, user["id"]) if line_user_id else None
+    if edit_pending:
+        if cmd.kind == "search" or text.strip().lower() in EDIT_CANCEL_WORDS:
+            return await handle_edit_session_text(text, edit_pending, user, line_user_id, s)
+        # Any other recognised command ends the edit session and runs normally.
+        await db.clear_pending_edit(user["id"], line_user_id)
+
+    if cmd.kind == "edit_product":
+        return await handle_edit_product_command(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "delete_product":
+        return await handle_delete_product_command(cmd, text, user, line_user_id, s)
+
     if cmd.kind == "photo_done":
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
@@ -1556,6 +1658,12 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
     if pact in PHOTO_DELETE_ACTS:
         return await handle_photo_delete_postback(pact, params, user, line_user_id, s)
 
+    if pact in ("pda", "pdo", "pdr", "pdc"):
+        return await handle_product_delete_postback(pact, params, user, line_user_id, s)
+
+    if pact in ("pe", "ef", "ex"):
+        return await handle_edit_postback(pact, params, user, line_user_id, s)
+
     if action == "cancel":
         await _log("[postback] cancel", user, line_user_id, None, "deduct_cancelled")
         if line_user_id and await db.get_pending_stock(line_user_id, user["id"]):
@@ -1638,6 +1746,11 @@ class AdminUpdateUserRequest(BaseModel):
     email: str | None = Field(default=None, max_length=300)
     role: str = Field(default="viewer", max_length=32)
     warehouse_codes: list[str] | None = Field(default=None)
+
+
+class AdminProductPermRequest(BaseModel):
+    can_edit_products: bool = False
+    can_delete_products: bool = False
 
 
 class AdminActiveRequest(BaseModel):
@@ -1887,12 +2000,20 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
                       report_postback(s.action_signing_secret, user["id"], int(product["id"]))))
     extra.append(("☰ เมนู", {"type": "message", "text": "เมนู"}))
     images = await db.list_product_images(product["id"])
-    if line_user_id and _can_delete_photos(user) and len(images) == 1 and images[0].get("id") is not None:
+    if line_user_id and await _can_delete_photos(user) and len(images) == 1 and images[0].get("id") is not None:
         extra.append(("🗑️ ลบรูป", photo_delete_postback(s.action_signing_secret, "dia", user["id"],
                                                      int(product["id"]), int(images[0]["id"]))))
-    messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra)]
+    manage: list[tuple[str, Any]] = []
+    if line_user_id:
+        perms = await _product_perms(user)
+        if perms["can_edit_products"]:
+            manage.append(("✏️ แก้ไข", product_action_postback(s.action_signing_secret, "pe", user["id"], int(product["id"]))))
+        if perms["can_delete_products"]:
+            manage.append(("🗑️ ลบสินค้า", product_action_postback(s.action_signing_secret, "pda", user["id"], int(product["id"]))))
+    messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra,
+                                        manage_buttons=manage)]
     carousel = flex.product_image_carousel(
-        product, images, delete_actions=_delete_actions(product, images, user, line_user_id, s))
+        product, images, delete_actions=await _delete_actions(product, images, user, line_user_id, s))
     if carousel:
         messages.append(carousel)
     return messages
@@ -2074,6 +2195,40 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
                   "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
                   "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)"]
+    # UO-15: product permissions are per user (set by admin in /admin/users)
+    perms = await _product_perms(user)
+    product_lines = ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "หน้าเว็บแอดมิน: /admin/products")
+    if not perms["can_edit_products"]:
+        can = [c for c in can if not c.startswith(product_lines)]
+        for item in ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "แก้ไขสินค้า"):
+            if item not in cannot:
+                cannot.append(item)
+        if role != "admin" and not perms["can_delete_products"]:
+            cannot = [c for c in cannot if not c.startswith("เข้าหน้าเว็บแอดมิน")]
+            if role == "viewer" and "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)" not in cannot:
+                cannot.append("เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)")
+    else:
+        can.append("แก้ไขสินค้า: พิมพ์  แก้สินค้า <SKU>  หรือกดปุ่ม ✏️ แก้ไข ในการ์ดสินค้า")
+        if role == "viewer":
+            cannot = [c for c in cannot if c not in ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า")
+                      and not c.startswith("เข้าหน้าเว็บแอดมิน")]
+            can += ["สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
+                    "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
+                    "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)"]
+            cannot.append("เข้าหน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)")
+    if perms["can_delete_products"]:
+        can.append("ลบสินค้า/ปลดรหัส SKU: พิมพ์  ลบสินค้า <SKU>  หรือกดปุ่ม 🗑️ ลบสินค้า ในการ์ดสินค้า (มีการถามยืนยันก่อน)")
+        if role != "admin":
+            cannot = [c for c in cannot if c != "ลบสินค้า/ปลดรหัส SKU"]
+    else:
+        cannot.append("ลบสินค้า/ปลดรหัส SKU (ผู้ดูแลระบบต้องเปิดสิทธิ์ให้)")
+    can.append("สิทธิ์ของบัญชีนี้: แก้ไขสินค้า/รูป: " + ("ได้" if perms["can_edit_products"] else "ไม่ได้") +
+               " · ลบ/ปลดรหัสสินค้า: " + ("ได้" if perms["can_delete_products"] else "ไม่ได้"))
+    if cannot == [] or (role == "admin"):
+        pass
+    if role != "admin" and "ไม่มี — สิทธิ์เต็มทุกระบบ" in cannot:
+        cannot.remove("ไม่มี — สิทธิ์เต็มทุกระบบ")
+
     can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
 
     if role == "admin" or (role == "warehouse" and assigned):
@@ -2101,13 +2256,14 @@ def photo_delete_postback(secret: str, act: str, user_id: int, product_id: int, 
                       "s": _photo_delete_sig(secret, act, product_id, image_id, user_id, exp)})
 
 
-def _can_delete_photos(user: dict[str, Any]) -> bool:
-    return user.get("role") in PHOTO_DELETE_ROLES
+async def _can_delete_photos(user: dict[str, Any]) -> bool:
+    # Photo management follows the per-user "edit products/photos" permission.
+    return await _can_edit_products(user)
 
 
-def _delete_actions(product: dict[str, Any], images: list[dict[str, Any]], user: dict[str, Any],
+async def _delete_actions(product: dict[str, Any], images: list[dict[str, Any]], user: dict[str, Any],
                     line_user_id: str | None, s: Settings) -> dict[int, str] | None:
-    if not line_user_id or not _can_delete_photos(user):
+    if not line_user_id or not await _can_delete_photos(user):
         return None
     return {int(i["id"]): photo_delete_postback(s.action_signing_secret, "dia", user["id"], int(product["id"]), int(i["id"]))
             for i in images if i.get("id") is not None}
@@ -2115,7 +2271,7 @@ def _delete_actions(product: dict[str, Any], images: list[dict[str, Any]], user:
 
 async def handle_delete_photo_command(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                                       s: Settings) -> list[dict[str, Any]]:
-    if not _can_delete_photos(user):
+    if not await _can_delete_photos(user):
         await _log(raw, user, line_user_id, None, "photo_delete_forbidden")
         return [flex.text_message(PHOTO_DELETE_FORBIDDEN_MSG)]
     if getattr(cmd, "error", None):
@@ -2127,7 +2283,7 @@ async def handle_delete_photo_command(cmd: Any, raw: str, user: dict[str, Any], 
         return [flex.text_message(f'ไม่พบสินค้า "{sku}" 🔍\nลองพิมพ์เช่น  ลบรูป 63695')]
     images = await db.list_product_images(int(product["id"]))
     carousel = flex.product_image_carousel(product, images,
-                                           delete_actions=_delete_actions(product, images, user, line_user_id, s),
+                                           delete_actions=await _delete_actions(product, images, user, line_user_id, s),
                                            allow_single=True)
     if not carousel:
         await _log(raw, user, line_user_id, int(product["id"]), "photo_delete_no_images")
@@ -2155,7 +2311,7 @@ async def handle_photo_delete_postback(act: str, params: dict[str, list[str]], u
         await _log("[postback] photo delete expired", user, line_user_id, pid, "photo_delete_expired")
         return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเปิดรูปใหม่อีกครั้ง")]
     # live role from DB (the user record is reloaded on every event)
-    if not _can_delete_photos(user):
+    if not await _can_delete_photos(user):
         await _log("[postback] photo delete forbidden", user, line_user_id, pid, "photo_delete_forbidden")
         return [flex.text_message(PHOTO_DELETE_FORBIDDEN_MSG)]
 
@@ -2198,3 +2354,359 @@ async def handle_photo_delete_postback(act: str, params: dict[str, list[str]], u
         lines.append(f"ลบรูปอื่นต่อได้ด้วย  ลบรูป {sku}")
     await _log("[postback] photo deleted", user, line_user_id, pid, "photo_deleted")
     return [flex.text_message("\n".join(lines))]
+
+
+# ------------------------------------------------------------------ UO-15: product delete / edit in LINE
+PRODUCT_ACTION_TTL = 600
+PRODUCT_DELETE_FORBIDDEN = "บัญชีของคุณไม่มีสิทธิ์ลบ/ปลดรหัสสินค้า (ผู้ดูแลระบบต้องเปิดสิทธิ์ให้ที่หน้า /admin/users)"
+PRODUCT_EDIT_FORBIDDEN = "บัญชีของคุณไม่มีสิทธิ์แก้ไขสินค้า (ติดต่อผู้ดูแลระบบ)"
+PRODUCT_GONE_MSG = "สินค้านี้ถูกลบหรือปลดรหัสไปแล้วครับ"
+
+
+def _delete_blocked_message(sku: str, info: dict[str, Any]) -> str:
+    reasons = []
+    if int(info.get("movements_count") or 0):
+        reasons.append(f"มีประวัติเข้า-ออก {int(info['movements_count'])} รายการ")
+    if int(info.get("total_on_hand") or 0) or int(info.get("total_reserved") or 0) or int(info.get("total_incoming") or 0):
+        reasons.append(f"ยังมียอดสต็อกคงเหลือ {int(info.get('total_on_hand') or 0)}")
+    if int(info.get("reservations_count") or 0):
+        reasons.append(f"มีรายการจอง {int(info['reservations_count'])} รายการ")
+    return (f"ลบสินค้า {sku} ถาวรไม่ได้ เพราะ" + " และ".join(reasons or ["มีข้อมูลสต็อก"]) +
+            " — ใช้ ปลดรหัส SKU และปิดใช้งาน แทนได้ (ประวัติยังอยู่ครบ และรหัสเดิมว่างให้สร้างใหม่ได้ทันที)")
+
+
+def _prod_sig(secret: str, *parts: Any) -> str:
+    return _menu_sig(secret, *parts)
+
+
+def product_action_postback(secret: str, act: str, user_id: int, product_id: int, extra: str = "",
+                            now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + PRODUCT_ACTION_TTL
+    params = {"act": act, "p": int(product_id), "u": int(user_id), "e": exp}
+    if extra:
+        params["f"] = extra
+    params["s"] = _prod_sig(secret, act, product_id, extra, user_id, exp)
+    return urlencode(params)
+
+
+def _verify_product_action(params: dict[str, list[str]], act: str, user: dict[str, Any], secret: str) -> tuple[int | None, str]:
+    pid = _menu_int(params, "p")
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    extra = (params.get("f") or [""])[0]
+    sig = (params.get("s") or [""])[0]
+    if pid is None or uid is None or exp is None or not hmac.compare_digest(
+            sig, _prod_sig(secret, act, pid, extra, uid, exp)):
+        return None, "ปุ่มไม่ถูกต้อง กรุณาเริ่มใหม่อีกครั้ง"
+    if uid != user["id"]:
+        return None, "ปุ่มนี้ไม่ใช่ของคุณ"
+    if exp < int(time.time()):
+        return None, "⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเริ่มใหม่อีกครั้ง"
+    return pid, extra
+
+
+async def _resolve_any_product(sku: str) -> dict[str, Any] | None:
+    p = await db.get_product_by_sku_any((sku or "").strip())
+    if p:
+        return await db.get_product_admin(int(p["id"]))
+    return None
+
+
+# ---------------- delete ----------------
+async def product_delete_prompt(product_id: int, user: dict[str, Any], line_user_id: str | None,
+                                s: Settings, raw: str = "") -> list[dict[str, Any]]:
+    if not await _can_delete_products(user):
+        await _log(raw or "[delete product]", user, line_user_id, product_id, "prod_delete_forbidden")
+        return [flex.text_message(PRODUCT_DELETE_FORBIDDEN)]
+    info = await db.get_product_delete_info(product_id)
+    if not info:
+        return [flex.text_message(PRODUCT_GONE_MSG)]
+    secret = s.action_signing_secret
+    cancel = product_action_postback(secret, "pdc", user["id"], product_id)
+    if info["can_hard_delete"]:
+        mode, confirm = "hard", product_action_postback(secret, "pdo", user["id"], product_id)
+    else:
+        mode, confirm = "archive", product_action_postback(secret, "pdr", user["id"], product_id)
+    await _log(raw or "[delete product]", user, line_user_id, product_id, "prod_delete_prompt")
+    return [flex.product_delete_confirm_card(info["product"], info, mode=mode, confirm_data=confirm, cancel_data=cancel)]
+
+
+async def handle_delete_product_command(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                        s: Settings) -> list[dict[str, Any]]:
+    if not await _can_delete_products(user):
+        await _log(raw, user, line_user_id, None, "prod_delete_forbidden")
+        return [flex.text_message(PRODUCT_DELETE_FORBIDDEN)]
+    if getattr(cmd, "error", None):
+        return [flex.text_message("⚠️ " + cmd.error)]
+    product = await _resolve_any_product(cmd.sku)
+    if not product:
+        return [flex.text_message(f'ไม่พบสินค้า "{cmd.sku}" 🔍')]
+    return await product_delete_prompt(int(product["id"]), user, line_user_id, s, raw)
+
+
+async def handle_product_delete_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                         line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    pid, err = _verify_product_action(params, act, user, s.action_signing_secret)
+    if pid is None:
+        return [flex.text_message(err)]
+    if act == "pdc":
+        await _log("[postback] product delete cancelled", user, line_user_id, pid, "prod_delete_cancelled")
+        return [flex.text_message("ยกเลิกการลบสินค้าแล้ว ไม่มีการเปลี่ยนแปลง")]
+    if act == "pda":
+        return await product_delete_prompt(pid, user, line_user_id, s, "[postback] delete product")
+    if not await _can_delete_products(user):
+        await _log("[postback] product delete forbidden", user, line_user_id, pid, "prod_delete_forbidden")
+        return [flex.text_message(PRODUCT_DELETE_FORBIDDEN)]
+    info = await db.get_product_delete_info(pid)
+    if not info:
+        return [flex.text_message(PRODUCT_GONE_MSG)]
+    sku = str(info["product"]["sku"])
+    if act == "pdo":
+        res = await db.delete_product_if_safe(pid)
+        if res["status"] == "not_found":
+            return [flex.text_message(PRODUCT_GONE_MSG)]
+        if res["status"] == "blocked":
+            # stock changed since the prompt: show the updated prompt instead of deleting
+            return await product_delete_prompt(pid, user, line_user_id, s, "[postback] delete blocked")
+        for url in res.get("image_urls", []):
+            await storage.delete_product_image_if_owned(s, url)
+        await _log(f"[postback] deleted product {sku} by {user['username']}", user, line_user_id, None, "product_deleted")
+        return [flex.product_deleted_message(sku)]
+    if act == "pdr":
+        if "__DEL_" in sku:
+            return [flex.text_message(PRODUCT_GONE_MSG)]
+        res = await db.archive_and_release_sku(pid)
+        if res["status"] != "archived":
+            return [flex.text_message(PRODUCT_GONE_MSG)]
+        await _log(f"[postback] archive-release {sku} -> {res['archived_sku']} by {user['username']}", user,
+                   line_user_id, pid, "prod_sku_released")
+        return [flex.product_deleted_message(sku, res["archived_sku"])]
+    return [flex.text_message("ปุ่มไม่ถูกต้อง")]
+
+
+# ---------------- edit ----------------
+EDIT_FIELDS: dict[str, str] = {
+    "sku": "รหัส SKU", "name": "ชื่อ", "price": "ราคา", "unit": "หน่วย", "brand": "แบรนด์",
+    "barcode": "บาร์โค้ด", "category": "หมวดหมู่", "keywords": "คำค้นหา", "min": "สต็อกต่ำ", "active": "เปิด/ปิดใช้งาน",
+}
+EDIT_FIELD_WORDS: dict[str, str] = {
+    "sku": "sku", "รหัส": "sku", "รหัสสินค้า": "sku", "ชื่อ": "name", "ชื่อสินค้า": "name", "name": "name",
+    "ราคา": "price", "ราคาขาย": "price", "price": "price", "หน่วย": "unit", "unit": "unit",
+    "แบรนด์": "brand", "ยี่ห้อ": "brand", "brand": "brand", "บาร์โค้ด": "barcode", "barcode": "barcode",
+    "หมวดหมู่": "category", "หมวด": "category", "category": "category", "คำค้นหา": "keywords", "คำค้น": "keywords",
+    "สต็อกต่ำ": "min", "จุดแจ้งเตือน": "min", "สถานะ": "active", "เปิด/ปิดใช้งาน": "active",
+}
+EDIT_CANCEL_WORDS = {"ยกเลิก", "cancel", "เสร็จ", "เสร็จแล้ว", "done"}
+
+
+def _edit_buttons(secret: str, user_id: int, product_id: int) -> tuple[list[tuple[str, str]], str]:
+    btns = [(label, product_action_postback(secret, "ef", user_id, product_id, code)) for code, label in EDIT_FIELDS.items()]
+    return btns, product_action_postback(secret, "ex", user_id, product_id)
+
+
+def _parse_price(v: str) -> Any:
+    from decimal import Decimal, InvalidOperation
+    t = v.replace(",", "").replace("บาท", "").strip()
+    try:
+        d = Decimal(t)
+    except InvalidOperation:
+        return None
+    if d < 0 or d > Decimal("9999999999"):
+        return None
+    return d
+
+
+async def _apply_edit_field(product: dict[str, Any], field: str, value: str) -> tuple[dict[str, Any] | None, str | None]:
+    """Returns (updated product, error message)."""
+    fields = {
+        "sku": product["sku"], "name": product["name"], "barcode": product.get("barcode"),
+        "brand": product.get("brand"), "category_id": product.get("category_id"),
+        "unit": product.get("unit"), "sale_price": product.get("sale_price"),
+        "min_stock_level": product.get("min_stock_level"), "search_keywords": product.get("search_keywords"),
+        "is_active": product.get("is_active", True),
+    }
+    v = value.strip()
+    clear = v in ("-", "ลบ", "ไม่มี", "ว่าง")
+    if field == "sku":
+        if not v or " " in v or len(v) > 64:
+            return None, "รหัส SKU ต้องไม่ว่าง ไม่มีช่องว่าง และยาวไม่เกิน 64 ตัวอักษร"
+        fields["sku"] = v
+    elif field == "name":
+        if not v or len(v) > 255:
+            return None, "ชื่อสินค้าต้องไม่ว่าง และยาวไม่เกิน 255 ตัวอักษร"
+        fields["name"] = v
+    elif field == "price":
+        d = _parse_price(v)
+        if d is None:
+            return None, "ราคาต้องเป็นตัวเลขไม่ติดลบ เช่น 120 หรือ 99.50"
+        fields["sale_price"] = d
+    elif field == "unit":
+        if not v or len(v) > 32:
+            return None, "หน่วยต้องไม่ว่าง และยาวไม่เกิน 32 ตัวอักษร"
+        fields["unit"] = v
+    elif field == "brand":
+        if len(v) > 120:
+            return None, "แบรนด์ยาวเกิน 120 ตัวอักษร"
+        fields["brand"] = None if clear else v
+    elif field == "barcode":
+        if len(v) > 64 or " " in v:
+            return None, "บาร์โค้ดต้องไม่มีช่องว่าง และยาวไม่เกิน 64 ตัวอักษร"
+        fields["barcode"] = None if clear else v
+    elif field == "keywords":
+        fields["search_keywords"] = "" if clear else v[:2000]
+    elif field == "min":
+        if not v.isdigit() or int(v) > 1_000_000:
+            return None, "จุดแจ้งเตือนสต็อกต่ำต้องเป็นจำนวนเต็มไม่ติดลบ"
+        fields["min_stock_level"] = int(v)
+    elif field == "category":
+        if clear:
+            fields["category_id"] = None
+        else:
+            cats = await db.list_categories()
+            match = next((c for c in cats if str(c["name"]).strip().lower() == v.lower()), None)
+            if not match:
+                names = ", ".join(str(c["name"]) for c in cats[:20]) or "-"
+                return None, f'ไม่พบหมวดหมู่ "{v}" หมวดหมู่ที่มี: {names} (หรือพิมพ์ - เพื่อไม่ระบุหมวดหมู่)'
+            fields["category_id"] = match["id"]
+    elif field == "active":
+        low = v.lower()
+        if low in ("เปิด", "เปิดใช้งาน", "on", "active", "ใช้งาน"):
+            fields["is_active"] = True
+        elif low in ("ปิด", "ปิดใช้งาน", "off", "inactive"):
+            fields["is_active"] = False
+        else:
+            return None, "พิมพ์ เปิด หรือ ปิด"
+    else:
+        return None, "ไม่รู้จักข้อมูลนี้"
+    try:
+        updated = await db.update_product(int(product["id"]), **fields)
+    except db.CatalogError as exc:
+        return None, exc.message
+    return updated, None
+
+
+def _split_assignment(text: str) -> tuple[str | None, str | None]:
+    for sep in ("=", "＝", ":"):
+        if sep in text:
+            k, v = text.split(sep, 1)
+            code = EDIT_FIELD_WORDS.get(k.strip().lower())
+            if code:
+                return code, v.strip()
+    return None, None
+
+
+async def start_edit_session(product_id: int, user: dict[str, Any], line_user_id: str, field: str | None = None) -> list[dict[str, Any]]:
+    product = await db.get_product_admin(product_id)
+    if not product:
+        return [flex.text_message(PRODUCT_GONE_MSG)]
+    await db.start_pending_edit(user["id"], line_user_id, product_id, field)
+    btns, cancel = _edit_buttons(_EDIT_SECRET[0], user["id"], product_id)
+    return [flex.product_edit_card(product, btns, cancel)]
+
+
+_EDIT_SECRET: list[str] = [""]
+
+
+async def handle_edit_product_command(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                      s: Settings) -> list[dict[str, Any]]:
+    if not await _can_edit_products(user):
+        await _log(raw, user, line_user_id, None, "prod_edit_forbidden")
+        return [flex.text_message(PRODUCT_EDIT_FORBIDDEN)]
+    if getattr(cmd, "error", None):
+        return [flex.text_message("⚠️ " + cmd.error)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทส่วนตัวกับบอทครับ")]
+    product = await _resolve_any_product(cmd.sku)
+    if not product:
+        return [flex.text_message(f'ไม่พบสินค้า "{cmd.sku}" 🔍')]
+    _EDIT_SECRET[0] = s.action_signing_secret
+    extra = (cmd.query or "").strip()
+    await _log(raw, user, line_user_id, int(product["id"]), "prod_edit_start")
+    if extra:
+        field, value = _split_assignment(extra)
+        if not field:
+            return [flex.text_message("รูปแบบไม่ถูกต้อง พิมพ์เช่น  แก้สินค้า SKU-001 ชื่อ=ชื่อใหม่  หรือ  แก้ราคา SKU-001 1200")]
+        updated, err = await _apply_edit_field(product, field, value or "")
+        if err:
+            return [flex.text_message("⚠️ " + err)]
+        await db.start_pending_edit(user["id"], line_user_id, int(product["id"]), None)
+        await _log(f"[edit] {field} by {user['username']}", user, line_user_id, int(product["id"]), "prod_edited")
+        return [flex.product_updated_card(updated, EDIT_FIELDS[field])]
+    return await start_edit_session(int(product["id"]), user, line_user_id)
+
+
+async def handle_edit_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                               line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    pid, extra = _verify_product_action(params, act, user, s.action_signing_secret)
+    if pid is None:
+        return [flex.text_message(extra)]
+    if not await _can_edit_products(user):
+        return [flex.text_message(PRODUCT_EDIT_FORBIDDEN)]
+    if not line_user_id:
+        return []
+    _EDIT_SECRET[0] = s.action_signing_secret
+    if act == "ex":
+        await db.clear_pending_edit(user["id"], line_user_id)
+        await _log("[postback] product edit cancelled", user, line_user_id, pid, "prod_edit_cancelled")
+        return [flex.text_message("จบการแก้ไขสินค้าแล้ว")]
+    if act == "pe":
+        await _log("[postback] product edit start", user, line_user_id, pid, "prod_edit_start")
+        return await start_edit_session(pid, user, line_user_id)
+    if act == "ef":
+        if extra not in EDIT_FIELDS:
+            return [flex.text_message("ปุ่มไม่ถูกต้อง")]
+        product = await db.get_product_admin(pid)
+        if not product:
+            return [flex.text_message(PRODUCT_GONE_MSG)]
+        await db.start_pending_edit(user["id"], line_user_id, pid, extra)
+        hint = {"active": "พิมพ์ เปิด หรือ ปิด", "category": "พิมพ์ชื่อหมวดหมู่ (หรือ - เพื่อไม่ระบุ)",
+                "brand": "พิมพ์ชื่อแบรนด์ (หรือ - เพื่อล้าง)", "barcode": "พิมพ์บาร์โค้ด (หรือ - เพื่อล้าง)"}.get(
+                    extra, "พิมพ์ค่าใหม่")
+        current = {
+            "sku": product.get("sku"), "name": product.get("name"), "price": product.get("sale_price"),
+            "unit": product.get("unit"), "brand": product.get("brand"), "barcode": product.get("barcode"),
+            "category": product.get("category_name"), "keywords": product.get("search_keywords"),
+            "min": product.get("min_stock_level"),
+            "active": "เปิดใช้งาน" if product.get("is_active", True) else "ปิดใช้งาน",
+        }.get(extra)
+        return [flex.text_message(f"✏️ แก้ไข{EDIT_FIELDS[extra]} ของ {product['sku']}" + chr(10) +
+                                  f"ค่าปัจจุบัน: {current if current not in (None, '') else '-'}" + chr(10) +
+                                  f"{hint} (พิมพ์ ยกเลิก เพื่อยกเลิก)")]
+    return []
+
+
+async def handle_edit_session_text(text: str, pending: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                                   s: Settings) -> list[dict[str, Any]]:
+    if not await _can_edit_products(user):
+        await db.clear_pending_edit(user["id"], line_user_id)
+        return [flex.text_message(PRODUCT_EDIT_FORBIDDEN)]
+    _EDIT_SECRET[0] = s.action_signing_secret
+    cleaned = " ".join(text.split())
+    pid = int(pending["matched_product_id"])
+    if cleaned.lower() in EDIT_CANCEL_WORDS:
+        await db.clear_pending_edit(user["id"], line_user_id)
+        await _log(text, user, line_user_id, pid, "prod_edit_cancelled")
+        return [flex.text_message("จบการแก้ไขสินค้าแล้ว")]
+    product = await db.get_product_admin(pid)
+    if not product:
+        await db.clear_pending_edit(user["id"], line_user_id)
+        return [flex.text_message(PRODUCT_GONE_MSG)]
+    field, value = _split_assignment(cleaned)
+    if not field:
+        field = pending.get("field")
+        value = cleaned
+        if not field:
+            code = EDIT_FIELD_WORDS.get(cleaned.lower())
+            if code:
+                await db.start_pending_edit(user["id"], line_user_id, pid, code)
+                return [flex.text_message(f"พิมพ์ค่าใหม่ของ{EDIT_FIELDS[code]} (ค่าปัจจุบันแสดงในการ์ดแก้ไข) หรือพิมพ์ ยกเลิก")]
+            btns, cancel = _edit_buttons(s.action_signing_secret, user["id"], pid)
+            return [flex.product_edit_card(product, btns, cancel,
+                                           note="กรุณากดเลือกข้อมูลที่ต้องการแก้ หรือพิมพ์เช่น  ราคา=120")]
+    updated, err = await _apply_edit_field(product, field, value or "")
+    if err:
+        await db.start_pending_edit(user["id"], line_user_id, pid, field)
+        return [flex.text_message("⚠️ " + err + chr(10) + "ลองพิมพ์ใหม่ หรือพิมพ์ ยกเลิก")]
+    await db.start_pending_edit(user["id"], line_user_id, pid, None)
+    await _log(f"[edit] {field} by {user['username']}", user, line_user_id, pid, "prod_edited")
+    return [flex.product_updated_card(updated, EDIT_FIELDS[field])]

@@ -325,6 +325,21 @@
     </div>
   </dialog>
 
+  <!-- ======================= DELETE PRODUCT (UO-15) ======================= -->
+  <dialog id="delProdDialog" aria-labelledby="delProdTitle">
+    <div class="modal-body">
+      <h2 id="delProdTitle">🗑️ ลบสินค้า</h2>
+      <div id="delProdInfo" class="hint" style="line-height:1.7"></div>
+      <p id="delProdWarn" class="notice"></p>
+      <div id="delProdError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button id="delProdCancel" type="button" class="btn" data-close="delProdDialog">ยกเลิก</button>
+        <button id="delProdOk" type="button" class="btn danger">ยืนยันลบสินค้า</button>
+        <button id="delProdArchive" type="button" class="btn danger" hidden>ปลดรหัส SKU และปิดใช้งาน</button>
+      </div>
+    </div>
+  </dialog>
+
   <div id="toasts" aria-live="polite"></div>
 
   <script>
@@ -382,6 +397,7 @@
           if (Array.isArray(detail)) detail = "ข้อมูลที่กรอกไม่ถูกต้อง";
           var err = new Error(detail || ("เกิดข้อผิดพลาด (" + res.status + ")"));
           err.status = res.status;
+          err.data = data || {};
           throw err;
         }
         return data;
@@ -489,6 +505,81 @@
         return img;
       }
 
+      function canEdit() {
+        if (!state.me) return true;
+        if (state.me.role === "admin") return true;
+        if (typeof state.me.canEditProducts === "boolean") return state.me.canEditProducts;
+        return state.me.role === "warehouse" || state.me.role === "sales";
+      }
+      function canDelete() {
+        if (!state.me) return false;
+        if (state.me.role === "admin") return true;
+        return state.me.canDeleteProducts === true;
+      }
+
+      function applyPerms() {
+        var show = canEdit();
+        $("addBtn").hidden = !show;
+        $("fabAdd").hidden = !show;
+      }
+
+      function fillDeleteInfo(p) {
+        var box = $("delProdInfo");
+        clear(box);
+        [["รหัสสินค้า (SKU)", p.sku], ["ชื่อสินค้า", p.name],
+         ["จำนวนรูป", fmtInt(p.image_count || 0) + " รูป"],
+         ["สต็อกคงเหลือรวม", fmtInt(p.total_on_hand || 0) + " " + (p.unit || "")]].forEach(function (row) {
+          var line = el("div");
+          line.appendChild(el("b", "", row[0] + ": "));
+          line.appendChild(document.createTextNode(String(row[1] == null ? "" : row[1])));
+          box.appendChild(line);
+        });
+      }
+
+      function openDeleteProduct(p) {
+        state.deleteProduct = p;
+        $("delProdTitle").textContent = "🗑️ ลบสินค้า";
+        fillDeleteInfo(p);
+        $("delProdWarn").textContent = "⚠️ ถ้าลบแล้ว รหัส " + p.sku + " จะว่าง และใช้สร้างสินค้าใหม่ได้ทันที";
+        $("delProdError").hidden = true;
+        $("delProdOk").hidden = false;
+        $("delProdOk").disabled = false;
+        $("delProdArchive").hidden = true;
+        openDialog("delProdDialog");
+      }
+
+      async function doDeleteProduct(archive) {
+        var p = state.deleteProduct;
+        if (!p) return;
+        var btn = archive ? $("delProdArchive") : $("delProdOk");
+        btn.disabled = true;
+        try {
+          var res = await api("/api/admin/catalog/" + encodeURIComponent(p.id) + (archive ? "?mode=archive" : ""), { method: "DELETE" });
+          closeDialog("delProdDialog");
+          state.deleteProduct = null;
+          toast(res.message || (archive ? "ปลดรหัสแล้ว" : "ลบสินค้าแล้ว"), "ok");
+          await loadProducts();
+        } catch (err) {
+          if (err.status === 401) { handleApiError(err); return; }
+          if (!archive && err.status === 409 && err.data && err.data.code === "has_history_or_stock") {
+            var d = err.data;
+            $("delProdOk").hidden = true;
+            $("delProdTitle").textContent = "ลบถาวรไม่ได้";
+            var why = err.message || "สินค้านี้มีประวัติหรือสต็อก จึงลบถาวรไม่ได้";
+            $("delProdWarn").textContent = why;
+            if (d.can_archive_release !== false) {
+              $("delProdArchive").hidden = false;
+              $("delProdArchive").disabled = false;
+              showBanner("delProdError", "กด “ปลดรหัส SKU และปิดใช้งาน” เพื่อเก็บประวัติเข้า-ออกไว้ และเปลี่ยนรหัสเดิมเป็นรหัสเก็บถาวร รหัส " + p.sku + " จะว่างให้สร้างสินค้าใหม่ได้");
+            }
+            return;
+          }
+          showBanner("delProdError", err.message);
+        } finally {
+          btn.disabled = false;
+        }
+      }
+
       function actionButtons(p) {
         var box = el("div", "actions");
         var ph = el("button", "btn small " + (p.image_count ? "blue" : "primary"), p.image_count ? "จัดการรูป" : "+ เพิ่มรูป");
@@ -497,7 +588,13 @@
         var ed = el("button", "btn small", "แก้ไข");
         ed.type = "button";
         ed.addEventListener("click", function () { openProductDialog(p); });
-        box.appendChild(ph); box.appendChild(ed);
+        if (canEdit()) { box.appendChild(ph); box.appendChild(ed); }
+        if (canDelete()) {
+          var del = el("button", "btn small danger", "ลบสินค้า");
+          del.type = "button";
+          del.addEventListener("click", function () { openDeleteProduct(p); });
+          box.appendChild(del);
+        }
         return box;
       }
 
@@ -794,9 +891,12 @@
         $("loginBtn").disabled = true;
         try {
           var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
-          state.me = data.user;
+          var meData = await api("/api/admin/me");
+          state.me = Object.assign({}, meData.user, { canEditProducts: meData.canEditProducts, canDeleteProducts: meData.canDeleteProducts });
+          state.storageEnabled = !!meData.storageUploadEnabled;
           $("loginPassword").value = "";
           showDash();
+          applyPerms();
           await loadCategories();
           await loadProducts();
         } catch (err) {
@@ -908,14 +1008,17 @@
       });
 
       $("confirmOk").addEventListener("click", function () { doDelete(); });
+      $("delProdOk").addEventListener("click", function () { doDeleteProduct(false); });
+      $("delProdArchive").addEventListener("click", function () { doDeleteProduct(true); });
 
       // ---------------------------------------------------------- boot
       (async function boot() {
         try {
           var data = await api("/api/admin/me");
-          state.me = data.user;
+          state.me = Object.assign({}, data.user, { canEditProducts: data.canEditProducts, canDeleteProducts: data.canDeleteProducts });
           state.storageEnabled = !!data.storageUploadEnabled;
           showDash();
+          applyPerms();
           await loadCategories();
           await loadProducts();
         } catch (err) {

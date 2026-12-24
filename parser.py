@@ -143,6 +143,16 @@ def parse_message(text: str | None) -> Command:
     if rest is not None:
         return parse_delete_photo(rest)
 
+    rest = _starts_with_prefix(cleaned, DELETE_PRODUCT_PREFIXES)
+    if rest is not None:
+        return parse_sku_command("delete_product", rest, DELETE_PRODUCT_USAGE)
+    rest = _starts_with_prefix(cleaned, EDIT_PRICE_PREFIXES)
+    if rest is not None:
+        return parse_edit_price(rest)
+    rest = _starts_with_prefix(cleaned, EDIT_PRODUCT_PREFIXES)
+    if rest is not None:
+        return parse_edit_product(rest)
+
     if not cleaned.startswith(NOT_DEDUCT_WORDS):
         rest = _starts_with_prefix(cleaned, DEDUCT_PREFIXES)
         if rest is not None:
@@ -355,3 +365,36 @@ REPORT_WORDS = {"รายงาน", "รายงานเข้าออก",
 # Longer prefixes first.
 REPORT_PREFIXES = ("รายงานสินค้าเข้าออก", "รายงานเข้าออก", "ประวัติเข้าออก", "รายงาน", "ประวัติ", "เข้าออก",
                    "report", "history")
+
+
+# ------------------------------------------------------------------ UO-15: edit / delete product commands
+DELETE_PRODUCT_PREFIXES = ("deleteproduct", "ลบรายการสินค้า", "ลบสินค้า", "ลบ")
+DELETE_PRODUCT_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: ลบสินค้า SKU-001"
+EDIT_PRICE_PREFIXES = ("แก้ราคา", "แก้ไขราคา", "editprice")
+EDIT_PRODUCT_PREFIXES = ("editproduct", "แก้ไขสินค้า", "แก้สินค้า", "แก้ไข", "แก้")
+EDIT_PRODUCT_USAGE = "กรุณาระบุรหัสสินค้า พิมพ์เช่น: แก้สินค้า SKU-001"
+
+
+def parse_sku_command(kind: str, rest: str, usage: str) -> Command:
+    tokens = rest.split()
+    if not tokens:
+        return Command(kind, error=usage)
+    if len(tokens) > 1:
+        return Command(kind, error="รหัสสินค้า (SKU) ต้องไม่มีช่องว่าง")
+    return Command(kind, sku=tokens[0])
+
+
+def parse_edit_price(rest: str) -> Command:
+    tokens = rest.split()
+    if len(tokens) != 2:
+        return Command("edit_product", error="รูปแบบ: แก้ราคา <SKU> <ราคา> เช่น แก้ราคา SKU-001 1200")
+    return Command("edit_product", sku=tokens[0], query="ราคา=" + tokens[1])
+
+
+def parse_edit_product(rest: str) -> Command:
+    tokens = rest.split(maxsplit=1)
+    if not tokens:
+        return Command("edit_product", error=EDIT_PRODUCT_USAGE)
+    sku = tokens[0]
+    extra = tokens[1].strip() if len(tokens) > 1 else ""
+    return Command("edit_product", sku=sku, query=extra)

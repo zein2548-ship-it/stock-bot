@@ -1527,3 +1527,230 @@ async def list_stock_movements_grouped_by_sku(
     )
     total = int(rows[0]["total_skus"]) if rows else 0
     return rows, total
+
+
+# ------------------------------------------------------------------ UO-15: per-user product permissions (stored in chatbot_logs, latest row wins)
+PRODUCT_PERM_EVENT = "user_perm_product_manage"
+
+
+def default_product_permissions(role: str | None) -> dict[str, bool]:
+    if role == "admin":
+        return {"can_edit_products": True, "can_delete_products": True}
+    if role in ("warehouse", "sales"):
+        return {"can_edit_products": True, "can_delete_products": False}
+    return {"can_edit_products": False, "can_delete_products": False}
+
+
+def effective_product_permissions(role: str | None, override: dict[str, Any] | None) -> dict[str, bool]:
+    if role == "admin":
+        return {"can_edit_products": True, "can_delete_products": True}
+    perms = default_product_permissions(role)
+    if override:
+        for k in ("can_edit_products", "can_delete_products"):
+            if isinstance(override.get(k), bool):
+                perms[k] = override[k]
+    return perms
+
+
+async def list_product_permission_overrides() -> dict[int, dict[str, Any]]:
+    """Latest permission override per target user id."""
+    import json
+
+    rows = await fetch_all(
+        "SELECT id, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC",
+        (PRODUCT_PERM_EVENT,),
+    )
+    out: dict[int, dict[str, Any]] = {}
+    for r in rows:
+        try:
+            data = json.loads(r["raw_query"] or "{}")
+            target = int(data["target_user_id"])
+        except Exception:
+            continue
+        out[target] = data
+    return out
+
+
+async def get_product_permissions(user_id: int, role: str | None) -> dict[str, bool]:
+    """Live effective product permissions for a user (admin always full)."""
+    import json
+
+    if role == "admin":
+        return {"can_edit_products": True, "can_delete_products": True}
+    row = await fetch_one(
+        """
+        SELECT raw_query FROM chatbot_logs
+        WHERE response_type = %s AND raw_query LIKE %s
+          AND (raw_query::jsonb ->> 'target_user_id')::int = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+        (PRODUCT_PERM_EVENT, "{%", int(user_id)),
+    )
+    override = None
+    if row:
+        try:
+            override = json.loads(row["raw_query"])
+        except Exception:
+            override = None
+    return effective_product_permissions(role, override)
+
+
+async def set_product_permissions(target_user_id: int, actor_user_id: int, can_edit: bool, can_delete: bool) -> None:
+    import json
+
+    payload = json.dumps({"target_user_id": int(target_user_id), "can_edit_products": bool(can_edit),
+                          "can_delete_products": bool(can_delete), "by": int(actor_user_id)}, ensure_ascii=False)
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+        (actor_user_id, payload, PRODUCT_PERM_EVENT),
+    )
+
+
+# ------------------------------------------------------------------ UO-15: delete product / archive & release SKU
+async def get_product_delete_info(product_id: int) -> dict[str, Any] | None:
+    product = await get_product_admin(product_id)
+    if not product:
+        return None
+    row = await fetch_one(
+        """
+        SELECT (SELECT count(*) FROM stock_movements m WHERE m.product_id = p.id) AS movements_count,
+               (SELECT count(*) FROM reservations r WHERE r.product_id = p.id) AS reservations_count,
+               COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_on_hand,
+               COALESCE((SELECT SUM(i.reserved_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_reserved,
+               COALESCE((SELECT SUM(i.incoming_qty) FROM inventory i WHERE i.product_id = p.id), 0) AS total_incoming,
+               (SELECT count(*) FROM product_images pi WHERE pi.product_id = p.id) AS image_count
+        FROM products p WHERE p.id = %s
+        """,
+        (product_id,),
+    ) or {}
+    info = {k: int(row.get(k) or 0) for k in ("movements_count", "reservations_count", "total_on_hand",
+                                               "total_reserved", "total_incoming", "image_count")}
+    info["can_hard_delete"] = (info["movements_count"] == 0 and info["reservations_count"] == 0
+                               and info["total_on_hand"] == 0 and info["total_reserved"] == 0
+                               and info["total_incoming"] == 0)
+    info["product"] = product
+    return info
+
+
+async def delete_product_if_safe(product_id: int) -> dict[str, Any]:
+    """Hard-delete a product only when it has no stock history and zero stock.
+
+    Returns {"status": "deleted", "sku", "image_urls": [...]} or
+            {"status": "not_found"} or {"status": "blocked", ...counts}.
+    """
+    from psycopg.errors import ForeignKeyViolation
+
+    image_urls: list[str] = []
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute("SELECT id, sku FROM products WHERE id = %s FOR UPDATE", (product_id,))
+                prod = await cur.fetchone()
+                if not prod:
+                    return {"status": "not_found"}
+                cur = await conn.execute(
+                    """
+                    SELECT (SELECT count(*) FROM stock_movements m WHERE m.product_id = %s) AS movements_count,
+                           (SELECT count(*) FROM reservations r WHERE r.product_id = %s) AS reservations_count,
+                           COALESCE((SELECT SUM(on_hand_qty + reserved_qty + incoming_qty) FROM inventory
+                                     WHERE product_id = %s), 0) AS stock_total
+                    """,
+                    (product_id, product_id, product_id),
+                )
+                c = await cur.fetchone()
+                if int(c["movements_count"]) or int(c["reservations_count"]) or int(c["stock_total"]):
+                    return {"status": "blocked", "movements_count": int(c["movements_count"]),
+                            "reservations_count": int(c["reservations_count"]),
+                            "stock_total": int(c["stock_total"])}
+                cur = await conn.execute(
+                    "SELECT image_url, thumbnail_url FROM product_images WHERE product_id = %s", (product_id,))
+                for r in await cur.fetchall():
+                    for u in (r["image_url"], r["thumbnail_url"]):
+                        if u and u not in image_urls:
+                            image_urls.append(u)
+                await conn.execute("DELETE FROM product_images WHERE product_id = %s", (product_id,))
+                await conn.execute("DELETE FROM inventory WHERE product_id = %s", (product_id,))
+                await conn.execute("DELETE FROM products WHERE id = %s", (product_id,))
+                return {"status": "deleted", "sku": prod["sku"], "image_urls": image_urls}
+    except ForeignKeyViolation:
+        return {"status": "blocked", "movements_count": -1, "reservations_count": -1, "stock_total": -1}
+
+
+async def archive_and_release_sku(product_id: int) -> dict[str, Any]:
+    """Rename SKU to a unique archived SKU and deactivate, keeping stock history. Frees the original SKU."""
+    from datetime import datetime, timedelta, timezone
+
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute("SELECT id, sku, is_active FROM products WHERE id = %s FOR UPDATE", (product_id,))
+            prod = await cur.fetchone()
+            if not prod:
+                return {"status": "not_found"}
+            old = str(prod["sku"])
+            stamp = datetime.now(timezone(timedelta(hours=7))).strftime("%Y%m%d%H%M%S")
+            base_suffix = "__DEL_" + stamp
+            archived = None
+            for n in range(0, 100):
+                suffix = base_suffix + (f"_{n}" if n else "")
+                candidate = old[: 64 - len(suffix)] + suffix
+                cur = await conn.execute("SELECT 1 FROM products WHERE upper(sku) = upper(%s)", (candidate,))
+                if not await cur.fetchone():
+                    archived = candidate
+                    break
+            if archived is None:
+                return {"status": "conflict"}
+            await conn.execute(
+                "UPDATE products SET sku = %s, is_active = FALSE, updated_at = NOW() WHERE id = %s",
+                (archived, product_id),
+            )
+            return {"status": "archived", "sku": old, "archived_sku": archived}
+
+
+# ------------------------------------------------------------------ UO-15: LINE product edit session (chatbot_logs)
+PENDING_EDIT_TTL_MINUTES = 10
+
+
+async def start_pending_edit(user_id: int, line_user_id: str, product_id: int, field: str | None = None) -> None:
+    import json
+
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+        VALUES (%s, %s, %s, %s, 'pending_prod_edit')
+        """,
+        (user_id, line_user_id, json.dumps({"field": field}, ensure_ascii=False), product_id),
+    )
+
+
+async def get_pending_edit(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT l.id, l.matched_product_id, l.raw_query, l.response_type, l.user_id,
+               l.created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs l
+        WHERE l.line_user_id = %s AND l.response_type IN ('pending_prod_edit', 'prod_edit_cleared')
+        ORDER BY l.id DESC LIMIT 1
+        """,
+        (PENDING_EDIT_TTL_MINUTES, line_user_id),
+    )
+    if not row or row["response_type"] != "pending_prod_edit" or row["matched_product_id"] is None:
+        return None
+    if not row["fresh"] or row["user_id"] != user_id:
+        return None
+    try:
+        row["field"] = (json.loads(row["raw_query"] or "{}") or {}).get("field")
+    except Exception:
+        row["field"] = None
+    return row
+
+
+async def clear_pending_edit(user_id: int, line_user_id: str) -> None:
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type)
+        VALUES (%s, %s, '[product edit] cleared', 'prod_edit_cleared')
+        """,
+        (user_id, line_user_id),
+    )
