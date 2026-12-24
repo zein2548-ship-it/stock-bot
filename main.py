@@ -191,6 +191,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         for event in payload.get("events", []) or []:
             try:
+                _LINE_CLIENT["client"] = request.app.state.line
                 messages = await handle_event(event, s, request.app.state.line)
             except Exception:
                 log.exception("error handling LINE event")
@@ -446,7 +447,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         note = _validate_note(payload.note)
         key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
         result = await db.receive_stock(me["id"], sku, wh, qty, ref_no, note, key)
-        return _stock_result_response(result, key)
+        resp = _stock_result_response(result, key)
+        return await _with_low_stock(resp, result, sku, push=False, include=False)
 
     @app.post("/api/admin/stock/adjust")
     async def admin_stock_adjust(payload: AdminAdjustRequest, request: Request) -> JSONResponse:
@@ -458,7 +460,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         note = _validate_note(payload.note)
         key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
         result = await db.adjust_stock(me["id"], sku, wh, new_on_hand, ref_no, note, key)
-        return _stock_result_response(result, key)
+        resp = _stock_result_response(result, key)
+        return await _with_low_stock(resp, result, sku, push=not result.get("already_done"))
 
     @app.get("/api/admin/stock/movements")
     async def admin_stock_movements(request: Request, search: str | None = None, warehouse_code: str | None = None,
@@ -529,20 +532,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.put("/api/admin/catalog/{product_id}")
     async def admin_catalog_update(product_id: int, payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_product_edit(request)
+        editor = await require_product_edit(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
+        before_product = await db.get_product_admin(product_id)
         try:
             product = await db.update_product(product_id, **fields)
         except db.CatalogError as exc:
             raise _catalog_error(exc) from exc
+        changes = db.product_audit_diff(before_product, product)
+        if changes:
+            await db.write_audit(db.AUDIT_PRODUCT_EVENT, int(editor["id"]),
+                                 {"sku": product.get("sku"), "changes": changes, "source": "web"}, product_id)
         return _catalog_response(product)
 
     @app.post("/api/admin/catalog/{product_id}/images/upload")
     async def admin_catalog_upload_image(product_id: int, payload: AdminImageUploadRequest,
                                          request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_product_edit(request)
+        photo_editor = await require_product_edit(request)
         _check_admin_csrf(request)
         if not s.storage_upload_enabled:
             raise _admin_error(503, STORAGE_NOT_CONFIGURED_MSG)
@@ -572,12 +580,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except Exception:
             await storage.delete_product_image_if_owned(s, url)
             raise
+        await db.write_audit(db.AUDIT_PHOTO_ADD_EVENT, int(photo_editor["id"]),
+                             {"sku": (added["product"] or {}).get("sku"), "image_id": added["image_id"],
+                              "source": "web"}, product_id)
         return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
 
     @app.post("/api/admin/catalog/{product_id}/images")
     async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
                                           request: Request) -> JSONResponse:
-        await require_product_edit(request)
+        photo_editor = await require_product_edit(request)
         _check_admin_csrf(request)
         url = _validate_https_url(payload.image_url)
         alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
@@ -585,6 +596,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             added = await db.add_product_image(product_id, url, alt_text, bool(payload.is_primary))
         except db.CatalogError as exc:
             raise _catalog_error(exc) from exc
+        await db.write_audit(db.AUDIT_PHOTO_ADD_EVENT, int(photo_editor["id"]),
+                             {"sku": (added["product"] or {}).get("sku"), "image_id": added["image_id"],
+                              "source": "web"}, product_id)
         return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
 
     @app.post("/api/admin/catalog/{product_id}/images/{image_id}/primary")
@@ -602,7 +616,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.delete("/api/admin/catalog/{product_id}/images/{image_id}")
     async def admin_catalog_delete_image(product_id: int, image_id: int, request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        await require_product_edit(request)
+        photo_editor = await require_product_edit(request)
         _check_admin_csrf(request)
         try:
             deleted = await db.delete_product_image(product_id, image_id)
@@ -613,6 +627,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await storage.delete_product_image_if_owned(s, deleted["image_url"])
         if deleted.get("thumbnail_url") and deleted["thumbnail_url"] != deleted["image_url"]:
             await storage.delete_product_image_if_owned(s, deleted["thumbnail_url"])
+        await db.write_audit(db.AUDIT_PHOTO_DEL_EVENT, int(photo_editor["id"]),
+                             {"sku": (deleted["product"] or {}).get("sku"), "image_id": image_id, "source": "web"},
+                             product_id)
         return _catalog_response(deleted["product"])
 
     @app.delete("/api/admin/catalog/{product_id}")
@@ -657,6 +674,133 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"ok": True, "mode": "delete", "sku": sku,
                              "message": f"ลบสินค้า {sku} ถาวรแล้ว สร้างสินค้าใหม่ด้วยรหัส {sku} ได้ทันที"},
                             headers={"Cache-Control": "no-store"})
+
+
+    # ---------------------------------------------------------- UO-16: warehouses / transfer / low-stock / audit
+    @app.get("/admin/warehouses", response_class=HTMLResponse)
+    async def admin_warehouses_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-stock.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/admin/audit", response_class=HTMLResponse)
+    async def admin_audit_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-audit.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/warehouses/manage")
+    async def admin_warehouses_manage(request: Request) -> JSONResponse:
+        await require_admin(request)
+        rows = await db.list_warehouses_admin(include_inactive=True)
+        return JSONResponse({"ok": True, "warehouses": [_warehouse_admin_item(w) for w in rows]},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/warehouses/{warehouse_id}")
+    async def admin_warehouse_update(warehouse_id: int, payload: AdminWarehouseRequest,
+                                     request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        current = await db.get_warehouse_admin(warehouse_id)
+        if not current:
+            raise _admin_error(404, "ไม่พบคลังนี้")
+        if payload.code is not None and str(payload.code).strip() and str(payload.code).strip().upper() != str(current["code"]).upper():
+            raise _admin_error(400, "รหัสคลัง (code) ถูกล็อกไว้ ไม่สามารถเปลี่ยนได้ เปลี่ยนได้เฉพาะชื่อ ที่ตั้ง และสถานะใช้งาน")
+        name = None
+        if payload.name is not None:
+            name = " ".join(str(payload.name).split())
+            if not name or len(name) > 150:
+                raise _admin_error(400, "ชื่อคลังต้องไม่ว่าง และยาวไม่เกิน 150 ตัวอักษร")
+            if any(ord(ch) < 32 for ch in name):
+                raise _admin_error(400, "ชื่อคลังมีอักขระที่ไม่อนุญาต")
+        location = None
+        set_location = payload.location is not None
+        if set_location:
+            location = str(payload.location).strip()
+            if len(location) > 500:
+                raise _admin_error(400, "ที่ตั้ง/คำอธิบายคลังยาวเกิน 500 ตัวอักษร")
+        if payload.is_active is not None and not isinstance(payload.is_active, bool):
+            raise _admin_error(400, "สถานะใช้งานไม่ถูกต้อง")
+        if name is None and not set_location and payload.is_active is None:
+            raise _admin_error(400, "ไม่มีข้อมูลที่ต้องการแก้ไข")
+        res = await db.update_warehouse(warehouse_id, int(me["id"]), name=name, location=location,
+                                        set_location=set_location, is_active=payload.is_active)
+        if res["status"] == "not_found":
+            raise _admin_error(404, "ไม่พบคลังนี้")
+        msg = "บันทึกการแก้ไขคลังเรียบร้อย" if res["status"] == "updated" else "ไม่มีการเปลี่ยนแปลง"
+        return JSONResponse({"ok": True, "warehouse": _warehouse_admin_item(res["warehouse"]),
+                             "changed": res["status"] == "updated", "changes": res["changes"], "message": msg},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/stock/transfer")
+    async def admin_stock_transfer(payload: AdminTransferRequest, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        sku = str(payload.sku or "").strip()
+        if not sku or len(sku) > 64:
+            raise _admin_error(400, "กรุณาระบุรหัสสินค้า (SKU)")
+        src = str(payload.from_warehouse_code or "").strip()
+        dst = str(payload.to_warehouse_code or "").strip()
+        if not src or not dst or len(src) > 32 or len(dst) > 32:
+            raise _admin_error(400, "กรุณาระบุคลังต้นทางและคลังปลายทาง")
+        qty = _validate_int(payload.qty, "จำนวนโอนย้าย", minimum=1)
+        ref_no = _validate_ref_no(payload.ref_no)
+        note = _validate_note(payload.note)
+        key = _validate_idem_key(payload.idempotency_key) or ("web-" + new_idempotency_key())
+        result = await db.transfer_stock(int(me["id"]), sku, src, dst, qty, ref_no, note, key, source="web")
+        if not result.get("success"):
+            msg = str(result.get("message") or "โอนย้ายไม่สำเร็จ")
+            status = 403 if (result.get("forbidden") or "ไม่มีสิทธิ์" in msg) else 400
+            if "กำลังถูกประมวลผล" in msg:
+                status = 409
+            raise _admin_error(status, msg)
+        alerts = await low_stock_after_change(result.get("product_id"), sku, push=not result.get("already_done"))
+        body = {"ok": True, "idempotency_key": key, "lowStockAlerts": [_alert_public(a) for a in alerts]}
+        for k in ("message", "sku", "qty", "ref_no", "from_code", "from_name", "to_code", "to_name", "from_before",
+                  "from_after", "to_before", "to_after", "from_available_after", "to_available_after",
+                  "movement_out_id", "movement_in_id"):
+            body[k] = result.get(k)
+        body["already_done"] = bool(result.get("already_done"))
+        return JSONResponse(body, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/alerts/low-stock")
+    async def admin_low_stock(request: Request, search: str | None = None, limit: int = 500) -> JSONResponse:
+        await require_product_editor(request)
+        items = await db.list_low_stock(search, limit)
+        return JSONResponse({"ok": True, "count": len(items), "items": [_alert_public(a) for a in items],
+                             "rule": "พร้อมขายรวมทุกคลังที่เปิดใช้งาน <= จุดแจ้งเตือนสต็อกต่ำ (min_stock_level > 0)"},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/audit")
+    async def admin_audit(request: Request, actor: str | None = None, action: str | None = None,
+                          sku: str | None = None, q: str | None = None, date_from: str | None = None,
+                          date_to: str | None = None, page: int = 1, page_size: int = 50) -> JSONResponse:
+        await require_admin(request)
+        df = _parse_audit_date(date_from, end=False)
+        dt = _parse_audit_date(date_to, end=True)
+        page = max(1, min(int(page or 1), 100000))
+        page_size = max(1, min(int(page_size or 50), 200))
+        events = await build_audit_events(df, dt)
+        facets_actors = sorted({(e["actor_username"] or "") for e in events if e.get("actor_username")})
+        if actor and actor.strip():
+            a = actor.strip().lower()
+            events = [e for e in events if a in (e.get("actor_username") or "").lower()
+                      or a in (e.get("actor_name") or "").lower()]
+        if action and action.strip():
+            wanted = {x.strip().upper() for x in action.split(",") if x.strip()}
+            events = [e for e in events if e["action"].upper() in wanted
+                      or (e.get("group") or "").upper() in wanted]
+        term = (sku or q or "").strip().lower()
+        if term:
+            events = [e for e in events if term in " ".join(
+                str(e.get(k) or "") for k in ("sku", "target", "details", "ref_no", "product_name")).lower()]
+        total = len(events)
+        start = (page - 1) * page_size
+        items = events[start:start + page_size]
+        return JSONResponse({"ok": True, "items": items, "total": total, "page": page, "page_size": page_size,
+                             "pages": max(1, (total + page_size - 1) // page_size),
+                             "actors": facets_actors, "actions": AUDIT_ACTION_LABELS,
+                             "timezone": "Asia/Bangkok (UTC+7)"},
+                            headers={"Cache-Control": "no-store"})
+
 
     return app
 
@@ -1266,6 +1410,12 @@ async def _stock_menu_buttons(product: dict[str, Any], stock: list[dict[str, Any
         if await _stock_menu_allowed(action, user, stock):
             out.append((labels[action], stock_menu_postback(s.action_signing_secret, "sm", user["id"],
                                                             int(product["id"]), action)))
+    try:
+        can_transfer_here = bool(line_user_id and await _transfer_sources(user, stock))
+    except Exception:
+        can_transfer_here = False
+    if can_transfer_here:
+        out.append(("🔄 โอนคลัง", transfer_postback(s.action_signing_secret, "xfb", user["id"], int(product["id"]))))
     return out
 
 
@@ -1484,9 +1634,18 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     stock_pending = await db.get_pending_stock(line_user_id, user["id"]) if line_user_id else None
 
+    xfer_pending = None
+    if line_user_id:
+        try:
+            xfer_pending = await db.get_pending_transfer(line_user_id, user["id"])
+        except Exception:
+            log.exception("pending transfer lookup failed")
+
     if cmd.kind == "help":
         if stock_pending:
             await db.clear_pending_stock(user["id"], line_user_id)
+        if xfer_pending:
+            await db.clear_pending_transfer(user["id"], line_user_id)
         await _log(text, user, line_user_id, None, "help")
         return await menu_messages(user)
 
@@ -1500,6 +1659,18 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
 
     if cmd.kind == "empty":
         return await menu_messages(user)
+
+    if xfer_pending and cmd.kind in ("search", "empty", "photo_done"):
+        return await handle_transfer_pending_text(text, xfer_pending, user, line_user_id, s)
+    if xfer_pending:
+        await db.clear_pending_transfer(user["id"], line_user_id)
+
+    if cmd.kind in ("transfer", "transfer_start"):
+        return await transfer_command_messages(cmd, text, user, line_user_id, s)
+
+    if cmd.kind == "low_stock":
+        await _log(text, user, line_user_id, None, "low_stock_view")
+        return await low_stock_messages(user)
 
     if stock_pending and cmd.kind == "search":
         # While a stock-menu prompt is open, plain text is the "<qty> <ref_no> [note]" reply,
@@ -1652,6 +1823,9 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
     if pact in ("sm", "sw", "sx"):
         return await handle_stock_menu_postback(pact, params, user, line_user_id, s)
 
+    if pact in TRANSFER_ACTS:
+        return await handle_transfer_postback(pact, params, user, line_user_id, s)
+
     if pact == "rp":
         return await handle_report_postback(params, user, line_user_id, s)
 
@@ -1713,7 +1887,7 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
     success = bool(result.get("success"))
     await _log(f"[postback] confirm {act.sku} {act.warehouse_code} {act.qty}", user, line_user_id,
                product["id"] if product else None, "deduct_success" if success else "deduct_failed")
-    return [
+    msgs = [
         flex.deduct_receipt_card(
             success,
             str(result.get("message") or ""),
@@ -1724,6 +1898,10 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
             available_after=result.get("available_after"),
         )
     ]
+    if success:
+        msgs = _append_low_stock(msgs, await low_stock_after_change(
+            int(product["id"]) if product else None, act.sku, push=not result.get("already_done")))
+    return msgs
 
 
 # ------------------------------------------------------------------ web admin request models
@@ -1894,7 +2072,7 @@ async def handle_stock_postback(token: str, user: dict[str, Any], line_user_id: 
     success = bool(result.get("success"))
     await _log(f"[postback] {kind} confirm {act.sku} {act.warehouse_code} {act.qty} {ref_no}", user, line_user_id,
                product["id"] if product else None, f"{kind}_{'success' if success else 'failed'}")
-    return [card(
+    msgs = [card(
         success,
         str(result.get("message") or ""),
         product=product,
@@ -1906,6 +2084,14 @@ async def handle_stock_postback(token: str, user: dict[str, Any], line_user_id: 
         qty_change=result.get("qty_change"),
         already_done=bool(result.get("already_done")),
     )]
+    if success:
+        pid = int(product["id"]) if product else None
+        if kind == "adjust":
+            msgs = _append_low_stock(msgs, await low_stock_after_change(pid, act.sku,
+                                                                        push=not result.get("already_done")))
+        else:
+            await low_stock_after_change(pid, act.sku, push=False)  # IN may restock: reset the dedup state
+    return msgs
 
 
 class AdminReceiveRequest(BaseModel):
@@ -2138,6 +2324,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             "รับเข้าสต็อกทุกคลัง: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า",
             "ตัดสต็อกทุกคลัง: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก",
             "ปรับยอดคงเหลือ: พิมพ์  ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>  หรือกดปุ่ม 🧮 ปรับยอด",
+            "โอนย้ายระหว่างคลัง: พิมพ์  โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>  หรือ  โอนย้าย  (หรือกดปุ่ม 🔄 โอนคลัง ในการ์ดสินค้า)",
+            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
             "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
@@ -2160,13 +2348,18 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             can.append("รับเข้าสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า")
         if can_ded:
             can.append("ตัดสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก")
+        if can_ded:
+            can.append("โอนย้ายระหว่างคลัง (จากคลังที่ตัดสต็อกได้): พิมพ์  โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>  หรือ  โอนย้าย  (หรือกดปุ่ม 🔄 โอนคลัง)")
         can += [
+            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
             "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
             "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
         ]
         cannot.append("ปรับยอดคงเหลือ (เฉพาะ admin)")
+        if not can_ded:
+            cannot.append("โอนย้ายระหว่างคลัง" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
         if not can_recv:
             cannot.append("รับเข้าสต็อก" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
         elif len(can_recv) < len(assigned):
@@ -2183,16 +2376,19 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     elif role == "sales":
         scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน"
         can += [
+            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
             "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
             "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
             "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
         ]
-        cannot = ["รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ", "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
+        cannot = ["รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ", "โอนย้ายระหว่างคลัง", "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
                   "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
     else:
         scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน (ดูอย่างเดียว)"
+        can.append("สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)")
         cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
+                  "โอนย้ายระหว่างคลัง",
                   "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
                   "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)"]
     # UO-15: product permissions are per user (set by admin in /admin/users)
@@ -2630,7 +2826,7 @@ async def handle_edit_product_command(cmd: Any, raw: str, user: dict[str, Any], 
         if err:
             return [flex.text_message("⚠️ " + err)]
         await db.start_pending_edit(user["id"], line_user_id, int(product["id"]), None)
-        await _log(f"[edit] {field} by {user['username']}", user, line_user_id, int(product["id"]), "prod_edited")
+        await _audit_line_edit(product, updated, user, line_user_id)
         return [flex.product_updated_card(updated, EDIT_FIELDS[field])]
     return await start_edit_session(int(product["id"]), user, line_user_id)
 
@@ -2708,5 +2904,731 @@ async def handle_edit_session_text(text: str, pending: dict[str, Any], user: dic
         await db.start_pending_edit(user["id"], line_user_id, pid, field)
         return [flex.text_message("⚠️ " + err + chr(10) + "ลองพิมพ์ใหม่ หรือพิมพ์ ยกเลิก")]
     await db.start_pending_edit(user["id"], line_user_id, pid, None)
-    await _log(f"[edit] {field} by {user['username']}", user, line_user_id, pid, "prod_edited")
+    await _audit_line_edit(product, updated, user, line_user_id)
     return [flex.product_updated_card(updated, EDIT_FIELDS[field])]
+
+
+# ================================================================== UO-16: low-stock alerts, transfer, warehouse edit, audit viewer
+LOW_STOCK_COOLDOWN_HOURS = 24
+_LINE_CLIENT: dict[str, Any] = {"client": None}
+TRANSFER_TTL_SECONDS = 600
+TRANSFER_FORBIDDEN_MSG = "บัญชีของคุณไม่มีสิทธิ์โอนย้ายสินค้าระหว่างคลัง (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
+TRANSFER_EXPIRED_MSG = "⌛ รายการโอนย้ายนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาเริ่มใหม่อีกครั้ง"
+TRANSFER_INVALID_MSG = "ปุ่มโอนย้ายไม่ถูกต้อง กรุณาเริ่มใหม่อีกครั้ง"
+TRANSFER_ACTS = ("xfb", "xfs", "xfd", "xfo", "xfc", "xfx")
+
+
+async def low_stock_status(product_id: int | None, sku: str | None = None) -> dict[str, Any] | None:
+    """Return the low-stock alert dict when the product is at/below min_stock_level (min > 0), else None."""
+    if product_id is None and sku:
+        p = await db.get_product_by_sku(sku)
+        product_id = int(p["id"]) if p else None
+    if product_id is None:
+        return None
+    t = await db.product_stock_totals(int(product_id))
+    if not t:
+        return None
+    min_level = int(t.get("min_stock_level") or 0)
+    total = int(t.get("total_available") or 0)
+    if min_level <= 0:
+        return None
+    if total > min_level:
+        try:
+            await db.clear_low_stock_alert(int(product_id))
+        except Exception:
+            log.exception("low-stock clear failed")
+        return None
+    stock = await db.get_stock_by_warehouse(int(product_id))
+    return {"product_id": int(product_id), "sku": t["sku"], "name": t["name"], "unit": t.get("unit") or "ชิ้น",
+            "min_stock_level": min_level, "total_available": total, "total_on_hand": int(t.get("total_on_hand") or 0),
+            "warehouses": [{"code": r["code"], "name": r["name"], "available_qty": int(r["available_qty"]),
+                            "on_hand_qty": int(r["on_hand_qty"])} for r in stock]}
+
+
+async def push_low_stock_alert(alert: dict[str, Any]) -> int:
+    """Push to active admin/warehouse users with a linked LINE account, once per product per cooldown.
+    Never raises."""
+    sent = 0
+    claimed = False
+    try:
+        line = _LINE_CLIENT.get("client")
+        if line is None or not hasattr(line, "push_message"):
+            return 0
+        claimed = await db.claim_low_stock_alert(int(alert["product_id"]), LOW_STOCK_COOLDOWN_HOURS,
+                                                 int(alert["total_available"]), int(alert["min_stock_level"]))
+        if not claimed:
+            return 0
+        msg = flex.low_stock_carousel([alert])
+        for r in await db.low_stock_alert_recipients():
+            try:
+                if await line.push_message(str(r["line_user_id"]), [msg]):
+                    sent += 1
+            except Exception:
+                log.exception("low-stock push failed")
+        if sent == 0:
+            await db.release_low_stock_alert(int(alert["product_id"]))
+    except Exception:
+        log.exception("low-stock alert failed")
+    return sent
+
+
+async def low_stock_after_change(product_id: int | None, sku: str | None, push: bool = True) -> list[dict[str, Any]]:
+    """Evaluate low stock after a committed movement. Never raises (must not break the stock transaction)."""
+    try:
+        alert = await low_stock_status(product_id, sku)
+        if not alert:
+            return []
+        if push:
+            await push_low_stock_alert(alert)
+        return [alert]
+    except Exception:
+        log.exception("low-stock evaluation failed")
+        return []
+
+
+def _alert_public(a: dict[str, Any]) -> dict[str, Any]:
+    return {k: a.get(k) for k in ("product_id", "sku", "name", "unit", "min_stock_level", "total_available",
+                                  "total_on_hand", "warehouses")}
+
+
+def _append_low_stock(messages: list[dict[str, Any]], alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if alerts:
+        messages = list(messages)[:4] + [flex.text_message(flex.low_stock_warning_text(alerts))]
+    return messages
+
+
+# ------------------------------------------------------------------ transfer helpers
+async def _transfer_sources(user: dict[str, Any], stock: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    if user["role"] == "admin":
+        return list(stock)
+    if user["role"] != "warehouse":
+        return []
+    perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
+    return [r for r in stock if perms.get(r["code"]) and (perms[r["code"]].get("can_deduct")
+                                                          or perms[r["code"]].get("can_transfer"))]
+
+
+def _xfer_sig(secret: str, *parts: Any) -> str:
+    msg = "uo16-transfer:" + ":".join(str(x) for x in parts)
+    mac = hmac.new(secret.encode("utf-8"), msg.encode("utf-8"), hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(mac).decode("ascii").rstrip("=")[:16]
+
+
+def transfer_postback(secret: str, act: str, user_id: int, product_id: int = 0, warehouse_id: int = 0,
+                      log_id: int = 0, now: int | None = None) -> str:
+    exp = (int(time.time()) if now is None else now) + TRANSFER_TTL_SECONDS
+    fields: dict[str, Any] = {"act": act, "u": int(user_id), "e": exp}
+    if act in ("xfb", "xfs", "xfd"):
+        fields["p"] = int(product_id)
+    if act in ("xfs", "xfd"):
+        fields["w"] = int(warehouse_id)
+    if act in ("xfo", "xfc"):
+        fields["l"] = int(log_id)
+    fields["s"] = _xfer_sig(secret, act, user_id, exp, fields.get("p", 0), fields.get("w", 0), fields.get("l", 0))
+    return urlencode(fields)
+
+
+async def _xfer_resolve_wh(token: str) -> dict[str, Any] | None:
+    t = " ".join(str(token or "").translate(THAI_DIGITS).split())
+    code = parser_normalize_warehouse(t) or parser_normalize_warehouse(t.replace(" ", ""))
+    return await db.resolve_warehouse_any(code or t)
+
+
+def parser_normalize_warehouse(t: str) -> str | None:
+    from app.parser import normalize_warehouse
+    return normalize_warehouse(t)
+
+
+async def _xfer_product(pid: int | None) -> dict[str, Any] | None:
+    return await db.get_product_by_id_active(int(pid)) if pid else None
+
+
+async def _xfer_src_picker(product: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                           s: Settings) -> list[dict[str, Any]]:
+    stock = await db.get_stock_by_warehouse(int(product["id"]))
+    sources = await _transfer_sources(user, stock)
+    if not sources:
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        if user["role"] not in ("admin", "warehouse"):
+            return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
+        return [flex.text_message("คุณไม่มีสิทธิ์โอนสินค้าออกจากคลังใดเลย")]
+    secret = s.action_signing_secret
+    buttons = [(str(w.get("name") or w["code"]),
+                transfer_postback(secret, "xfs", user["id"], int(product["id"]), int(w["warehouse_id"])))
+               for w in sources]
+    await db.start_pending_transfer(user["id"], line_user_id, "src", int(product["id"]), {})
+    return [flex.transfer_wh_picker_card("src", product, sources, buttons,
+                                         transfer_postback(secret, "xfx", user["id"]))]
+
+
+async def _xfer_dst_picker(product: dict[str, Any], src: dict[str, Any], user: dict[str, Any], line_user_id: str,
+                           s: Settings) -> list[dict[str, Any]]:
+    stock = await db.get_stock_by_warehouse(int(product["id"]))
+    dests = [w for w in stock if w["code"] != src["code"]]
+    if not dests:
+        return [flex.text_message("ไม่มีคลังปลายทางอื่นที่เปิดใช้งาน")]
+    secret = s.action_signing_secret
+    buttons = [(str(w.get("name") or w["code"]),
+                transfer_postback(secret, "xfd", user["id"], int(product["id"]), int(w["warehouse_id"])))
+               for w in dests]
+    await db.start_pending_transfer(user["id"], line_user_id, "dst", int(product["id"]), {"src": src["code"]})
+    src_row = next((w for w in stock if w["code"] == src["code"]), src)
+    return [flex.transfer_wh_picker_card("dst", product, dests, buttons,
+                                         transfer_postback(secret, "xfx", user["id"]), source=src_row)]
+
+
+async def _xfer_confirm_card(product: dict[str, Any], data: dict[str, Any], user: dict[str, Any],
+                             line_user_id: str, s: Settings) -> list[dict[str, Any]]:
+    src = await db.resolve_warehouse_any(data["src"])
+    dst = await db.resolve_warehouse_any(data["dst"])
+    if not src or not dst:
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message("ไม่พบคลัง หรือคลังถูกปิดใช้งาน กรุณาเริ่มโอนย้ายใหม่")]
+    denied = await db.transfer_permission_error(int(user["id"]), src["code"], dst["code"])
+    if denied:
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message(denied)]
+    stock = await db.get_stock_by_warehouse(int(product["id"]))
+    srow = next((r for r in stock if r["code"] == src["code"]), None)
+    drow = next((r for r in stock if r["code"] == dst["code"]), None)
+    src_avail = int(srow["available_qty"]) if srow else 0
+    dst_on_hand = int(drow["on_hand_qty"]) if drow else 0
+    qty = int(data["qty"])
+    if src_avail < qty:
+        await db.start_pending_transfer(user["id"], line_user_id, "qty", int(product["id"]),
+                                        {"src": src["code"], "dst": dst["code"]})
+        return [flex.text_message(
+            f"❌ สต็อกพร้อมขายใน{src['name']} ({src['code']}) ไม่พอโอน: ต้องการ {qty} แต่พร้อมขาย {src_avail}\n"
+            "พิมพ์จำนวนใหม่ได้เลย หรือพิมพ์ ยกเลิก")]
+    payload = {"sku": product["sku"], "src": src["code"], "dst": dst["code"], "qty": qty,
+               "ref_no": data["ref_no"], "note": data.get("note"), "key": "lx-" + new_idempotency_key()}
+    log_id = await db.create_transfer_confirm(int(user["id"]), line_user_id, int(product["id"]), payload)
+    await db.clear_pending_transfer(user["id"], line_user_id)
+    secret = s.action_signing_secret
+    return [flex.transfer_confirm_card(
+        product, src, dst, qty, data["ref_no"], data.get("note"), src_avail, dst_on_hand,
+        transfer_postback(secret, "xfo", user["id"], log_id=log_id),
+        transfer_postback(secret, "xfc", user["id"], log_id=log_id))]
+
+
+async def transfer_command_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings, push_client: Any = None) -> list[dict[str, Any]]:
+    if user["role"] not in ("admin", "warehouse"):
+        await _log(raw, user, line_user_id, None, "transfer_forbidden")
+        return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
+    if not line_user_id:
+        return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทส่วนตัวกับบอทครับ")]
+    if cmd.kind == "transfer_start" or (cmd.kind == "transfer" and not cmd.sku):
+        if cmd.sku:
+            product = await db.find_product_exact(cmd.sku) or await db.get_product_by_sku(cmd.sku)
+            if not product:
+                return [flex.text_message(f'ไม่พบรหัสสินค้า "{cmd.sku}"')]
+            return await _xfer_src_picker(product, user, line_user_id, s)
+        await db.start_pending_transfer(user["id"], line_user_id, "sku", None, {})
+        return [flex.text_message("🔄 โอนย้ายระหว่างคลัง\nพิมพ์รหัสสินค้า (SKU) ที่ต้องการโอน\n\n"
+                                  "หรือพิมพ์ครั้งเดียว: โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>\n"
+                                  "พิมพ์ภายใน 10 นาที · พิมพ์ ยกเลิก เพื่อยกเลิก")]
+    if cmd.error:
+        await _log(raw, user, line_user_id, None, "transfer_bad_format")
+        return [flex.text_message("⚠️ " + cmd.error)]
+    product = await db.find_product_exact(cmd.sku) or await db.get_product_by_sku(cmd.sku)
+    if not product:
+        return [flex.text_message(f'ไม่พบรหัสสินค้า "{cmd.sku}"')]
+    src = await _xfer_resolve_wh(cmd.warehouse_code)
+    dst = await _xfer_resolve_wh(cmd.dest_warehouse_code)
+    if not src:
+        return [flex.text_message(f"ไม่พบคลังต้นทาง {cmd.warehouse_code}")]
+    if not dst:
+        return [flex.text_message(f"ไม่พบคลังปลายทาง {cmd.dest_warehouse_code}")]
+    if src["code"] == dst["code"]:
+        return [flex.text_message("คลังต้นทางและคลังปลายทางต้องไม่ใช่คลังเดียวกัน")]
+    ref_no, err = validate_ref_no(cmd.ref_no)
+    if err or not ref_no:
+        return [flex.text_message("⚠️ " + (err or "กรุณาระบุเลขที่เอกสาร"))]
+    await _log(raw, user, line_user_id, int(product["id"]), "transfer_confirm_prompt")
+    return await _xfer_confirm_card(product, {"src": src["code"], "dst": dst["code"], "qty": cmd.qty,
+                                              "ref_no": ref_no, "note": cmd.note}, user, line_user_id, s)
+
+
+_XFER_QTY_RE = re.compile(r"^\d{1,7}$")
+
+
+async def handle_transfer_pending_text(text: str, pending: dict[str, Any], user: dict[str, Any],
+                                       line_user_id: str, s: Settings) -> list[dict[str, Any]]:
+    cleaned = " ".join(text.translate(THAI_DIGITS).split())
+    if cleaned.lower() in ("ยกเลิก", "cancel", "เสร็จ", "เลิก"):
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message("❌ ยกเลิกการโอนย้ายแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+    if user["role"] not in ("admin", "warehouse"):
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
+    step = pending["step"]
+    data = dict(pending["data"])
+    if step == "sku":
+        product = await db.find_product_exact(cleaned) or await db.get_product_by_sku(cleaned)
+        if not product:
+            matches = await db.search_products(cleaned, limit=2)
+            product = matches[0] if len(matches) == 1 else None
+        if not product:
+            return [flex.text_message(f'ไม่พบสินค้า "{cleaned}" กรุณาพิมพ์รหัส SKU ใหม่ หรือพิมพ์ ยกเลิก')]
+        return await _xfer_src_picker(product, user, line_user_id, s)
+    product = await _xfer_product(pending.get("product_id"))
+    if not product:
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+    if step in ("src", "dst"):
+        wh = await _xfer_resolve_wh(cleaned)
+        if not wh:
+            return [flex.text_message(f'ไม่พบคลัง "{cleaned}" กรุณากดปุ่มเลือกคลัง หรือพิมพ์ เช่น คลัง1 / WH-01 '
+                                      "หรือพิมพ์ ยกเลิก")]
+        if step == "src":
+            stock = await db.get_stock_by_warehouse(int(product["id"]))
+            if not any(w["code"] == wh["code"] for w in await _transfer_sources(user, stock)):
+                return [flex.text_message(f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{wh['name']} ({wh['code']})")]
+            return await _xfer_dst_picker(product, wh, user, line_user_id, s)
+        if wh["code"] == data.get("src"):
+            return [flex.text_message("คลังปลายทางต้องไม่ใช่คลังเดียวกับคลังต้นทาง กรุณาเลือกคลังอื่น")]
+        src = await db.resolve_warehouse_any(data.get("src") or "")
+        if not src:
+            return await _xfer_src_picker(product, user, line_user_id, s)
+        await db.start_pending_transfer(user["id"], line_user_id, "qty", int(product["id"]),
+                                        {"src": src["code"], "dst": wh["code"]})
+        stock = await db.get_stock_by_warehouse(int(product["id"]))
+        srow = next((r for r in stock if r["code"] == src["code"]), None)
+        return [flex.text_message(
+            f"🔄 โอนย้าย {product['sku']} จาก {src['name']} ไป {wh['name']}\n"
+            f"ต้นทางพร้อมขาย: {_fmt_menu_qty(srow['available_qty'] if srow else 0)} {product.get('unit') or 'ชิ้น'}\n\n"
+            "พิมพ์ จำนวนที่ต้องการโอน เช่น  5\n(พิมพ์จำนวนและเลขที่เอกสารพร้อมกันได้ เช่น  5 TF-001)\n\n"
+            "พิมพ์ ยกเลิก เพื่อยกเลิก")]
+    if step == "qty":
+        toks = cleaned.replace(",", "").split(" ")
+        if not toks or not _XFER_QTY_RE.match(toks[0]):
+            return [flex.text_message("จำนวนโอนย้ายต้องเป็นจำนวนเต็ม เช่น  5 (หรือ  5 TF-001) หรือพิมพ์ ยกเลิก")]
+        qty = int(toks[0])
+        if qty <= 0 or qty > 1_000_000:
+            return [flex.text_message("จำนวนโอนย้ายต้องมากกว่า 0 และไม่เกิน 1,000,000")]
+        data["qty"] = qty
+        if len(toks) >= 2:
+            ref_no, err = validate_ref_no(toks[1])
+            if err or not ref_no:
+                return [flex.text_message("⚠️ " + (err or "กรุณาระบุเลขที่เอกสาร"))]
+            data["ref_no"] = ref_no
+            data["note"] = " ".join(toks[2:]).strip()[:500] or None
+            return await _xfer_confirm_card(product, data, user, line_user_id, s)
+        await db.start_pending_transfer(user["id"], line_user_id, "ref", int(product["id"]), data)
+        return [flex.text_message(f"จำนวนโอน {qty}\nพิมพ์ เลขที่เอกสาร (จำเป็น) เช่น  TF-001\nใส่หมายเหตุต่อท้ายได้\n\n"
+                                  "พิมพ์ ยกเลิก เพื่อยกเลิก")]
+    if step == "ref":
+        toks = cleaned.split(" ")
+        ref_no, err = validate_ref_no(toks[0] if toks else "")
+        if err or not ref_no:
+            return [flex.text_message("⚠️ " + (err or "กรุณาระบุเลขที่เอกสาร") + " หรือพิมพ์ ยกเลิก")]
+        data["ref_no"] = ref_no
+        data["note"] = " ".join(toks[1:]).strip()[:500] or None
+        return await _xfer_confirm_card(product, data, user, line_user_id, s)
+    await db.clear_pending_transfer(user["id"], line_user_id)
+    return [flex.text_message(TRANSFER_INVALID_MSG)]
+
+
+async def handle_transfer_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
+                                   line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    secret = s.action_signing_secret
+    uid = _menu_int(params, "u")
+    exp = _menu_int(params, "e")
+    sig = (params.get("s") or [""])[0]
+    if uid is None or exp is None or not line_user_id:
+        return [flex.text_message(TRANSFER_INVALID_MSG)]
+    pid = _menu_int(params, "p") or 0
+    wid = _menu_int(params, "w") or 0
+    lid = _menu_int(params, "l") or 0
+    if not hmac.compare_digest(sig, _xfer_sig(secret, act, uid, exp, pid if act in ("xfb", "xfs", "xfd") else 0,
+                                             wid if act in ("xfs", "xfd") else 0,
+                                             lid if act in ("xfo", "xfc") else 0)):
+        return [flex.text_message(TRANSFER_INVALID_MSG)]
+    if uid != user["id"]:
+        return [flex.text_message("ปุ่มนี้ไม่ใช่ของคุณ")]
+    if exp < int(time.time()):
+        return [flex.text_message(TRANSFER_EXPIRED_MSG)]
+
+    if act == "xfx":
+        await db.clear_pending_transfer(user["id"], line_user_id)
+        return [flex.text_message("❌ ยกเลิกการโอนย้ายแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+
+    if act in ("xfc", "xfo"):
+        row = await db.get_transfer_confirm(lid)
+        if not row or row["user_id"] != user["id"]:
+            return [flex.text_message("รายการยืนยันนี้ไม่ใช่ของคุณ" if row else TRANSFER_INVALID_MSG)]
+        if act == "xfc":
+            if row["response_type"] == "xfer_confirm":
+                await db.mark_transfer_confirm(lid, "xfer_cancelled")
+            return [flex.text_message("❌ ยกเลิกการโอนย้ายแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
+        if not row["fresh"]:
+            return [flex.text_message(TRANSFER_EXPIRED_MSG)]
+        if row["response_type"] == "xfer_cancelled":
+            return [flex.text_message("รายการโอนย้ายนี้ถูกยกเลิกแล้ว")]
+        data = row["data"]
+        # live permission re-check at confirmation time
+        if user["role"] not in ("admin", "warehouse"):
+            return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
+        result = await db.transfer_stock(int(user["id"]), data.get("sku", ""), data.get("src", ""),
+                                         data.get("dst", ""), int(data.get("qty") or 0), data.get("ref_no", ""),
+                                         data.get("note"), data.get("key"), source="line")
+        if result.get("success"):
+            await db.mark_transfer_confirm(lid, "xfer_done")
+        await _log(f"[postback] transfer confirm {data.get('sku')} {data.get('src')}->{data.get('dst')}", user,
+                   line_user_id, result.get("product_id"), "transfer_success" if result.get("success") else "transfer_failed")
+        msgs = [flex.transfer_result_card(result)]
+        if result.get("success") and not result.get("already_done"):
+            msgs = _append_low_stock(msgs, await low_stock_after_change(result.get("product_id"), None))
+        elif result.get("success"):
+            msgs = _append_low_stock(msgs, await low_stock_after_change(result.get("product_id"), None, push=False))
+        return msgs
+
+    if user["role"] not in ("admin", "warehouse"):
+        return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
+    product = await _xfer_product(pid)
+    if not product:
+        return [flex.text_message("ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")]
+    if act == "xfb":
+        return await _xfer_src_picker(product, user, line_user_id, s)
+    whs = await db.list_warehouses_admin(include_inactive=False)
+    wh = next((w for w in whs if int(w["id"]) == wid), None)
+    if not wh:
+        return [flex.text_message("ไม่พบคลังนี้ หรือคลังถูกปิดใช้งาน")]
+    if act == "xfs":
+        stock = await db.get_stock_by_warehouse(pid)
+        if not any(w["code"] == wh["code"] for w in await _transfer_sources(user, stock)):
+            return [flex.text_message(f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{wh['name']} ({wh['code']})")]
+        return await _xfer_dst_picker(product, wh, user, line_user_id, s)
+    if act == "xfd":
+        pending = await db.get_pending_transfer(line_user_id, user["id"])
+        if not pending or pending["step"] != "dst" or int(pending.get("product_id") or 0) != pid:
+            return [flex.text_message("รายการโอนย้ายนี้หมดอายุหรือถูกยกเลิกแล้ว กรุณาเริ่มใหม่อีกครั้ง")]
+        src_code = pending["data"].get("src")
+        if wh["code"] == src_code:
+            return [flex.text_message("คลังปลายทางต้องไม่ใช่คลังเดียวกับคลังต้นทาง")]
+        await db.start_pending_transfer(user["id"], line_user_id, "qty", pid, {"src": src_code, "dst": wh["code"]})
+        src = await db.resolve_warehouse_any(src_code or "")
+        stock = await db.get_stock_by_warehouse(pid)
+        srow = next((r for r in stock if r["code"] == src_code), None)
+        return [flex.text_message(
+            f"🔄 โอนย้าย {product['sku']} จาก {(src or {}).get('name') or src_code} ไป {wh['name']}\n"
+            f"ต้นทางพร้อมขาย: {_fmt_menu_qty(srow['available_qty'] if srow else 0)} {product.get('unit') or 'ชิ้น'}\n\n"
+            "พิมพ์ จำนวนที่ต้องการโอน เช่น  5\n(พิมพ์จำนวนและเลขที่เอกสารพร้อมกันได้ เช่น  5 TF-001)\n\n"
+            "พิมพ์ ยกเลิก เพื่อยกเลิก")]
+    return [flex.text_message(TRANSFER_INVALID_MSG)]
+
+
+async def low_stock_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
+    items = await db.list_low_stock(limit=100)
+    if not items:
+        return [flex.low_stock_carousel([])]
+    msgs = [flex.text_message(f"⚠️ พบสินค้าใกล้หมด {len(items)} รายการ (พร้อมขายรวมทุกคลัง ≤ จุดแจ้งเตือนสต็อกต่ำ)"
+                              + (" · แสดง 12 รายการแรก" if len(items) > 12 else ""))]
+    msgs.append(flex.low_stock_carousel(items, total=len(items)))
+    return msgs
+
+
+# ------------------------------------------------------------------ UO-16 request models
+class AdminWarehouseRequest(BaseModel):
+    name: str | None = Field(default=None, max_length=300)
+    location: str | None = Field(default=None, max_length=1000)
+    is_active: Any = None
+    code: str | None = Field(default=None, max_length=64)
+
+
+class AdminTransferRequest(BaseModel):
+    sku: str = Field(default="", max_length=128)
+    from_warehouse_code: str = Field(default="", max_length=64)
+    to_warehouse_code: str = Field(default="", max_length=64)
+    qty: Any = None
+    ref_no: str | None = Field(default=None, max_length=128)
+    note: str | None = Field(default=None, max_length=1000)
+    idempotency_key: str | None = Field(default=None, max_length=200)
+
+
+def _warehouse_admin_item(w: dict[str, Any] | None) -> dict[str, Any]:
+    w = w or {}
+    return {"id": w.get("id"), "code": w.get("code"), "name": w.get("name"), "location": w.get("location"),
+            "is_active": bool(w.get("is_active"))}
+
+
+_BKK = None
+
+
+def _parse_audit_date(v: str | None, end: bool) -> Any:
+    """YYYY-MM-DD is interpreted as a Bangkok (UTC+7) calendar day; ISO datetimes are accepted too.
+    end=True returns the exclusive upper bound (start of next day for date-only input)."""
+    from datetime import datetime, timedelta, timezone
+
+    bkk = timezone(timedelta(hours=7))
+    t = (v or "").strip()
+    if not t:
+        return None
+    try:
+        if re.fullmatch(r"\d{4}-\d{2}-\d{2}", t):
+            d = datetime.strptime(t, "%Y-%m-%d").replace(tzinfo=bkk)
+            return d + timedelta(days=1) if end else d
+        d = datetime.fromisoformat(t.replace("Z", "+00:00"))
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=bkk)
+        return d
+    except ValueError:
+        raise _admin_error(400, "รูปแบบวันที่ไม่ถูกต้อง (ใช้ YYYY-MM-DD)") from None
+
+
+AUDIT_ACTION_LABELS = {
+    "IN": "📥 รับเข้า",
+    "OUT": "✂️ ตัดสต็อก",
+    "ADJUST": "🧮 ปรับยอด",
+    "TRANSFER": "🔄 โอนย้ายระหว่างคลัง",
+    "RESERVE": "📌 จอง",
+    "RELEASE": "↩️ คืนการจอง",
+    "PRODUCT_EDIT": "✏️ แก้ไขสินค้า",
+    "PRODUCT_CREATE": "🆕 สร้างสินค้า",
+    "PRODUCT_DELETE": "🗑️ ลบสินค้าถาวร",
+    "SKU_RELEASE": "🔓 ปลดรหัส SKU",
+    "PHOTO_ADD": "🖼️ เพิ่มรูปสินค้า",
+    "PHOTO_DELETE": "🗑️ ลบรูปสินค้า",
+    "WAREHOUSE_EDIT": "🏬 แก้ไขคลัง",
+    "PERMISSION_CHANGE": "🔐 เปลี่ยนสิทธิ์ผู้ใช้",
+    "LOW_STOCK_ALERT": "⚠️ แจ้งเตือนสินค้าใกล้หมด",
+}
+
+_FIELD_TH = {"sku": "รหัส SKU", "name": "ชื่อ", "barcode": "บาร์โค้ด", "brand": "แบรนด์", "unit": "หน่วย",
+             "sale_price": "ราคา", "min_stock_level": "สต็อกต่ำ", "is_active": "สถานะใช้งาน",
+             "search_keywords": "คำค้นหา", "category": "หมวดหมู่", "location": "ที่ตั้ง/คำอธิบาย"}
+_SECRET_RE = re.compile(r"(password|passwd|token|secret|authorization|cookie|hash)", re.IGNORECASE)
+
+
+def _audit_val(v: Any) -> str:
+    if v is None or v == "":
+        return "-"
+    if isinstance(v, bool):
+        return "เปิดใช้งาน" if v else "ปิดใช้งาน"
+    t = " ".join(str(v).split())
+    return t if len(t) <= 80 else t[:79] + "…"
+
+
+def _diff_text(changes: dict[str, Any]) -> str:
+    parts = []
+    for k, pair in list(changes.items())[:12]:
+        if _SECRET_RE.search(str(k)):
+            continue
+        if isinstance(pair, (list, tuple)) and len(pair) == 2:
+            parts.append(f"{_FIELD_TH.get(k, k)}: {_audit_val(pair[0])} → {_audit_val(pair[1])}")
+    return " · ".join(parts)
+
+
+def _bkk_iso(dt: Any) -> str | None:
+    from datetime import timedelta, timezone
+
+    if dt is None or not hasattr(dt, "astimezone"):
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone(timedelta(hours=7))).isoformat()
+
+
+def _bkk_display(dt: Any) -> str:
+    from datetime import timedelta, timezone
+
+    if dt is None or not hasattr(dt, "astimezone"):
+        return "-"
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone(timedelta(hours=7))).strftime("%d/%m/%Y %H:%M:%S")
+
+
+def _safe_json(text: Any) -> dict[str, Any] | None:
+    try:
+        d = json.loads(text or "")
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
+    movements = await db.audit_movements(df, dt)
+    logs = await db.audit_logs(df, dt)
+    users = await db.users_brief()
+    out: list[dict[str, Any]] = []
+
+    # ---- stock movements (pair TRANSFER out/in rows sharing product + ref_no)
+    used: set[int] = set()
+    transfers_in: dict[tuple[Any, Any], list[dict[str, Any]]] = {}
+    for m in movements:
+        if m["movement_type"] == "TRANSFER" and int(m["qty_change"]) > 0:
+            transfers_in.setdefault((m["product_id"], m["ref_no"]), []).append(m)
+    for m in movements:
+        mid = int(m["id"])
+        if mid in used:
+            continue
+        base = {
+            "source": "stock_movements", "id": f"m{mid}", "_sort": (m["created_at"], 0, mid),
+            "created_at": _bkk_iso(m["created_at"]), "created_at_display": _bkk_display(m["created_at"]),
+            "actor_username": m["username"], "actor_name": m["full_name"],
+            "sku": m["sku"], "product_name": m["product_name"], "ref_no": m["ref_no"],
+        }
+        mt = m["movement_type"]
+        change = int(m["qty_change"])
+        wh = f"{m['warehouse_name']} ({m['warehouse_code']})"
+        if mt == "TRANSFER" and change < 0:
+            cands = [x for x in transfers_in.get((m["product_id"], m["ref_no"]), [])
+                     if int(x["created_by"]) == int(m["created_by"])
+                     and int(x["qty_change"]) == -change]
+            pair = min(cands, key=lambda x: abs(int(x["id"]) - mid)) if cands else None
+            used.add(mid)
+            qty = -change
+            if pair:
+                used.add(int(pair["id"]))
+                dest = f"{pair['warehouse_name']} ({pair['warehouse_code']})"
+            else:
+                dest = "?"
+            details = f"{wh} → {dest} · จำนวน {qty} {m['unit'] or ''}".strip()
+            if m["ref_no"]:
+                details += f" · เอกสาร {m['ref_no']}"
+            note = str(m["note"] or "")
+            note = re.sub(r"^\[โอนย้ายออก [^\]]*\]\s*", "", note)
+            if note:
+                details += f" · 📝 {note[:120]}"
+            out.append(dict(base, action="TRANSFER", group="STOCK", target=m["sku"], details=details,
+                            qty_change=-qty))
+            continue
+        if mt == "TRANSFER":
+            if mid in used:
+                continue
+            # the matching OUT side (processed later in this loop) will emit the paired row
+            if any(int(x["qty_change"]) == -change and x["product_id"] == m["product_id"]
+                   and int(x["created_by"]) == int(m["created_by"]) and int(x["id"]) not in used
+                   for x in movements if x["movement_type"] == "TRANSFER"):
+                continue
+            used.add(mid)
+            details = f"? → {wh} · จำนวน {change} {m['unit'] or ''}".strip()
+            out.append(dict(base, action="TRANSFER", group="STOCK", target=m["sku"], details=details,
+                            qty_change=change))
+            continue
+        used.add(mid)
+        sign = f"+{change}" if change > 0 else str(change)
+        details = f"{wh} · {sign} {m['unit'] or ''}".strip()
+        if m["ref_no"]:
+            details += f" · เอกสาร {m['ref_no']}"
+        if m["note"]:
+            details += f" · 📝 {str(m['note'])[:120]}"
+        out.append(dict(base, action=mt, group="STOCK", target=m["sku"], details=details, qty_change=change))
+
+    # ---- chatbot_logs audit rows
+    for l in logs:
+        rt = l["response_type"]
+        raw = str(l["raw_query"] or "")
+        data = _safe_json(raw) if raw.startswith("{") else None
+        sku = l["sku"]
+        action = None
+        target = sku or "-"
+        details = ""
+        actor_username, actor_name = l["username"], l["full_name"]
+        if rt in ("prod_edited", db.AUDIT_PRODUCT_EVENT):
+            action = "PRODUCT_EDIT"
+            if data:
+                sku = data.get("sku") or sku
+                target = sku or target
+                details = _diff_text(data.get("changes") or {}) or "บันทึกการแก้ไข"
+                if data.get("source"):
+                    details += " · ผ่าน " + ("เว็บ" if data["source"] == "web" else "LINE")
+            else:
+                m = re.match(r"^\[edit\] (\S+) by (\S+)", raw)
+                field = m.group(1) if m else ""
+                label = {"price": "ราคา", "keywords": "คำค้นหา", "min": "สต็อกต่ำ", "active": "สถานะใช้งาน"}.get(
+                    field, _FIELD_TH.get(field, field))
+                details = f"แก้ไข{label}" if label else "แก้ไขสินค้า"
+                details += " · ผ่าน LINE"
+        elif rt == "prod_created":
+            action = "PRODUCT_CREATE"
+            details = "สร้างสินค้าใหม่"
+        elif rt == "product_deleted":
+            action = "PRODUCT_DELETE"
+            m = re.search(r"delete product (\S+)", raw)
+            sku = m.group(1) if m else sku
+            target = sku or "-"
+            details = f"ลบสินค้า {sku or ''} ถาวร (ไม่มีสต็อกและไม่มีประวัติ)".strip()
+        elif rt == "prod_sku_released":
+            action = "SKU_RELEASE"
+            m = re.search(r"archive-release (\S+) -> (\S+)", raw)
+            if m:
+                sku = m.group(1)
+                details = f"รหัส SKU: {m.group(1)} → {m.group(2)} · ปิดใช้งานสินค้าเดิมและเก็บประวัติไว้"
+            else:
+                details = "ปลดรหัส SKU และปิดใช้งาน"
+            target = sku or "-"
+        elif rt in ("photo_uploaded", db.AUDIT_PHOTO_ADD_EVENT):
+            action = "PHOTO_ADD"
+            details = "เพิ่มรูปสินค้า" + (" · ผ่าน LINE" if rt == "photo_uploaded" else " · ผ่านเว็บ")
+        elif rt in ("photo_deleted", db.AUDIT_PHOTO_DEL_EVENT):
+            action = "PHOTO_DELETE"
+            details = "ลบรูปสินค้า"
+        elif rt == db.AUDIT_WAREHOUSE_EVENT:
+            action = "WAREHOUSE_EDIT"
+            d = data or {}
+            target = str(d.get("code") or "-")
+            sku = None
+            details = _diff_text(d.get("changes") or {}) or "แก้ไขคลัง"
+        elif rt == db.PRODUCT_PERM_EVENT:
+            action = "PERMISSION_CHANGE"
+            d = data or {}
+            tgt = users.get(int(d.get("target_user_id") or 0)) if str(d.get("target_user_id") or "").isdigit() else None
+            target = (tgt["username"] if tgt else f"user#{d.get('target_user_id')}")
+            sku = None
+            yn = lambda b: "ได้" if b else "ไม่ได้"  # noqa: E731
+            details = (f"แก้ไขสินค้า/รูป: {yn(d.get('can_edit_products'))} · "
+                       f"ลบ/ปลดรหัสสินค้า: {yn(d.get('can_delete_products'))}")
+            if tgt:
+                details = f"ผู้ใช้ {tgt['username']} ({tgt['full_name']}) · " + details
+        elif rt == db.LOW_STOCK_ALERT_EVENT:
+            action = "LOW_STOCK_ALERT"
+            d = data or {}
+            details = (f"ส่งแจ้งเตือน LINE: พร้อมขายรวม {d.get('total_available', '-')} "
+                       f"≤ จุดแจ้งเตือน {d.get('min_stock_level', '-')}")
+            actor_username, actor_name = "ระบบ", "ระบบ"
+        if not action:
+            continue
+        details = _SECRET_RE.sub("[ซ่อน]", details) if _SECRET_RE.search(details) else details
+        lid = int(l["id"])
+        out.append({
+            "source": "chatbot_logs", "id": f"l{lid}", "_sort": (l["created_at"], 1, lid),
+            "created_at": _bkk_iso(l["created_at"]), "created_at_display": _bkk_display(l["created_at"]),
+            "actor_username": actor_username, "actor_name": actor_name,
+            "sku": sku, "product_name": l["product_name"] if sku else None, "ref_no": None,
+            "action": action, "group": "AUDIT", "target": target, "details": details,
+        })
+
+    out.sort(key=lambda e: e["_sort"], reverse=True)
+    for e in out:
+        e.pop("_sort", None)
+        e["action_label"] = AUDIT_ACTION_LABELS.get(e["action"], e["action"])
+    return out
+
+
+async def _audit_line_edit(before: dict[str, Any], after: dict[str, Any] | None, user: dict[str, Any],
+                           line_user_id: str | None) -> None:
+    changes = db.product_audit_diff(before, after or before)
+    await db.write_audit(db.AUDIT_PRODUCT_EVENT, int(user["id"]),
+                         {"sku": (after or before).get("sku"), "old_sku": before.get("sku"),
+                          "changes": changes, "source": "line"},
+                         int(before["id"]), line_user_id)
+
+
+async def _with_low_stock(resp: JSONResponse, result: dict[str, Any], sku: str, push: bool = True,
+                          include: bool = True) -> JSONResponse:
+    """Attach lowStockAlerts to a successful web stock response (never fails the request)."""
+    if not result.get("success"):
+        return resp
+    alerts = await low_stock_after_change(None, result.get("sku") or sku, push=push)
+    if not include:
+        return resp
+    try:
+        body = json.loads(resp.body)
+        body["lowStockAlerts"] = [_alert_public(a) for a in alerts]
+        return JSONResponse(body, status_code=resp.status_code, headers={"Cache-Control": "no-store"})
+    except Exception:
+        log.exception("attach low stock alerts failed")
+        return resp

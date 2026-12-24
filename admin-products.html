@@ -38,6 +38,7 @@
     .sub { text-align: center; color: var(--muted); font-size: 14px; margin: 0 0 16px; }
     .login-btn { width: 100%; margin-top: 20px; padding: 13px; font-size: 16px; }
     .banner { background: #fef2f2; color: #991b1b; border: 1px solid #fecaca; padding: 10px 12px; border-radius: 10px; font-size: 14px; margin: 0 0 8px; }
+    .banner.warn { background: #fff7ed; color: #9a3412; border-color: #fed7aa; }
     .notice { background: #fff7ed; color: #9a3412; border: 1px solid #fed7aa; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin: 10px 0; }
     .note-ok { background: #f0fdf4; color: #166534; border: 1px solid #bbf7d0; padding: 10px 12px; border-radius: 10px; font-size: 13px; margin: 10px 0 0; }
 
@@ -176,9 +177,12 @@
         <a href="/admin/products" class="active" aria-current="page">🏷️ สินค้า &amp; รูป</a>
         <a href="/admin/stock" id="navStock" hidden>📦 สต็อก &amp; ประวัติ</a>
         <a href="/admin/users" id="navUsers" hidden>👥 ผู้ใช้</a>
+        <a href="/admin/warehouses">🏬 คลังสินค้า</a>
+        <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
       </div>
     </nav>
     <main class="page">
+      <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
       <div id="storageNotice" class="notice" hidden>
         📷 การถ่ายรูป/อัปโหลดจากมือถือยังไม่เปิดใช้งาน: ต้องเพิ่ม <b>SUPABASE_URL</b> และ <b>SUPABASE_SERVICE_ROLE_KEY</b> ในหน้า Environment ของ Render ก่อน
         · ระหว่างนี้ใช้วิธี <b>วางลิงก์รูป https://</b> ในหน้าจัดการรูปได้ทันที
@@ -442,6 +446,7 @@
         var isAdmin = state.me.role === "admin";
         if ($("navStock")) $("navStock").hidden = !isAdmin;
         if ($("navUsers")) $("navUsers").hidden = !isAdmin;
+        document.querySelectorAll('a[href="/admin/warehouses"], a[href="/admin/audit"]').forEach(function (a) { a.hidden = !isAdmin; });
       }
       function handleApiError(err, bannerId) {
         if (err.status === 401 && state.me) {
@@ -1025,6 +1030,48 @@
           showLogin(err.status === 403 ? err.message : "");
         }
       })();
+    })();
+  </script>
+<script>
+    (function () {
+      "use strict";
+      var box = document.getElementById("lowStockBanner");
+      if (!box) return;
+      var items = [];
+      var onlyLow = false;
+      function hideRows() {
+        var skus = {};
+        items.forEach(function (a) { skus[a.sku] = true; });
+        document.querySelectorAll("#prodRows tr, #prodCards > *").forEach(function (n) {
+          var t = (n.textContent || "");
+          var hit = Object.keys(skus).some(function (k) { return t.indexOf(k) !== -1; });
+          n.style.display = (onlyLow && !hit) ? "none" : "";
+        });
+      }
+      async function load() {
+        try {
+          var res = await fetch("/api/admin/alerts/low-stock", { credentials: "same-origin", cache: "no-store",
+            headers: { "X-Requested-With": "stockbot-admin" } });
+          if (!res.ok) { box.hidden = true; return; }
+          var data = await res.json();
+          items = data.items || [];
+          if (!items.length) { box.hidden = true; onlyLow = false; return; }
+          var names = items.slice(0, 5).map(function (a) {
+            return a.sku + " (" + a.total_available + "/" + a.min_stock_level + ")";
+          }).join(", ");
+          box.textContent = "⚠️ สินค้าใกล้หมด " + items.length + " รายการ: " + names +
+            (items.length > 5 ? " …" : "") + (onlyLow ? "  · กดเพื่อแสดงทั้งหมด" : "  · กดเพื่อแสดงเฉพาะสินค้าใกล้หมด");
+          box.hidden = false;
+          hideRows();
+        } catch (e) { box.hidden = true; }
+      }
+      box.addEventListener("click", function () { onlyLow = !onlyLow; load(); });
+      var timer = null;
+      new MutationObserver(function () {
+        clearTimeout(timer);
+        timer = setTimeout(load, 400);
+      }).observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ["hidden"] });
+      setTimeout(load, 800);
     })();
   </script>
 </body>

@@ -33,6 +33,8 @@ class Command:
     error: str | None = None
     note: str | None = None
     fields: tuple[tuple[str, str], ...] = ()
+    to_warehouse_code: str = ""
+    dest_warehouse_code: str = ""
 
 
 def normalize_warehouse(token: str) -> str | None:
@@ -128,6 +130,13 @@ def parse_message(text: str | None) -> Command:
         return Command("logout")
     if low in LOGIN_WORDS:
         return Command("login")
+
+    # UO-16: transfer / low-stock commands are checked before search.
+    if low in LOW_STOCK_WORDS:
+        return Command("low_stock")
+    rest = _starts_with_prefix(cleaned, TRANSFER_PREFIXES)
+    if rest is not None:
+        return parse_transfer(rest)
 
     # Product master commands must be checked BEFORE receive ("เพิ่มสินค้า"/"เพิ่มรูป" start with "เพิ่ม").
     if low in PHOTO_DONE_WORDS:
@@ -398,3 +407,70 @@ def parse_edit_product(rest: str) -> Command:
     sku = tokens[0]
     extra = tokens[1].strip() if len(tokens) > 1 else ""
     return Command("edit_product", sku=sku, query=extra)
+
+
+# ------------------------------------------------------------------ UO-16: transfer / low stock
+LOW_STOCK_WORDS = {"ของใกล้หมด", "สินค้าใกล้หมด", "แจ้งเตือนสต็อก", "สต็อกใกล้หมด", "ของใกล้จะหมด", "lowstock", "low stock"}
+TRANSFER_PREFIXES = ("โอนย้ายสินค้า", "โอนย้าย", "โอนคลัง", "โอนสินค้า", "transfer", "โอน")
+TRANSFER_USAGE = ("รูปแบบไม่ถูกต้อง พิมพ์เช่น:\n"
+                  "โอน SKU-101 จาก คลัง1 ไป คลัง2 5 TF-001\n"
+                  "หรือ  โอน SKU-101 5 จาก คลัง1 ไป คลัง2 TF-001\n"
+                  "หรือพิมพ์  โอนย้าย  เพื่อให้ระบบถามทีละขั้น")
+
+
+def parse_transfer(rest: str) -> Command:
+    tokens = _split_warehouse_tokens(rest.split())
+    if not tokens:
+        return Command("transfer_start")
+    sku = tokens[0]
+    if normalize_warehouse(sku) or sku in ("จาก", "ไป"):
+        return Command("transfer", error="กรุณาระบุรหัสสินค้า (SKU) ต่อจากคำว่า โอน\n" + TRANSFER_USAGE)
+    body = tokens[1:]
+    if not body:
+        return Command("transfer_start", sku=sku)
+    if "จาก" not in body or "ไป" not in body:
+        return Command("transfer", sku=sku, error=TRANSFER_USAGE)
+    i_from = body.index("จาก")
+    i_to = body.index("ไป")
+    if i_to < i_from or i_from + 1 >= len(body) or i_to + 1 >= len(body):
+        return Command("transfer", sku=sku, error=TRANSFER_USAGE)
+    src_tok = body[i_from + 1]
+    dst_tok = body[i_to + 1]
+    src = normalize_warehouse(src_tok) or src_tok
+    dst = normalize_warehouse(dst_tok) or dst_tok
+    before = body[:i_from]
+    between = body[i_from + 2:i_to]
+    after = body[i_to + 2:]
+    if between:
+        return Command("transfer", sku=sku, error=TRANSFER_USAGE)
+    qty_tok = None
+    tail: list[str] = []
+    if before:
+        # โอน SKU <qty> จาก A ไป B <ref>
+        qty_tok = before[0]
+        if len(before) > 1:
+            return Command("transfer", sku=sku, error=TRANSFER_USAGE)
+        tail = after
+    else:
+        # โอน SKU จาก A ไป B <qty> <ref>
+        if not after:
+            return Command("transfer", sku=sku, error="ไม่พบจำนวนที่ต้องการโอน\n" + TRANSFER_USAGE)
+        qty_tok = after[0]
+        tail = after[1:]
+    qty_tok = qty_tok.replace(",", "")
+    if not _PLAIN_INT_RE.match(qty_tok):
+        return Command("transfer", sku=sku, error="จำนวนโอนย้ายต้องเป็นตัวเลข\n" + TRANSFER_USAGE)
+    qty = int(qty_tok)
+    if qty <= 0:
+        return Command("transfer", sku=sku, error="จำนวนโอนย้ายต้องมากกว่า 0")
+    if qty > 1_000_000:
+        return Command("transfer", sku=sku, error="จำนวนมากเกินไป")
+    if not tail:
+        return Command("transfer", sku=sku, error="กรุณาระบุเลขที่เอกสาร (บังคับ) พิมพ์เช่น: โอน SKU-101 จาก คลัง1 ไป คลัง2 5 TF-001")
+    ref_no, err = validate_ref_no(tail[0])
+    if err:
+        return Command("transfer", sku=sku, error=err)
+    note = " ".join(tail[1:]).strip() or None
+    if note and len(note) > NOTE_MAX:
+        return Command("transfer", sku=sku, error=f"หมายเหตุยาวเกิน {NOTE_MAX} ตัวอักษร")
+    return Command("transfer", sku=sku, warehouse_code=src, dest_warehouse_code=dst, qty=qty, ref_no=ref_no, note=note)

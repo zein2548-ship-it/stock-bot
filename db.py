@@ -1,5 +1,6 @@
 """Database access layer (psycopg v3 async pool) for PostgreSQL / Supabase."""
 from __future__ import annotations
+from decimal import Decimal
 
 import logging
 from typing import Any
@@ -1754,3 +1755,669 @@ async def clear_pending_edit(user_id: int, line_user_id: str) -> None:
         """,
         (user_id, line_user_id),
     )
+
+
+# ================================================================== UO-16: audit log, warehouse edit, transfer, low-stock
+AUDIT_WAREHOUSE_EVENT = "audit_wh_update"
+AUDIT_PRODUCT_EVENT = "audit_product_update"
+AUDIT_PHOTO_ADD_EVENT = "audit_photo_add"
+AUDIT_PHOTO_DEL_EVENT = "audit_photo_del"
+LOW_STOCK_ALERT_EVENT = "low_stock_alert"
+LOW_STOCK_CLEAR_EVENT = "low_stock_clear"
+
+
+async def write_audit(response_type: str, actor_user_id: int | None, payload: dict[str, Any],
+                      product_id: int | None = None, line_user_id: str | None = None) -> None:
+    """Structured audit row in chatbot_logs (JSON in raw_query). Never raises."""
+    import json
+
+    try:
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        await execute(
+            """
+            INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+            VALUES (%s, %s, %s, %s, %s)
+            """,
+            (actor_user_id, line_user_id, text[:8000], product_id, response_type[:32]),
+        )
+    except Exception:
+        log.exception("failed to write audit log")
+
+
+def product_audit_snapshot(p: dict[str, Any] | None) -> dict[str, Any]:
+    if not p:
+        return {}
+    out: dict[str, Any] = {}
+    for k in ("sku", "name", "barcode", "brand", "unit", "sale_price", "min_stock_level", "is_active",
+              "search_keywords", "category_id"):
+        v = p.get(k)
+        if isinstance(v, Decimal_):
+            v = float(v)
+        out[k] = v
+    if p.get("category_name") is not None:
+        out["category"] = p.get("category_name")
+    return out
+
+
+Decimal_ = Decimal
+
+
+def product_audit_diff(before: dict[str, Any] | None, after: dict[str, Any] | None) -> dict[str, list[Any]]:
+    b, a = product_audit_snapshot(before), product_audit_snapshot(after)
+    diff: dict[str, list[Any]] = {}
+    for k in a:
+        if k == "category_id":
+            continue
+        ov, nv = b.get(k), a.get(k)
+        if k == "sale_price":
+            try:
+                if ov is not None and nv is not None and float(ov) == float(nv):
+                    continue
+            except (TypeError, ValueError):
+                pass
+        if ov != nv:
+            diff[k] = [ov, nv]
+    if b.get("category_id") != a.get("category_id") and "category" not in diff:
+        diff["category"] = [b.get("category") or b.get("category_id"), a.get("category") or a.get("category_id")]
+    return diff
+
+
+# ------------------------------------------------------------------ warehouses (edit)
+async def list_warehouses_admin(include_inactive: bool = True) -> list[dict[str, Any]]:
+    sql = "SELECT id, code, name, location, is_active, created_at FROM warehouses"
+    if not include_inactive:
+        sql += " WHERE is_active"
+    return await fetch_all(sql + " ORDER BY code")
+
+
+async def get_warehouse_admin(warehouse_id: int) -> dict[str, Any] | None:
+    return await fetch_one(
+        "SELECT id, code, name, location, is_active, created_at FROM warehouses WHERE id = %s", (warehouse_id,))
+
+
+async def resolve_warehouse_any(token: str) -> dict[str, Any] | None:
+    """Active warehouse by code, or by exact display name (so renamed warehouses can be typed in LINE)."""
+    t = (token or "").strip()
+    if not t:
+        return None
+    row = await fetch_one(
+        "SELECT id, code, name FROM warehouses WHERE upper(code) = upper(%s) AND is_active", (t,))
+    if row:
+        return row
+    rows = await fetch_all(
+        "SELECT id, code, name FROM warehouses WHERE lower(trim(name)) = lower(%s) AND is_active ORDER BY id LIMIT 2",
+        (t,))
+    return rows[0] if len(rows) == 1 else None
+
+
+async def update_warehouse(warehouse_id: int, actor_user_id: int, *, name: str | None = None,
+                           location: str | None = None, set_location: bool = False,
+                           is_active: bool | None = None, source: str = "web") -> dict[str, Any]:
+    """Rename / edit a warehouse. The code is never changed. Logs old -> new values.
+
+    Returns {"status": "updated"|"unchanged"|"not_found", "warehouse": {...}, "changes": {...}}.
+    """
+    import json
+
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute(
+                "SELECT id, code, name, location, is_active FROM warehouses WHERE id = %s FOR UPDATE", (warehouse_id,))
+            old = await cur.fetchone()
+            if not old:
+                return {"status": "not_found"}
+            new_name = old["name"] if name is None else name.strip()
+            new_loc = (location.strip() or None) if set_location and location is not None else (
+                None if set_location else old["location"])
+            new_active = old["is_active"] if is_active is None else bool(is_active)
+            changes: dict[str, list[Any]] = {}
+            if new_name != old["name"]:
+                changes["name"] = [old["name"], new_name]
+            if (new_loc or None) != (old["location"] or None):
+                changes["location"] = [old["location"], new_loc]
+            if bool(new_active) != bool(old["is_active"]):
+                changes["is_active"] = [bool(old["is_active"]), bool(new_active)]
+            if changes:
+                await conn.execute(
+                    "UPDATE warehouses SET name = %s, location = %s, is_active = %s WHERE id = %s",
+                    (new_name, new_loc, new_active, warehouse_id),
+                )
+                payload = {"warehouse_id": int(warehouse_id), "code": old["code"], "changes": changes,
+                           "source": source}
+                await conn.execute(
+                    "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                    (actor_user_id, json.dumps(payload, ensure_ascii=False, default=str), AUDIT_WAREHOUSE_EVENT),
+                )
+    wh = await get_warehouse_admin(warehouse_id)
+    return {"status": "updated" if changes else "unchanged", "warehouse": wh, "changes": changes}
+
+
+# ------------------------------------------------------------------ transfer between warehouses
+TRANSFER_ROLES = ("admin", "warehouse")
+
+
+def _transfer_fail(message: str, **extra: Any) -> dict[str, Any]:
+    base = {"success": False, "message": message, "already_done": False}
+    base.update(extra)
+    return base
+
+
+async def _transfer_permission(conn: Any, user_id: int, src_id: int, dst_id: int,
+                               src_label: str) -> str | None:
+    cur = await conn.execute("SELECT role FROM users WHERE id = %s AND is_active = TRUE", (user_id,))
+    u = await cur.fetchone()
+    if not u:
+        return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
+    if u["role"] not in TRANSFER_ROLES:
+        return "บัญชีนี้ไม่มีสิทธิ์โอนย้ายสินค้าระหว่างคลัง (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
+    if u["role"] != "admin":
+        cur = await conn.execute(
+            "SELECT warehouse_id, can_deduct, can_receive, can_transfer FROM user_warehouses "
+            "WHERE user_id = %s AND warehouse_id IN (%s, %s)",
+            (user_id, src_id, dst_id),
+        )
+        rows = {int(r["warehouse_id"]): r for r in await cur.fetchall()}
+        src = rows.get(int(src_id))
+        # Source: must be an assigned warehouse where the user may move stock out (can_deduct),
+        # or explicitly granted can_transfer.
+        if not src or not (src["can_deduct"] or src["can_transfer"]):
+            return f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{src_label}"
+    return None
+
+
+async def transfer_permission_error(user_id: int, src_code: str, dst_code: str | None = None) -> str | None:
+    """Live permission check used by LINE before showing the confirmation card."""
+    async with _get_pool().connection() as conn:
+        cur = await conn.execute("SELECT id, name, code FROM warehouses WHERE upper(code) = upper(%s)", (src_code,))
+        src = await cur.fetchone()
+        if not src:
+            return f"ไม่พบคลัง {src_code}"
+        dst_id = src["id"]
+        if dst_code:
+            cur = await conn.execute("SELECT id FROM warehouses WHERE upper(code) = upper(%s)", (dst_code,))
+            d = await cur.fetchone()
+            if d:
+                dst_id = d["id"]
+        return await _transfer_permission(conn, user_id, int(src["id"]), int(dst_id),
+                                          f"{src['name']} ({src['code']})")
+
+
+async def _transfer_prev(conn: Any, key: str) -> dict[str, Any] | None:
+    cur = await conn.execute(
+        """
+        SELECT m.id, m.movement_type, m.qty_change, m.ref_no, m.product_id, p.sku, p.unit,
+               m.warehouse_id, w.code AS warehouse_code
+        FROM stock_movements m JOIN products p ON p.id = m.product_id JOIN warehouses w ON w.id = m.warehouse_id
+        WHERE m.idempotency_key = %s
+        """,
+        (key,),
+    )
+    return await cur.fetchone()
+
+
+async def _transfer_done_result(conn_or_none: Any, prev: dict[str, Any], key: str) -> dict[str, Any]:
+    if prev["movement_type"] != "TRANSFER":
+        return _transfer_fail("รหัสกันทำซ้ำนี้ถูกใช้กับรายการประเภทอื่นแล้ว")
+    rows = await fetch_all(
+        """
+        SELECT m.qty_change, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand
+        FROM stock_movements m JOIN warehouses w ON w.id = m.warehouse_id
+        LEFT JOIN inventory i ON i.product_id = m.product_id AND i.warehouse_id = m.warehouse_id
+        WHERE m.idempotency_key IN (%s, %s)
+        """,
+        (key, key + ":in"),
+    )
+    out = next((r for r in rows if int(r["qty_change"]) < 0), None)
+    inn = next((r for r in rows if int(r["qty_change"]) > 0), None)
+    return {
+        "success": True, "already_done": True,
+        "message": "รายการโอนย้ายนี้ถูกบันทึกไปแล้วก่อนหน้านี้ (ไม่บันทึกซ้ำ)",
+        "sku": prev["sku"], "ref_no": prev["ref_no"], "qty": abs(int(prev["qty_change"])),
+        "from_code": out["code"] if out else None, "from_name": out["name"] if out else None,
+        "to_code": inn["code"] if inn else None, "to_name": inn["name"] if inn else None,
+        "from_after": int(out["on_hand"]) if out else None, "to_after": int(inn["on_hand"]) if inn else None,
+        "product_id": int(prev["product_id"]),
+    }
+
+
+async def transfer_stock(
+    user_id: int,
+    sku: str,
+    from_code: str,
+    to_code: str,
+    qty: int,
+    ref_no: str,
+    note: str | None = None,
+    idempotency_key: str | None = None,
+    source: str = "web",
+) -> dict[str, Any]:
+    """Atomically move qty of a product from one warehouse to another.
+
+    Stored as a pair of stock_movements rows with movement_type 'TRANSFER' (allowed by the existing
+    CHECK constraint): -qty at the source warehouse and +qty at the destination, sharing ref_no.
+    """
+    import json
+    from psycopg.errors import UniqueViolation
+
+    try:
+        qty = int(qty)
+    except (TypeError, ValueError):
+        return _transfer_fail("จำนวนโอนย้ายต้องเป็นจำนวนเต็ม")
+    if qty <= 0:
+        return _transfer_fail("จำนวนโอนย้ายต้องมากกว่า 0")
+    if qty > MAX_STOCK_QTY:
+        return _transfer_fail("จำนวนมากเกินไป")
+    ref_no = (ref_no or "").strip()
+    if not ref_no:
+        return _transfer_fail("กรุณาระบุเลขที่เอกสาร (ref_no) สำหรับการโอนย้าย")
+    if len(ref_no) > 64:
+        return _transfer_fail("เลขที่เอกสารยาวเกิน 64 ตัวอักษร")
+    note = (note or "").strip()[:500] or None
+    key = _clean_idem_key(idempotency_key)
+    if key and len(key) > 120:
+        key = key[:120]
+
+    try:
+        async with _get_pool().connection() as conn:
+            async with conn.transaction():
+                cur = await conn.execute(
+                    "SELECT id, sku, name, unit, min_stock_level FROM products "
+                    "WHERE upper(sku) = upper(%s) AND is_active = TRUE", ((sku or "").strip(),))
+                product = await cur.fetchone()
+                if not product:
+                    return _transfer_fail(f"ไม่พบรหัสสินค้า {sku}")
+                whs = {}
+                for side, code in (("from", from_code), ("to", to_code)):
+                    cur = await conn.execute(
+                        "SELECT id, code, name, is_active FROM warehouses WHERE upper(code) = upper(%s)",
+                        ((code or "").strip(),))
+                    w = await cur.fetchone()
+                    if not w or not w["is_active"]:
+                        return _transfer_fail(f"ไม่พบคลัง {code} หรือคลังถูกปิดใช้งาน")
+                    whs[side] = w
+                src, dst = whs["from"], whs["to"]
+                if int(src["id"]) == int(dst["id"]):
+                    return _transfer_fail("คลังต้นทางและคลังปลายทางต้องไม่ใช่คลังเดียวกัน")
+
+                denied = await _transfer_permission(conn, user_id, int(src["id"]), int(dst["id"]),
+                                                    f"{src['name']} ({src['code']})")
+                if denied:
+                    return _transfer_fail(denied, forbidden=True)
+
+                if key:
+                    prev = await _transfer_prev(conn, key)
+                    if prev:
+                        return await _transfer_done_result(None, prev, key)
+
+                # Ensure both inventory rows exist, then lock in ascending warehouse-id order (deadlock-safe).
+                for wid in sorted([int(src["id"]), int(dst["id"])]):
+                    await conn.execute(
+                        """
+                        INSERT INTO inventory (product_id, warehouse_id, on_hand_qty, reserved_qty, incoming_qty)
+                        VALUES (%s, %s, 0, 0, 0) ON CONFLICT (product_id, warehouse_id) DO NOTHING
+                        """,
+                        (product["id"], wid),
+                    )
+                cur = await conn.execute(
+                    """
+                    SELECT warehouse_id, on_hand_qty, reserved_qty FROM inventory
+                    WHERE product_id = %s AND warehouse_id IN (%s, %s)
+                    ORDER BY warehouse_id FOR UPDATE
+                    """,
+                    (product["id"], src["id"], dst["id"]),
+                )
+                locked = {int(r["warehouse_id"]): r for r in await cur.fetchall()}
+                if key:
+                    prev = await _transfer_prev(conn, key)
+                    if prev:
+                        return await _transfer_done_result(None, prev, key)
+
+                s_row, d_row = locked[int(src["id"])], locked[int(dst["id"])]
+                s_before, s_res = int(s_row["on_hand_qty"]), int(s_row["reserved_qty"])
+                d_before, d_res = int(d_row["on_hand_qty"]), int(d_row["reserved_qty"])
+                s_avail = s_before - s_res
+                if s_avail < qty:
+                    return _transfer_fail(
+                        f"สต็อกพร้อมขายใน{src['name']} ({src['code']}) ไม่พอโอน: ต้องการ {qty} "
+                        f"แต่พร้อมขาย {s_avail} (มีจริง {s_before}, ติดจอง {s_res})",
+                        available=s_avail)
+                if d_before + qty > MAX_STOCK_QTY * 10:
+                    return _transfer_fail("ยอดคงเหลือปลายทางหลังโอนสูงเกินกว่าที่ระบบรองรับ")
+                s_after, d_after = s_before - qty, d_before + qty
+
+                await conn.execute(
+                    "UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() WHERE product_id = %s AND warehouse_id = %s",
+                    (s_after, product["id"], src["id"]))
+                await conn.execute(
+                    "UPDATE inventory SET on_hand_qty = %s, updated_at = NOW() WHERE product_id = %s AND warehouse_id = %s",
+                    (d_after, product["id"], dst["id"]))
+                route = f"{src['code']}→{dst['code']}"
+                out_note = f"[โอนย้ายออก {route}]" + (f" {note}" if note else "")
+                in_note = f"[โอนย้ายเข้า {route}]" + (f" {note}" if note else "")
+                cur = await conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                                 created_by, idempotency_key)
+                    VALUES (%s, %s, 'TRANSFER', %s, %s, %s, %s, %s) RETURNING id
+                    """,
+                    (product["id"], src["id"], -qty, ref_no, out_note, user_id, key))
+                out_id = int((await cur.fetchone())["id"])
+                cur = await conn.execute(
+                    """
+                    INSERT INTO stock_movements (product_id, warehouse_id, movement_type, qty_change, ref_no, note,
+                                                 created_by, idempotency_key)
+                    VALUES (%s, %s, 'TRANSFER', %s, %s, %s, %s, %s) RETURNING id
+                    """,
+                    (product["id"], dst["id"], qty, ref_no, in_note, user_id, (key + ":in") if key else None))
+                in_id = int((await cur.fetchone())["id"])
+                await conn.execute(
+                    "INSERT INTO chatbot_logs (user_id, raw_query, matched_product_id, response_type) "
+                    "VALUES (%s, %s, %s, 'stock_transfer')",
+                    (user_id, json.dumps({
+                        "sku": product["sku"], "from": src["code"], "to": dst["code"], "qty": qty, "ref_no": ref_no,
+                        "note": note, "from_before": s_before, "from_after": s_after, "to_before": d_before,
+                        "to_after": d_after, "source": source}, ensure_ascii=False), product["id"]),
+                )
+    except UniqueViolation:
+        if key:
+            prev = await fetch_one(
+                "SELECT m.id, m.movement_type, m.qty_change, m.ref_no, m.product_id, p.sku FROM stock_movements m "
+                "JOIN products p ON p.id = m.product_id WHERE m.idempotency_key = %s", (key,))
+            if prev:
+                return await _transfer_done_result(None, prev, key)
+        return _transfer_fail("รายการนี้กำลังถูกประมวลผล กรุณาลองใหม่อีกครั้ง")
+
+    return {
+        "success": True, "already_done": False, "message": "โอนย้ายสินค้าระหว่างคลังเรียบร้อย",
+        "sku": product["sku"], "product_id": int(product["id"]), "product_name": product["name"],
+        "unit": product["unit"], "qty": qty, "ref_no": ref_no, "note": note,
+        "from_code": src["code"], "from_name": src["name"], "to_code": dst["code"], "to_name": dst["name"],
+        "from_before": s_before, "from_after": s_after, "from_available_after": s_after - s_res,
+        "to_before": d_before, "to_after": d_after, "to_available_after": d_after - d_res,
+        "movement_out_id": out_id, "movement_in_id": in_id,
+    }
+
+
+# ------------------------------------------------------------------ low stock
+async def product_stock_totals(product_id: int) -> dict[str, Any] | None:
+    row = await fetch_one(
+        """
+        SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
+               COALESCE((SELECT SUM(i.available_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
+                         WHERE i.product_id = p.id AND w.is_active), 0) AS total_available,
+               COALESCE((SELECT SUM(i.on_hand_qty) FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id
+                         WHERE i.product_id = p.id AND w.is_active), 0) AS total_on_hand
+        FROM products p WHERE p.id = %s
+        """,
+        (product_id,),
+    )
+    return row
+
+
+async def list_low_stock(search: str | None = None, limit: int = 200) -> list[dict[str, Any]]:
+    """Active products with min_stock_level > 0 whose total available (active warehouses) <= min_stock_level."""
+    params: dict[str, Any] = {"limit": _clamp_limit(limit, default=200, maximum=1000)}
+    cond = ""
+    if search and search.strip():
+        cond = " AND (p.sku ILIKE %(like)s ESCAPE '\\' OR p.name ILIKE %(like)s ESCAPE '\\')"
+        params["like"] = _like_pattern(search.strip())
+    rows = await fetch_all(
+        f"""
+        SELECT p.id, p.sku, p.name, p.unit, p.min_stock_level,
+               COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0) AS total_available,
+               COALESCE(SUM(CASE WHEN w.is_active THEN i.on_hand_qty ELSE 0 END), 0) AS total_on_hand
+        FROM products p
+        LEFT JOIN inventory i ON i.product_id = p.id
+        LEFT JOIN warehouses w ON w.id = i.warehouse_id
+        WHERE p.is_active AND p.min_stock_level > 0 {cond}
+        GROUP BY p.id
+        HAVING COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0) <= p.min_stock_level
+        ORDER BY (COALESCE(SUM(CASE WHEN w.is_active THEN i.available_qty ELSE 0 END), 0)::numeric
+                  / p.min_stock_level), p.sku
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+    if not rows:
+        return []
+    ids = [int(r["id"]) for r in rows]
+    br = await fetch_all(
+        """
+        SELECT i.product_id, w.code, w.name, COALESCE(i.on_hand_qty, 0) AS on_hand_qty,
+               COALESCE(i.available_qty, 0) AS available_qty
+        FROM warehouses w LEFT JOIN inventory i ON i.warehouse_id = w.id AND i.product_id = ANY(%s)
+        WHERE w.is_active AND i.product_id IS NOT NULL
+        ORDER BY w.code
+        """,
+        (ids,),
+    )
+    by_p: dict[int, list[dict[str, Any]]] = {}
+    for b in br:
+        by_p.setdefault(int(b["product_id"]), []).append(
+            {"code": b["code"], "name": b["name"], "on_hand_qty": int(b["on_hand_qty"]),
+             "available_qty": int(b["available_qty"])})
+    out = []
+    for r in rows:
+        out.append({
+            "product_id": int(r["id"]), "sku": r["sku"], "name": r["name"], "unit": r["unit"],
+            "min_stock_level": int(r["min_stock_level"]), "total_available": int(r["total_available"]),
+            "total_on_hand": int(r["total_on_hand"]), "warehouses": by_p.get(int(r["id"]), []),
+        })
+    return out
+
+
+async def low_stock_alert_recipients() -> list[dict[str, Any]]:
+    return await fetch_all(
+        "SELECT id, line_user_id FROM users WHERE is_active AND role IN ('admin', 'warehouse') "
+        "AND line_user_id IS NOT NULL ORDER BY id")
+
+
+async def claim_low_stock_alert(product_id: int, cooldown_hours: int, total_available: int,
+                                min_level: int) -> bool:
+    """Per-product dedup: returns True (and records the alert) only if no alert was sent within the cooldown
+    and the product has not been restocked above the threshold since the last alert."""
+    import json
+
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(16016, %s)", (int(product_id),))
+            cur = await conn.execute(
+                """
+                SELECT response_type, created_at >= NOW() - make_interval(hours => %s) AS recent
+                FROM chatbot_logs
+                WHERE matched_product_id = %s AND response_type IN (%s, %s)
+                ORDER BY id DESC LIMIT 1
+                """,
+                (int(cooldown_hours), int(product_id), LOW_STOCK_ALERT_EVENT, LOW_STOCK_CLEAR_EVENT),
+            )
+            last = await cur.fetchone()
+            if last and last["response_type"] == LOW_STOCK_ALERT_EVENT and last["recent"]:
+                return False
+            await conn.execute(
+                "INSERT INTO chatbot_logs (raw_query, matched_product_id, response_type) VALUES (%s, %s, %s)",
+                (json.dumps({"total_available": total_available, "min_stock_level": min_level}),
+                 int(product_id), LOW_STOCK_ALERT_EVENT),
+            )
+            return True
+
+
+async def release_low_stock_alert(product_id: int) -> None:
+    """Undo a claim when every push failed, so the next movement can retry."""
+    await execute(
+        "DELETE FROM chatbot_logs WHERE id = (SELECT id FROM chatbot_logs WHERE matched_product_id = %s "
+        "AND response_type = %s ORDER BY id DESC LIMIT 1)",
+        (int(product_id), LOW_STOCK_ALERT_EVENT))
+
+
+async def clear_low_stock_alert(product_id: int) -> None:
+    row = await fetch_one(
+        "SELECT response_type FROM chatbot_logs WHERE matched_product_id = %s AND response_type IN (%s, %s) "
+        "ORDER BY id DESC LIMIT 1",
+        (int(product_id), LOW_STOCK_ALERT_EVENT, LOW_STOCK_CLEAR_EVENT))
+    if row and row["response_type"] == LOW_STOCK_ALERT_EVENT:
+        await execute(
+            "INSERT INTO chatbot_logs (raw_query, matched_product_id, response_type) VALUES ('restocked', %s, %s)",
+            (int(product_id), LOW_STOCK_CLEAR_EVENT))
+
+
+# ------------------------------------------------------------------ LINE: pending transfer flow (chatbot_logs)
+PENDING_TRANSFER_TTL_MINUTES = 10
+TRANSFER_PENDING_TYPES = ("pending_xfer_sku", "pending_xfer_src", "pending_xfer_dst", "pending_xfer_qty",
+                          "pending_xfer_ref")
+
+
+async def start_pending_transfer(user_id: int, line_user_id: str, step: str, product_id: int | None,
+                                 data: dict[str, Any]) -> None:
+    import json
+
+    await execute(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+        VALUES (%s, %s, %s, %s, %s)
+        """,
+        (user_id, line_user_id, json.dumps(data, ensure_ascii=False), product_id, "pending_xfer_" + step),
+    )
+
+
+async def get_pending_transfer(line_user_id: str, user_id: int) -> dict[str, Any] | None:
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT l.id, l.user_id, l.matched_product_id, l.raw_query, l.response_type,
+               l.created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs l
+        WHERE l.line_user_id = %s
+          AND l.response_type IN ('pending_xfer_sku', 'pending_xfer_src', 'pending_xfer_dst', 'pending_xfer_qty',
+                                  'pending_xfer_ref', 'xfer_cleared')
+        ORDER BY l.id DESC LIMIT 1
+        """,
+        (PENDING_TRANSFER_TTL_MINUTES, line_user_id),
+    )
+    if not row or row["response_type"] not in TRANSFER_PENDING_TYPES:
+        return None
+    if not row["fresh"] or row["user_id"] != user_id:
+        return None
+    try:
+        data = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        data = {}
+    return {"id": row["id"], "step": row["response_type"].replace("pending_xfer_", ""),
+            "product_id": row["matched_product_id"], "data": data if isinstance(data, dict) else {}}
+
+
+async def clear_pending_transfer(user_id: int, line_user_id: str) -> None:
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) "
+        "VALUES (%s, %s, '[transfer] cleared', 'xfer_cleared')",
+        (user_id, line_user_id),
+    )
+
+
+# ------------------------------------------------------------------ audit log viewer
+AUDIT_LOG_TYPES = (
+    "prod_edited", "product_deleted", "prod_sku_released", "photo_deleted", "prod_created",
+    AUDIT_WAREHOUSE_EVENT, AUDIT_PRODUCT_EVENT, AUDIT_PHOTO_ADD_EVENT, AUDIT_PHOTO_DEL_EVENT,
+    PRODUCT_PERM_EVENT, LOW_STOCK_ALERT_EVENT,
+)
+
+
+async def audit_movements(date_from: Any = None, date_to: Any = None, limit: int = 3000) -> list[dict[str, Any]]:
+    conds = ["TRUE"]
+    params: dict[str, Any] = {"limit": limit}
+    if date_from is not None:
+        conds.append("m.created_at >= %(df)s")
+        params["df"] = date_from
+    if date_to is not None:
+        conds.append("m.created_at < %(dt)s")
+        params["dt"] = date_to
+    return await fetch_all(
+        f"""
+        SELECT m.id, m.created_at, m.movement_type, m.qty_change, m.ref_no, m.note, m.created_by,
+               p.id AS product_id, p.sku, p.name AS product_name, p.unit,
+               w.code AS warehouse_code, w.name AS warehouse_name,
+               u.username, u.full_name
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        JOIN warehouses w ON w.id = m.warehouse_id
+        JOIN users u ON u.id = m.created_by
+        WHERE {" AND ".join(conds)}
+        ORDER BY m.created_at DESC, m.id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+
+
+async def audit_logs(date_from: Any = None, date_to: Any = None, limit: int = 3000) -> list[dict[str, Any]]:
+    conds = ["l.response_type = ANY(%(types)s)"]
+    params: dict[str, Any] = {"limit": limit, "types": list(AUDIT_LOG_TYPES)}
+    if date_from is not None:
+        conds.append("l.created_at >= %(df)s")
+        params["df"] = date_from
+    if date_to is not None:
+        conds.append("l.created_at < %(dt)s")
+        params["dt"] = date_to
+    return await fetch_all(
+        f"""
+        SELECT l.id, l.created_at, l.user_id, l.raw_query, l.response_type, l.matched_product_id,
+               p.sku, p.name AS product_name,
+               u.username, u.full_name
+        FROM chatbot_logs l
+        LEFT JOIN products p ON p.id = l.matched_product_id
+        LEFT JOIN users u ON u.id = l.user_id
+        WHERE {" AND ".join(conds)}
+        ORDER BY l.created_at DESC, l.id DESC
+        LIMIT %(limit)s
+        """,
+        params,
+    )
+
+
+async def users_brief() -> dict[int, dict[str, Any]]:
+    rows = await fetch_all("SELECT id, username, full_name, role FROM users")
+    return {int(r["id"]): r for r in rows}
+
+
+async def warehouses_brief() -> dict[int, dict[str, Any]]:
+    rows = await fetch_all("SELECT id, code, name FROM warehouses")
+    return {int(r["id"]): r for r in rows}
+
+
+async def create_transfer_confirm(user_id: int, line_user_id: str, product_id: int, payload: dict[str, Any]) -> int:
+    import json
+
+    row = await fetch_one(
+        """
+        INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, matched_product_id, response_type)
+        VALUES (%s, %s, %s, %s, 'xfer_confirm') RETURNING id
+        """,
+        (user_id, line_user_id, json.dumps(payload, ensure_ascii=False), product_id),
+    )
+    return int(row["id"])
+
+
+async def get_transfer_confirm(log_id: int) -> dict[str, Any] | None:
+    import json
+
+    row = await fetch_one(
+        """
+        SELECT id, user_id, line_user_id, raw_query, response_type, matched_product_id,
+               created_at >= NOW() - make_interval(mins => 10) AS fresh
+        FROM chatbot_logs WHERE id = %s AND response_type IN ('xfer_confirm', 'xfer_done', 'xfer_cancelled')
+        """,
+        (int(log_id),),
+    )
+    if not row:
+        return None
+    try:
+        row["data"] = json.loads(row["raw_query"] or "{}")
+    except Exception:
+        row["data"] = {}
+    row["user_id"] = int(row["user_id"]) if row["user_id"] is not None else None
+    return row
+
+
+async def mark_transfer_confirm(log_id: int, response_type: str) -> None:
+    await execute("UPDATE chatbot_logs SET response_type = %s WHERE id = %s AND response_type = 'xfer_confirm'",
+                  (response_type, int(log_id)))

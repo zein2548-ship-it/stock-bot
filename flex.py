@@ -1105,3 +1105,154 @@ def product_deleted_message(sku: str, archived_sku: str | None = None) -> dict[s
                                           "text": f"สร้างสินค้า {sku} "[:300]}},
         ]},
     }
+
+
+# ------------------------------------------------------------------ UO-16: transfer + low-stock cards
+def _btn_pb(label: str, data: str, style: str = "primary") -> dict[str, Any]:
+    b: dict[str, Any] = {"type": "button", "style": style, "height": "sm", "margin": "sm",
+                         "action": {"type": "postback", "label": label[:20], "data": data, "displayText": label[:20]}}
+    if style == "primary":
+        b["color"] = BLUE
+    return b
+
+
+def transfer_wh_picker_card(step: str, product: dict[str, Any], warehouses: list[dict[str, Any]],
+                            buttons: list[tuple[str, str]], cancel_data: str,
+                            source: dict[str, Any] | None = None) -> dict[str, Any]:
+    """step 'src' or 'dst'. warehouses rows: name, code, on_hand_qty, available_qty."""
+    unit = product.get("unit") or "ชิ้น"
+    title = "🔄 โอนย้ายระหว่างคลัง: เลือกคลังต้นทาง" if step == "src" else "🔄 โอนย้ายระหว่างคลัง: เลือกคลังปลายทาง"
+    body: list[dict[str, Any]] = [
+        _txt(title, weight="bold", size="md", color=BLUE, wrap=True),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+        _txt(f"SKU: {product.get('sku', '-')}", size="sm", color=MUTED),
+    ]
+    if source:
+        body.append(_txt(f"ต้นทาง: {source.get('name') or source.get('code')} ({source.get('code')})", size="sm",
+                         color=DARK, margin="xs"))
+    body.append({"type": "separator", "margin": "md"})
+    for w in warehouses:
+        body.append({
+            "type": "box", "layout": "horizontal", "margin": "sm",
+            "contents": [
+                _txt(str(w.get("name") or w.get("code")), size="sm", flex=5, wrap=True),
+                _txt(f"พร้อมขาย {_fmt_qty(w.get('available_qty'))}", size="xs", color=MUTED, flex=4, align="end"),
+            ],
+        })
+    body.append(_txt(f"หน่วย: {unit} · พิมพ์ชื่อคลังหรือรหัสคลังแทนการกดปุ่มได้", size="xs", color=MUTED,
+                     margin="md", wrap=True))
+    footer = [_btn_pb(lbl, data) for lbl, data in buttons]
+    footer.append(_btn_pb("ยกเลิก", cancel_data, "secondary"))
+    return _flex(f"โอนย้าย {product.get('sku', '')}", {
+        "type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "contents": footer}})
+
+
+def transfer_confirm_card(product: dict[str, Any], src: dict[str, Any], dst: dict[str, Any], qty: int,
+                          ref_no: str, note: str | None, src_avail: int, dst_on_hand: int,
+                          confirm_data: str, cancel_data: str) -> dict[str, Any]:
+    unit = product.get("unit") or "ชิ้น"
+    body = [
+        _txt("🔄 ยืนยันการโอนย้ายระหว่างคลัง", weight="bold", size="md", color=BLUE, wrap=True),
+        _txt(_short(product.get("name")), size="md", margin="sm"),
+        _txt(f"SKU: {product.get('sku', '-')}", size="sm", color=MUTED),
+        {"type": "separator", "margin": "md"},
+        _kv_row("จากคลัง", f"{src.get('name') or src.get('code')} ({src.get('code')})"),
+        _kv_row("ไปคลัง", f"{dst.get('name') or dst.get('code')} ({dst.get('code')})"),
+        _kv_row("จำนวนโอน", f"{_fmt_qty(qty)} {unit}", bold=True, color=BLUE),
+        _kv_row("เลขที่เอกสาร", ref_no),
+        _kv_row("ต้นทางพร้อมขาย", f"{_fmt_qty(src_avail)} → {_fmt_qty(src_avail - qty)}"),
+        _kv_row("ปลายทางมีจริง", f"{_fmt_qty(dst_on_hand)} → {_fmt_qty(dst_on_hand + qty)}"),
+    ]
+    if note:
+        body.append(_kv_row("หมายเหตุ", _short(note, 120)))
+    body.append(_txt("กดยืนยันภายใน 10 นาที · ยังไม่มีการเปลี่ยนแปลงสต็อกจนกว่าจะกดยืนยัน", size="xs",
+                     color=MUTED, margin="md", wrap=True))
+    return _flex(f"ยืนยันโอนย้าย {product.get('sku', '')} {qty} {unit}", {
+        "type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "contents": [
+            _btn_pb("✅ ยืนยันโอนย้าย", confirm_data), _btn_pb("ยกเลิก", cancel_data, "secondary")]}})
+
+
+def transfer_result_card(result: dict[str, Any]) -> dict[str, Any]:
+    unit = result.get("unit") or "ชิ้น"
+    ok = bool(result.get("success"))
+    title = ("🔁 รายการนี้บันทึกไปแล้ว" if result.get("already_done") else "✅ โอนย้ายเรียบร้อย") if ok else "❌ โอนย้ายไม่สำเร็จ"
+    body = [_txt(title, weight="bold", size="md", color=BRAND if ok else DANGER, wrap=True)]
+    if result.get("sku"):
+        body.append(_txt(f"{_short(result.get('product_name') or '')} · SKU: {result.get('sku')}", size="sm",
+                         margin="sm", wrap=True))
+    if ok:
+        body += [
+            {"type": "separator", "margin": "md"},
+            _kv_row("จากคลัง", f"{result.get('from_name') or ''} ({result.get('from_code')})"),
+            _kv_row("ไปคลัง", f"{result.get('to_name') or ''} ({result.get('to_code')})"),
+            _kv_row("จำนวนโอน", f"{_fmt_qty(result.get('qty'))} {unit}", bold=True),
+            _kv_row("เลขที่เอกสาร", str(result.get("ref_no") or "-")),
+        ]
+        if result.get("from_before") is not None:
+            body.append(_kv_row("ต้นทางคงเหลือ", f"{_fmt_qty(result.get('from_before'))} → {_fmt_qty(result.get('from_after'))}"))
+            body.append(_kv_row("ปลายทางคงเหลือ", f"{_fmt_qty(result.get('to_before'))} → {_fmt_qty(result.get('to_after'))}"))
+        elif result.get("from_after") is not None:
+            body.append(_kv_row("ต้นทางคงเหลือ", _fmt_qty(result.get("from_after"))))
+            body.append(_kv_row("ปลายทางคงเหลือ", _fmt_qty(result.get("to_after"))))
+    if not ok or result.get("already_done"):
+        body.append(_txt(str(result.get("message") or ""), size="sm", margin="md", wrap=True))
+    return _flex(f"{title} {result.get('sku') or ''}", {
+        "type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}})
+
+
+def low_stock_warning_text(alerts: list[dict[str, Any]]) -> str:
+    lines = ["⚠️ แจ้งเตือนสินค้าใกล้หมด"]
+    for a in alerts[:10]:
+        unit = a.get("unit") or "ชิ้น"
+        lines.append(f"• {a.get('sku')} {a.get('name')}: พร้อมขายรวม {_fmt_qty(a.get('total_available'))} {unit} "
+                     f"(จุดแจ้งเตือน {_fmt_qty(a.get('min_stock_level'))})")
+        whs = a.get("warehouses") or []
+        if whs:
+            lines.append("   " + " · ".join(f"{w.get('name') or w.get('code')} {_fmt_qty(w.get('available_qty'))}"
+                                            for w in whs[:6]))
+    return "\n".join(lines)
+
+
+def low_stock_carousel(items: list[dict[str, Any]], total: int | None = None) -> dict[str, Any]:
+    if not items:
+        return text_message("✅ ไม่มีสินค้าใกล้หมดในขณะนี้ (นับเฉพาะสินค้าที่ตั้งจุดแจ้งเตือนสต็อกต่ำมากกว่า 0)")
+    bubbles = []
+    for a in items[:12]:
+        unit = a.get("unit") or "ชิ้น"
+        body: list[dict[str, Any]] = [
+            _txt("⚠️ สินค้าใกล้หมด", weight="bold", size="sm", color=DANGER),
+            _txt(_short_text(a.get("name") or "-", 60), weight="bold", size="md", margin="xs", wrap=True),
+            _txt(f"SKU: {a.get('sku')}", size="xs", color=MUTED),
+            {"type": "separator", "margin": "md"},
+            _kv_row("พร้อมขายรวม", f"{_fmt_qty(a.get('total_available'))} {unit}", bold=True, color=DANGER),
+            _kv_row("จุดแจ้งเตือน", f"{_fmt_qty(a.get('min_stock_level'))} {unit}"),
+        ]
+        for w in (a.get("warehouses") or [])[:6]:
+            body.append({
+                "type": "box", "layout": "horizontal", "margin": "xs",
+                "contents": [
+                    _txt(_short_text(w.get("name") or w.get("code"), 24), size="xs", color=MUTED, flex=5),
+                    _txt(_fmt_qty(w.get("available_qty")), size="xs", flex=2, align="end"),
+                ],
+            })
+        sku = str(a.get("sku") or "")
+        bubbles.append({
+            "type": "bubble", "size": "kilo",
+            "body": {"type": "box", "layout": "vertical", "contents": body},
+            "footer": {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+                {"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "message", "label": "เช็กสต็อก", "text": sku[:300]}},
+                {"type": "button", "style": "secondary", "height": "sm",
+                 "action": {"type": "message", "label": "ประวัติ", "text": ("รายงาน " + sku)[:300]}},
+            ]},
+        })
+    n = total if total is not None else len(items)
+    contents: dict[str, Any] = {"type": "carousel", "contents": bubbles} if len(bubbles) > 1 else bubbles[0]
+    return _flex(f"⚠️ สินค้าใกล้หมด {n} รายการ", contents)
+
+
+def low_stock_push_message(alert: dict[str, Any]) -> dict[str, Any]:
+    return text_message("🔔 " + low_stock_warning_text([alert]).split("\n", 1)[1] .replace("• ", "", 1)
+                        + "\nพิมพ์  ของใกล้หมด  เพื่อดูรายการทั้งหมด")

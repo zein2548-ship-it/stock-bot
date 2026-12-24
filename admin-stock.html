@@ -119,6 +119,11 @@
       .cards { display: grid; }
       .topbar h1 { font-size: 16px; flex-basis: 100%; }
     }
+    .whcard { background:#fff; border:1px solid var(--border); border-radius:14px; padding:14px; }
+    .whcard h3 { margin:0 0 4px; font-size:16px; }
+    .lowcard { background:#fff7ed; border:1px solid #fdba74; border-radius:14px; padding:12px; }
+    #lowCount:empty { display:none; }
+    #lowCount { background:#dc2626; color:#fff; border-radius:999px; padding:0 7px; font-size:12px; }
   </style>
 </head>
 <body>
@@ -166,13 +171,18 @@
         <a href="/admin/products">🏷️ สินค้า &amp; รูป</a>
         <a href="/admin/stock" class="active" aria-current="page">📦 สต็อก &amp; ประวัติ</a>
         <a href="/admin/users">👥 ผู้ใช้</a>
+        <a href="/admin/warehouses" id="navWh">🏬 คลังสินค้า</a>
+        <a href="/admin/audit">🧾 บันทึกการใช้งาน</a>
       </div>
     </nav>
     <main class="page">
       <div class="tabs" role="tablist">
         <button id="tabInv" type="button" role="tab" class="active" aria-selected="true">📊 สต็อกคงเหลือ</button>
         <button id="tabMov" type="button" role="tab" aria-selected="false">🧾 ประวัติความเคลื่อนไหว</button>
+        <button id="tabWh" type="button" role="tab" aria-selected="false">🏬 คลังสินค้า</button>
+        <button id="tabLow" type="button" role="tab" aria-selected="false">⚠️ สินค้าใกล้หมด <span id="lowCount" class="badge"></span></button>
       </div>
+      <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
 
       <!-- ---------- inventory ---------- -->
       <section id="invSection">
@@ -181,6 +191,7 @@
           <select id="invWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
           <button id="openReceiveBtn" type="button" class="btn primary">+ รับเข้าสต็อก</button>
           <button id="openAdjustBtn" type="button" class="btn blue">ปรับยอด</button>
+          <button id="openTransferBtn" type="button" class="btn">🔄 โอนย้ายระหว่างคลัง</button>
         </div>
         <div class="table-wrap">
           <table>
@@ -196,6 +207,19 @@
         </div>
         <div id="invCards" class="cards"></div>
         <div id="invCardsEmpty" class="empty" hidden>ไม่พบรายการสต็อก</div>
+      </section>
+
+      <!-- ---------- warehouses ---------- -->
+      <section id="whSection" hidden>
+        <p class="hint">แก้ไขชื่อคลัง ที่ตั้ง/คำอธิบาย และสถานะเปิดใช้งานได้ที่นี่ · รหัสคลัง (code) ถูกล็อกไว้เพื่อไม่ให้กระทบข้อมูลเดิม · ชื่อใหม่จะแสดงทันทีใน LINE และหน้าเว็บ</p>
+        <div id="whList" class="cards" style="display:grid"></div>
+      </section>
+
+      <!-- ---------- low stock ---------- -->
+      <section id="lowSection" hidden>
+        <p class="hint">สินค้าที่เปิดใช้งานและตั้งจุดแจ้งเตือนสต็อกต่ำมากกว่า 0 ซึ่งมียอดพร้อมขายรวมทุกคลัง น้อยกว่าหรือเท่ากับจุดแจ้งเตือน</p>
+        <div id="lowList" class="cards" style="display:grid"></div>
+        <div id="lowEmpty" class="empty" hidden>✅ ไม่มีสินค้าใกล้หมด</div>
       </section>
 
       <!-- ---------- movements ---------- -->
@@ -294,6 +318,59 @@
     </form>
   </dialog>
 
+  <!-- ======================= TRANSFER MODAL ======================= -->
+  <dialog id="transferDialog" aria-labelledby="transferTitle">
+    <form id="transferForm" class="modal-body" novalidate>
+      <h2 id="transferTitle">🔄 โอนย้ายระหว่างคลัง (TRANSFER)</h2>
+      <label for="tSku">สินค้า (SKU)</label>
+      <select id="tSku"></select>
+      <div class="grid2">
+        <div>
+          <label for="tFrom">คลังต้นทาง <span class="req">*</span></label>
+          <select id="tFrom"></select>
+        </div>
+        <div>
+          <label for="tTo">คลังปลายทาง <span class="req">*</span></label>
+          <select id="tTo"></select>
+        </div>
+      </div>
+      <label for="tQty">จำนวนโอนย้าย <span class="req">*</span></label>
+      <input id="tQty" type="number" inputmode="numeric" min="1" max="1000000" step="1" />
+      <label for="tRef">เลขที่เอกสาร (ref_no) <span class="req">*</span></label>
+      <input id="tRef" type="text" maxlength="64" autocomplete="off" placeholder="เช่น TF-001" />
+      <p class="hint">จำเป็นต้องระบุ · ไทย/อังกฤษ/ตัวเลข และ - _ / . · ไม่เกิน 64 ตัว</p>
+      <label for="tNote">หมายเหตุ (ไม่บังคับ)</label>
+      <textarea id="tNote" maxlength="500"></textarea>
+      <div id="tPreview" class="preview" aria-live="polite"></div>
+      <div id="tError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="transferDialog">ยกเลิก</button>
+        <button id="tSaveBtn" type="submit" class="btn primary">ยืนยันโอนย้าย</button>
+      </div>
+    </form>
+  </dialog>
+
+  <!-- ======================= WAREHOUSE EDIT MODAL ======================= -->
+  <dialog id="whDialog" aria-labelledby="whTitle">
+    <form id="whForm" class="modal-body" novalidate>
+      <h2 id="whTitle">🏬 แก้ไขคลัง</h2>
+      <label for="wCode">รหัสคลัง (แก้ไขไม่ได้)</label>
+      <input id="wCode" type="text" readonly disabled />
+      <label for="wName">ชื่อคลัง <span class="req">*</span></label>
+      <input id="wName" type="text" maxlength="150" autocomplete="off" />
+      <label for="wLoc">ที่ตั้ง / คำอธิบาย</label>
+      <textarea id="wLoc" maxlength="500"></textarea>
+      <label style="display:flex;gap:8px;align-items:center;margin-top:10px">
+        <input id="wActive" type="checkbox" style="width:auto" /> เปิดใช้งานคลังนี้
+      </label>
+      <div id="wError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="whDialog">ยกเลิก</button>
+        <button id="wSaveBtn" type="submit" class="btn primary">บันทึก</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toasts" aria-live="polite"></div>
 
   <script>
@@ -374,7 +451,7 @@
       function showBanner(id, text, warn) {
         var b = $(id);
         b.textContent = text || "";
-        b.className = "banner" + (warn ? " warn" : "") + (id === "rError" || id === "aError" ? " form-error" : "");
+        b.className = "banner" + (warn ? " warn" : "") + (["rError", "aError", "tError", "wError"].indexOf(id) !== -1 ? " form-error" : "");
         b.hidden = !text;
       }
 
@@ -568,12 +645,17 @@
         state.tab = tab;
         $("invSection").hidden = tab !== "inv";
         $("movSection").hidden = tab !== "mov";
-        $("tabInv").classList.toggle("active", tab === "inv");
-        $("tabMov").classList.toggle("active", tab === "mov");
-        $("tabInv").setAttribute("aria-selected", tab === "inv" ? "true" : "false");
-        $("tabMov").setAttribute("aria-selected", tab === "mov" ? "true" : "false");
+        $("whSection").hidden = tab !== "wh";
+        $("lowSection").hidden = tab !== "low";
+        [["tabInv", "inv"], ["tabMov", "mov"], ["tabWh", "wh"], ["tabLow", "low"]].forEach(function (pair) {
+          $(pair[0]).classList.toggle("active", tab === pair[1]);
+          $(pair[0]).setAttribute("aria-selected", tab === pair[1] ? "true" : "false");
+        });
         if (tab === "mov") loadMovements().catch(handleApiError);
+        else if (tab === "wh") loadWarehousesManage().catch(handleApiError);
+        else if (tab === "low") loadLowStock().then(renderLowStock).catch(handleApiError);
         else loadInventory().catch(handleApiError);
+        loadLowStock();
       }
 
       // ---------------------------------------------------------- dialogs
@@ -587,7 +669,7 @@
         if (typeof d.close === "function") { if (d.open) d.close(); }
         else d.removeAttribute("open");
       }
-      function closeAllDialogs() { ["receiveDialog", "adjustDialog"].forEach(closeDialog); }
+      function closeAllDialogs() { ["receiveDialog", "adjustDialog", "transferDialog", "whDialog"].forEach(closeDialog); }
 
       function findItem(sku, wh) {
         return state.inventory.filter(function (x) { return x.sku === sku && x.warehouse_code === wh; })[0] || null;
@@ -760,6 +842,67 @@
       });
 
       $("tabInv").addEventListener("click", function () { setTab("inv"); });
+      $("tabWh").addEventListener("click", function () { setTab("wh"); });
+      $("tabLow").addEventListener("click", function () { setTab("low"); });
+      $("lowStockBanner").addEventListener("click", function () { setTab("low"); });
+      $("openTransferBtn").addEventListener("click", function () { openTransfer(null); });
+      ["tSku", "tFrom", "tTo", "tQty"].forEach(function (id) {
+        $(id).addEventListener("input", function () { updateTransferPreview(); });
+        $(id).addEventListener("change", function () { updateTransferPreview(); });
+      });
+      $("transferForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (state.busy) return;
+        var sku = $("tSku").value, from = $("tFrom").value, to = $("tTo").value;
+        var qty = parseIntOrNull($("tQty").value);
+        var ref = $("tRef").value.trim();
+        if (!sku || !from || !to) { showBanner("tError", "กรุณาเลือกสินค้าและคลัง"); return; }
+        if (from === to) { showBanner("tError", "คลังต้นทางและคลังปลายทางต้องไม่ใช่คลังเดียวกัน"); return; }
+        if (qty === null || qty <= 0) { showBanner("tError", "จำนวนโอนย้ายต้องเป็นจำนวนเต็มมากกว่า 0"); return; }
+        var refErr = checkRef(ref);
+        if (refErr) { showBanner("tError", refErr); return; }
+        state.busy = true;
+        $("tSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/stock/transfer", { method: "POST", body: {
+            sku: sku, from_warehouse_code: from, to_warehouse_code: to, qty: qty, ref_no: ref,
+            note: $("tNote").value.trim() || null, idempotency_key: state.transferKey
+          } });
+          closeDialog("transferDialog");
+          await afterSaved("โอนย้าย " + sku + " จาก " + from + " ไป " + to + " จำนวน " + fmt(qty) + " สำเร็จ" + alertSuffix(data));
+          await loadLowStock();
+        } catch (err) {
+          handleApiError(err, "tError");
+        } finally {
+          state.busy = false;
+          $("tSaveBtn").disabled = false;
+        }
+      });
+
+      $("whForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (!state.whEdit || state.busy) return;
+        var name = $("wName").value.trim();
+        if (!name) { showBanner("wError", "กรุณากรอกชื่อคลัง"); return; }
+        state.busy = true;
+        $("wSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/warehouses/" + state.whEdit.id, { method: "PUT", body: {
+            name: name, location: $("wLoc").value.trim(), is_active: $("wActive").checked
+          } });
+          closeDialog("whDialog");
+          toast(data.message || "บันทึกแล้ว", "ok");
+          await loadWarehousesManage();
+          await loadBase();
+          await loadInventory();
+        } catch (err) {
+          handleApiError(err, "wError");
+        } finally {
+          state.busy = false;
+          $("wSaveBtn").disabled = false;
+        }
+      });
+
       $("tabMov").addEventListener("click", function () { setTab("mov"); });
 
       $("invSearch").addEventListener("input", function () {
@@ -843,7 +986,8 @@
           closeDialog("adjustDialog");
           var msg = (data.unchanged || data.already_done) ? data.message
             : "ปรับยอด " + sku + " " + wh + " สำเร็จ (" + fmt(data.on_hand_before) + " → " + fmt(data.on_hand_after) + ", " + signed(data.qty_change) + ")";
-          await afterSaved(msg);
+          await afterSaved(msg + alertSuffix(data));
+          await loadLowStock();
         } catch (err) {
           handleApiError(err, "aError");
         } finally {
@@ -862,6 +1006,131 @@
         try { await api("/api/admin/logout", { method: "POST" }); } catch (err) { /* ignore */ }
         showLogin("ออกจากระบบแล้ว");
       });
+
+      // ---------------------------------------------------------- UO-16: transfer / warehouses / low stock
+      state.transferKey = null;
+      state.whEdit = null;
+      state.allWarehouses = [];
+
+      function lowStockText(list) {
+        var names = list.slice(0, 5).map(function (a) {
+          return a.sku + " (" + fmt(a.total_available) + "/" + fmt(a.min_stock_level) + ")";
+        }).join(", ");
+        return "⚠️ สินค้าใกล้หมด " + list.length + " รายการ: " + names + (list.length > 5 ? " …" : "") + "  · กดเพื่อดูรายการ";
+      }
+
+      async function loadLowStock() {
+        try {
+          var data = await api("/api/admin/alerts/low-stock");
+          var items = data.items || [];
+          $("lowCount").textContent = items.length ? String(items.length) : "";
+          var b = $("lowStockBanner");
+          if (items.length) { b.textContent = lowStockText(items); b.hidden = false; }
+          else b.hidden = true;
+          return items;
+        } catch (e) { return []; }
+      }
+
+      function renderLowStock(items) {
+        var box = $("lowList");
+        clear(box);
+        items.forEach(function (a) {
+          var c = el("div", "lowcard");
+          c.appendChild(el("div", "sku", a.sku));
+          c.appendChild(el("div", "pname", a.name));
+          c.appendChild(el("div", "", "พร้อมขายรวม " + fmt(a.total_available) + " " + (a.unit || "") +
+            " · จุดแจ้งเตือน " + fmt(a.min_stock_level) + " " + (a.unit || "")));
+          var whs = (a.warehouses || []).map(function (w) {
+            return (w.name || w.code) + " " + fmt(w.available_qty);
+          }).join(" · ");
+          if (whs) c.appendChild(el("div", "hint", "แยกตามคลัง: " + whs));
+          box.appendChild(c);
+        });
+        $("lowEmpty").hidden = items.length !== 0;
+      }
+
+      async function loadWarehousesManage() {
+        var data = await api("/api/admin/warehouses/manage");
+        state.allWarehouses = data.warehouses || [];
+        var box = $("whList");
+        clear(box);
+        state.allWarehouses.forEach(function (w) {
+          var c = el("div", "whcard");
+          var h = el("h3", "", w.name);
+          c.appendChild(h);
+          c.appendChild(el("div", "hint", "รหัสคลัง: " + w.code + (w.is_active ? "" : " · ปิดใช้งาน")));
+          c.appendChild(el("div", "", "ที่ตั้ง/คำอธิบาย: " + (w.location || "-")));
+          var btn = el("button", "btn small primary", "✏️ แก้ไขคลัง");
+          btn.type = "button";
+          btn.style.marginTop = "8px";
+          btn.addEventListener("click", function () { openWarehouseEdit(w); });
+          c.appendChild(btn);
+          box.appendChild(c);
+        });
+      }
+
+      function openWarehouseEdit(w) {
+        state.whEdit = w;
+        $("whTitle").textContent = "🏬 แก้ไขคลัง " + w.code;
+        $("wCode").value = w.code;
+        $("wName").value = w.name || "";
+        $("wLoc").value = w.location || "";
+        $("wActive").checked = !!w.is_active;
+        showBanner("wError", "");
+        openDialog("whDialog");
+      }
+
+      function fillTransferSelects() {
+        fillProductSelect($("tSku"));
+        ["tFrom", "tTo"].forEach(function (id) { fillWarehouseSelect($(id), false); });
+      }
+
+      async function updateTransferPreview() {
+        var box = $("tPreview");
+        clear(box);
+        var sku = $("tSku").value, from = $("tFrom").value, to = $("tTo").value;
+        if (!sku || !from || !to) { box.appendChild(el("div", "", "เลือกสินค้าและคลัง")); return; }
+        if (from === to) { box.appendChild(el("div", "", "⚠️ คลังต้นทางและคลังปลายทางต้องไม่ใช่คลังเดียวกัน")); return; }
+        var src = await currentStock(sku, from);
+        var dst = await currentStock(sku, to);
+        var qty = parseIntOrNull($("tQty").value);
+        box.appendChild(el("div", "", "ต้นทาง " + from + " พร้อมขาย " + fmt(src.available_qty) +
+          (qty !== null ? " → " + fmt(src.available_qty - qty) : "")));
+        box.appendChild(el("div", "", "ปลายทาง " + to + " คงเหลือ " + fmt(dst.on_hand_qty) +
+          (qty !== null ? " → " + fmt(dst.on_hand_qty + qty) : "")));
+        if (qty !== null && qty > src.available_qty) {
+          box.appendChild(el("div", "low", "⚠️ สต็อกพร้อมขายต้นทางไม่พอ (พร้อมขาย " + fmt(src.available_qty) + ")"));
+        }
+      }
+
+      function openTransfer(item) {
+        state.transferKey = newKey();
+        $("transferForm").reset();
+        showBanner("tError", "");
+        fillTransferSelects();
+        if (item) {
+          ensureOption($("tSku"), item.sku);
+          ensureOption($("tFrom"), item.warehouse_code);
+        }
+        if ($("tTo").value === $("tFrom").value) {
+          var other = state.warehouses.filter(function (w) { return w.code !== $("tFrom").value; })[0];
+          if (other) $("tTo").value = other.code;
+        }
+        $("tQty").value = "";
+        $("tRef").value = "";
+        $("tNote").value = "";
+        updateTransferPreview();
+        openDialog("transferDialog");
+      }
+
+      function alertSuffix(data) {
+        var list = (data && data.lowStockAlerts) || [];
+        if (!list.length) return "";
+        return " · ⚠️ สินค้าใกล้หมด: " + list.map(function (a) {
+          return a.sku + " เหลือ " + fmt(a.total_available) + "/" + fmt(a.min_stock_level);
+        }).join(", ");
+      }
+
       // ---------------------------------------------------------- boot
       (async function boot() {
         try {
@@ -870,7 +1139,17 @@
           if (data.user.role !== "admin") { showForbidden(data.user); return; }
           showDash();
           await loadBase();
-          setTab("inv");
+          if (location.pathname === "/admin/warehouses") {
+            var links = document.querySelectorAll(".adminnav a");
+            Array.prototype.forEach.call(links, function (a) {
+              var on = a.getAttribute("href") === "/admin/warehouses";
+              a.classList.toggle("active", on);
+              if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+            });
+            setTab("wh");
+          } else {
+            setTab("inv");
+          }
         } catch (err) {
           showLogin(err.status === 403 ? err.message : "");
         }
