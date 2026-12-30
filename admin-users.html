@@ -293,6 +293,17 @@
         <div id="whChecks" class="checks"></div>
       </div>
 
+      <div id="customWhField" hidden>
+        <label>🏭 คลังสินค้าของผู้ใช้นี้</label>
+        <p id="customWhStatus" class="hint" style="margin:2px 0 6px"></p>
+        <select id="customWhMode" style="width:100%;max-width:100%;box-sizing:border-box;padding:10px;font-size:16px;margin-bottom:6px">
+          <option value="inherit">ตามกลุ่ม</option>
+          <option value="custom">กำหนดคลังเฉพาะคนนี้</option>
+        </select>
+        <div id="customWhEditor"></div>
+        <p class="hint" style="margin:4px 0 0">ติ๊กคลังหรือสิทธิ์ใดก็ได้ ระบบจะเปลี่ยนเป็น "กำหนดคลังเฉพาะคนนี้" ให้อัตโนมัติ · กด <b>บันทึก</b> ด้านล่างเพื่อบันทึก</p>
+      </div>
+
       <div id="pwFields">
         <label for="fPassword">รหัสผ่าน</label>
         <div class="pw-wrap">
@@ -534,8 +545,17 @@
         } catch (e) { return d.toLocaleString(); }
       }
 
+      function visibleCodes(map) {
+        return Object.keys(map || {}).filter(function (c) { return map[c] && map[c].view; }).sort();
+      }
       function warehouseText(u) {
         if (u.role === "admin") return "ทุกคลัง (อัตโนมัติ)";
+        if (u.role !== "admin" && u.permission_group) {
+          var vis = visibleCodes(u.effectiveWarehouses);
+          var custom = u.warehouseSetting && u.warehouseSetting.mode === "custom";
+          if (!vis.length) return custom ? "ไม่ได้กำหนดคลัง (เฉพาะคนนี้)" : "กลุ่มยังไม่ได้กำหนดคลัง";
+          return vis.join(", ") + (custom ? " (เฉพาะคนนี้)" : " (ตามกลุ่ม)");
+        }
         if (u.role !== "warehouse" && u.role !== "sales") return "-";
         var codes = u.warehouse_codes || [];
         if (!codes.length) return "ยังไม่ได้กำหนดคลัง";
@@ -731,6 +751,127 @@
           .filter(function (c) { return c.checked; }).map(function (c) { return c.value; });
       }
 
+      var WH_ACTS = ["view", "deduct", "reserve", "receive", "transfer_out", "transfer_in"];
+      var WH_ACT_TH = { view: "ดูสต็อก", deduct: "ตัด", reserve: "จอง", receive: "รับเข้า", transfer_out: "โอนออก", transfer_in: "โอนเข้า" };
+      function cloneWhMap(wh) {
+        var out = {};
+        Object.keys(wh || {}).forEach(function (c) {
+          out[c] = {};
+          WH_ACTS.forEach(function (a) { out[c][a] = !!(wh[c] && wh[c][a]); });
+        });
+        return out;
+      }
+      function sameWhMap(a, b) {
+        var keys = {};
+        Object.keys(a || {}).forEach(function (k) { keys[k] = 1; });
+        Object.keys(b || {}).forEach(function (k) { keys[k] = 1; });
+        return Object.keys(keys).every(function (k) {
+          return WH_ACTS.every(function (act) {
+            return !!(a && a[k] && a[k][act]) === !!(b && b[k] && b[k][act]);
+          });
+        });
+      }
+      function formCustomGroup() {
+        var choice = $("fRole").value || "";
+        return choice.indexOf("group:") === 0 ? customGroup(choice.slice(6)) : null;
+      }
+      function initCustomWh(u) {
+        var saved = (u && u.warehouseSetting) || { mode: "inherit", warehouses: {} };
+        state.customWh = {
+          userId: u ? u.id : null,
+          choice: u ? userChoice(u) : null,
+          savedMode: saved.mode === "custom" ? "custom" : "inherit",
+          savedMap: cloneWhMap(saved.warehouses || {}),
+          mode: saved.mode === "custom" ? "custom" : "inherit",
+          map: cloneWhMap(saved.warehouses || {}),
+          touched: false
+        };
+      }
+      function renderCustomWh() {
+        var g = formCustomGroup();
+        var box = $("customWhField");
+        if (!g) { box.hidden = true; return; }
+        box.hidden = false;
+        var d = state.customWh || (initCustomWh(null), state.customWh);
+        var sameGroup = d.choice === $("fRole").value;
+        var gName = g.name;
+        var gVis = visibleCodes(g.warehouses);
+        var status = $("customWhStatus");
+        var lines = [];
+        if (gVis.length) lines.push('กลุ่ม "' + gName + '" กำหนดคลังไว้: ' + gVis.join(", "));
+        else lines.push('⚠️ กลุ่ม "' + gName + '" ยังไม่ได้กำหนดคลังเลย สมาชิกที่ใช้คลังตามกลุ่มจะไม่เห็นคลังใดเลย · ติ๊กคลังด้านล่างเพื่อกำหนดเฉพาะคนนี้ หรือไปตั้งคลังของกลุ่มที่แท็บ 🔐 สิทธิ์การใช้งาน: ตามกลุ่ม');
+        if (d.mode === "custom") {
+          var mine = visibleCodes(d.map);
+          lines.push("ตอนนี้: กำหนดคลังเฉพาะคนนี้" + (mine.length ? " (" + mine.join(", ") + ")" : " (ยังไม่ได้ติ๊กคลังที่ดูได้)"));
+        } else {
+          lines.push('ตอนนี้: ใช้คลังตามกลุ่ม "' + gName + '"');
+        }
+        if (!sameGroup) lines.push("เมื่อบันทึก ผู้ใช้นี้จะย้ายมาอยู่กลุ่มนี้");
+        status.textContent = lines.join("\n");
+        status.style.whiteSpace = "pre-line";
+        $("customWhMode").value = d.mode;
+        var ed = $("customWhEditor");
+        clear(ed);
+        var shown = d.mode === "custom" ? d.map : cloneWhMap(g.warehouses || {});
+        if (!state.warehouses.length) {
+          ed.appendChild(el("div", "hint", "ยังไม่มีคลังที่เปิดใช้งานในระบบ"));
+          return;
+        }
+        function markCustom() { d.mode = "custom"; d.touched = true; d.map = shown; }
+        var bar = el("div", "");
+        bar.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin:4px 0 8px";
+        function smallBtn(text, fn) {
+          var b = el("button", "", text); b.type = "button";
+          b.style.cssText = "padding:8px 10px;min-height:40px;border-radius:8px;border:1px solid #ccc;background:#fff;font-size:14px;cursor:pointer";
+          b.addEventListener("click", fn);
+          return b;
+        }
+        var allOn = state.warehouses.every(function (w) { return WH_ACTS.every(function (a) { return shown[w.code] && shown[w.code][a]; }); });
+        bar.appendChild(smallBtn((allOn ? "☑️ " : "⬜ ") + "ทุกคลัง", function () {
+          state.warehouses.forEach(function (w) {
+            shown[w.code] = shown[w.code] || {};
+            WH_ACTS.forEach(function (a) { shown[w.code][a] = !allOn; });
+          });
+          markCustom(); renderCustomWh();
+        }));
+        var viewOn = state.warehouses.every(function (w) { return shown[w.code] && shown[w.code].view; });
+        bar.appendChild(smallBtn((viewOn ? "☑️ " : "⬜ ") + "ดูทุกคลัง", function () {
+          state.warehouses.forEach(function (w) {
+            shown[w.code] = shown[w.code] || {};
+            shown[w.code].view = !viewOn;
+          });
+          markCustom(); renderCustomWh();
+        }));
+        ed.appendChild(bar);
+        state.warehouses.forEach(function (w) {
+          var card = el("div", "");
+          card.style.cssText = "border:1px solid #e3e8e5;border-radius:10px;padding:8px;margin-bottom:6px;background:#fff";
+          card.appendChild(el("div", "", w.code + (w.name && w.name !== w.code ? " · " + w.name : ""))).style.cssText = "font-weight:600;font-size:13px;margin-bottom:6px";
+          var grid = el("div", "");
+          grid.style.cssText = "display:grid;grid-template-columns:repeat(auto-fill,minmax(96px,1fr));gap:6px";
+          WH_ACTS.forEach(function (a) {
+            var lab = document.createElement("label");
+            var on = !!(shown[w.code] && shown[w.code][a]);
+            lab.style.cssText = "display:flex;align-items:center;gap:4px;font-size:13px;padding:6px;border:1px solid #e5e7eb;border-radius:8px;cursor:pointer;min-height:36px;box-sizing:border-box;white-space:nowrap;background:" + (on ? "#eef8f0" : "#fafafa");
+            var cb = document.createElement("input");
+            cb.type = "checkbox"; cb.checked = on;
+            cb.setAttribute("data-form-wh-code", w.code);
+            cb.setAttribute("data-form-wh-act", a);
+            cb.addEventListener("change", function () {
+              shown[w.code] = shown[w.code] || {};
+              shown[w.code][a] = cb.checked;
+              if (cb.checked && a !== "view") shown[w.code].view = true;
+              markCustom(); renderCustomWh();
+            });
+            lab.appendChild(cb);
+            lab.appendChild(document.createTextNode(WH_ACT_TH[a]));
+            grid.appendChild(lab);
+          });
+          card.appendChild(grid);
+          ed.appendChild(card);
+        });
+      }
+
       function syncRoleUi() {
         var choice = $("fRole").value;
         var role = choiceBase(choice);
@@ -740,6 +881,7 @@
         }
         renderFormChoices();
         $("whField").hidden = !!custom || (role !== "warehouse" && role !== "sales");
+        renderCustomWh();
         var hints = {
           admin: "ผู้ดูแลระบบตัดสต็อกได้ครบทุกคลัง และเข้าหน้าจัดการผู้ใช้นี้ได้",
           warehouse: "พนักงานคลังตัดสต็อกได้เฉพาะคลังที่เลือกด้านล่าง",
@@ -747,7 +889,7 @@
           viewer: "ผู้ดูข้อมูลเช็กสต็อกได้อย่างเดียว ตัดสต็อกไม่ได้"
         };
         $("roleHint").textContent = custom
-          ? ('ใช้สิทธิ์เมนูและสิทธิ์คลังตามกลุ่ม "' + custom.name + '" (ปรับเฉพาะคนได้ที่แท็บ 🔐 สิทธิ์การใช้งาน → รายผู้ใช้)')
+          ? ('ใช้สิทธิ์เมนูตามกลุ่ม "' + custom.name + '" · คลังสินค้ากำหนดได้ด้านล่าง (ตามกลุ่ม หรือเฉพาะคนนี้)')
           : (hints[role] || "");
         if (!role) $("roleHint").textContent = "กลุ่มที่เลือกถูกลบแล้ว กรุณาเลือกกลุ่มใหม่";
         if (state.formSelf) $("roleHint").textContent = "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้";
@@ -782,6 +924,7 @@
         $("fPassword").value = "";
         $("fPassword2").value = "";
         buildWarehouseChecks(u ? u.warehouse_codes : []);
+        initCustomWh(u);
         syncRoleUi();
         openDialog("userDialog");
         var dialogSeq = state.dialogSeq = (state.dialogSeq || 0) + 1;
@@ -796,6 +939,8 @@
             state.initialChoice = current;
             state.originalRole = fresh.role;
             populateFormRole(current);
+            if (state.customWh && !state.customWh.touched) initCustomWh(fresh);
+            else if (state.customWh) state.customWh.choice = current;
             syncRoleUi();
           }
         }).catch(function (err) { handleApiError(err, "userFormError"); });
@@ -896,6 +1041,14 @@
       $("searchBox").addEventListener("input", render);
       $("addBtn").addEventListener("click", function () { openUserDialog(null); });
       $("fRole").addEventListener("change", syncRoleUi);
+      $("customWhMode").addEventListener("change", function () {
+        var d = state.customWh; if (!d) return;
+        var g = formCustomGroup();
+        if (this.value === "custom" && d.mode !== "custom") d.map = cloneWhMap(d.savedMode === "custom" && d.choice === $("fRole").value ? d.savedMap : ((g && g.warehouses) || {}));
+        d.mode = this.value === "custom" ? "custom" : "inherit";
+        d.touched = true;
+        renderCustomWh();
+      });
 
       $("userForm").addEventListener("submit", async function (ev) {
         ev.preventDefault();
@@ -914,6 +1067,17 @@
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showBanner("userFormError", "รูปแบบอีเมลไม่ถูกต้อง"); return; }
         var body = { full_name: fullName, email: email || null, role: role, warehouse_codes: codes };
         if (changedGroup) body.permission_group = custom ? choice.slice(6) : null;
+        if (custom && state.customWh) {
+          var wd = state.customWh;
+          var staying = editing && !changedGroup;
+          if (wd.mode === "custom") {
+            body.warehouse_override = { mode: "custom", warehouses: wd.map };
+          } else if (staying && wd.savedMode === "custom") {
+            body.warehouse_override = { mode: "inherit" };
+          } else if (!staying && wd.touched && editing) {
+            body.warehouse_override = { mode: "inherit" };
+          }
+        }
         var path, method;
         if (editing) {
           path = "/api/admin/users/" + encodeURIComponent(state.editingId);
@@ -1552,11 +1716,12 @@
         return;
       }
       var saved = currentUser.warehouseSetting || { mode: "inherit", warehouses: {} };
-      var cur = userWhDraft || { mode: saved.mode || "inherit", warehouses: cloneWh(saved.warehouses || currentUser.effectiveWarehouses || {}) };
+      var cur = userWhDraft || { mode: saved.mode || "inherit", warehouses: cloneWh(saved.mode === "custom" ? (saved.warehouses || {}) : (currentUser.effectiveWarehouses || {})) };
+      var grp = currentUser.group ? (currentUser.groups || []).filter(function (g) { return g.id === currentUser.group; })[0] : null;
       var sel = document.createElement("select");
       sel.id = "permUserWhMode";
       sel.style.cssText = "width:100%;max-width:100%;box-sizing:border-box;padding:10px;font-size:15px;margin:6px 0";
-      [["inherit", "ตามกลุ่ม (ค่าเริ่มต้น)"], ["custom", "กำหนดคลังเฉพาะคนนี้"]].forEach(function (pair) {
+      [["inherit", grp ? ('ตามกลุ่ม "' + grp.name + '"') : "ตามกลุ่ม (ค่าเริ่มต้น)"], ["custom", "กำหนดคลังเฉพาะคนนี้"]].forEach(function (pair) {
         var o = document.createElement("option"); o.value = pair[0]; o.textContent = pair[1]; sel.appendChild(o);
       });
       sel.value = cur.mode;
@@ -1566,25 +1731,35 @@
         renderUserWarehouses();
       });
       box.appendChild(sel);
-      if (cur.mode === "inherit") {
-        var eff = currentUser.effectiveWarehouses;
-        var summary = "";
-        if (eff === null || eff === undefined) {
-          summary = u.role === "sales" ? "ใช้คลังที่กำหนดให้ฝ่ายขายในข้อมูลผู้ใช้" : "เห็นได้ทุกคลัง (ตามกลุ่มพื้นฐาน)";
-        } else {
-          var vis = Object.keys(eff).filter(function (c) { return eff[c] && eff[c].view; }).sort();
-          summary = vis.length ? ("คลังที่มองเห็นตามกลุ่ม: " + vis.join(", ")) : "กลุ่มนี้ยังไม่ได้กำหนดคลังที่มองเห็น";
-        }
-        box.appendChild(el("div", summary, "font-size:13px;color:#555"));
-      } else {
-        var ed = el("div", null, "");
-        ed.id = "permUserWhEditor";
-        renderWhEditor(ed, currentUser.allWarehouses || [], cur.warehouses, function () {
-          userWhDraft = { mode: "custom", warehouses: cur.warehouses };
-          renderUserWarehouses();
-        }, "usr-" + u.id);
-        box.appendChild(ed);
+      var eff = currentUser.effectiveWarehouses;
+      var lines = [];
+      if (grp) {
+        var gvis = Object.keys(grp.warehouses || {}).filter(function (c) { return grp.warehouses[c] && grp.warehouses[c].view; }).sort();
+        lines.push(gvis.length ? ('กลุ่ม "' + grp.name + '" กำหนดคลังไว้: ' + gvis.join(", "))
+                               : ('⚠️ กลุ่ม "' + grp.name + '" ยังไม่ได้กำหนดคลังเลย · ติ๊กคลังด้านล่างเพื่อกำหนดเฉพาะคนนี้ หรือไปตั้งคลังของกลุ่มที่แท็บ "ตามกลุ่ม"'));
       }
+      if (cur.mode === "custom") {
+        var mine = Object.keys(cur.warehouses || {}).filter(function (c) { return cur.warehouses[c] && cur.warehouses[c].view; }).sort();
+        lines.push("ตอนนี้: กำหนดคลังเฉพาะคนนี้" + (mine.length ? " (" + mine.join(", ") + ")" : " (ยังไม่ได้ติ๊กคลังที่ดูได้)"));
+      } else if (eff === null || eff === undefined) {
+        lines.push(u.role === "sales" ? "ตอนนี้: ใช้คลังที่กำหนดให้ฝ่ายขายในข้อมูลผู้ใช้" : "ตอนนี้: เห็นได้ทุกคลัง (ตามกลุ่มพื้นฐาน)");
+      } else {
+        var vis = Object.keys(eff).filter(function (c) { return eff[c] && eff[c].view; }).sort();
+        lines.push(vis.length ? ("ตอนนี้: ใช้คลังตามกลุ่ม · มองเห็น " + vis.join(", ")) : "ตอนนี้: ใช้คลังตามกลุ่ม · ยังไม่มีคลังที่มองเห็นได้");
+      }
+      lines.push('ติ๊กคลังหรือสิทธิ์ใดก็ได้ ระบบจะเปลี่ยนเป็น "กำหนดคลังเฉพาะคนนี้" ให้อัตโนมัติ แล้วกด 💾 บันทึกสิทธิ์รายผู้ใช้');
+      var st = el("div", lines.join("\n"), "font-size:13px;color:#555;white-space:pre-line;margin-bottom:4px");
+      st.id = "permUserWhStatus";
+      box.appendChild(st);
+      // UO-42: always show the checkboxes; ticking one switches to custom mode automatically.
+      var shown = cur.mode === "custom" ? cur.warehouses : cloneWh(eff || {});
+      var ed = el("div", null, "");
+      ed.id = "permUserWhEditor";
+      renderWhEditor(ed, currentUser.allWarehouses || [], shown, function () {
+        userWhDraft = { mode: "custom", warehouses: shown };
+        renderUserWarehouses();
+      }, "usr-" + u.id);
+      box.appendChild(ed);
     }
     function renderUser() {
       var box = $("permUserBox"); box.textContent = "";
@@ -1637,6 +1812,10 @@
           if (groupChanged) await saveUserGroup();
           var saveBody = { features: userDraft };
           if (userWhDraft) saveBody.warehouseOverride = userWhDraft;
+          else if ($("permUserWhMode") && $("permUserWhMode").value === "custom" &&
+                   (!currentUser.warehouseSetting || currentUser.warehouseSetting.mode !== "custom")) {
+            saveBody.warehouseOverride = { mode: "custom", warehouses: {} };
+          }
           var d = await api("/api/admin/permissions/users/" + targetId, { method: "PUT", body: saveBody });
           if (!currentUser || String(currentUser.user.id) !== String(targetId)) return;
           ++userLoadSeq;

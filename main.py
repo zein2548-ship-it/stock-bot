@@ -672,6 +672,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["permission_group"] = None if is_admin else permissions.user_group_id(int(r["id"]))
             item["groupLabel"] = permissions.user_group_display(r)
             item["groupName"] = permissions.user_group_label(r)
+            if not is_admin and item["permission_group"]:
+                # UO-42: let the edit-user form show/set warehouses for custom-group members
+                item["warehouseSetting"] = permissions.user_wh_setting(int(r["id"]))
+                item["effectiveWarehouses"] = permissions.effective_warehouses(r)
             ov = overrides.get(int(r["id"]))
             item.update(db.effective_product_permissions(r["role"], ov))
             item["productPermsOverridden"] = bool(ov) and r["role"] != "admin"
@@ -693,7 +697,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "roleLabels": permissions.role_labels(),
              "baseRoleLabels": dict(permissions.ROLE_LABELS),
              "groups": [{"id": g["id"], "name": g["name"], "base": g["base"],
-                         "baseLabel": permissions.ROLE_LABELS.get(g["base"], "")}
+                         "baseLabel": permissions.ROLE_LABELS.get(g["base"], ""),
+                         "warehouses": g.get("warehouses") or {}}
                         for g in permissions.groups_public()]},
             headers={"Cache-Control": "no-store"},
         )
@@ -767,6 +772,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 role = "sales"
         return _validate_role(role), {"specified": specified, "group": gid, "actor": int(actor_id)}
 
+    async def _uo42_apply_form_warehouses(user_id: int, payload: Any, actor_id: int) -> None:
+        """UO-42: the add/edit user form can set warehouses for a member of a custom group.
+
+        Saved as the per-user warehouse override (perm_user_wh), which effective_warehouses honours.
+        """
+        if "warehouse_override" not in payload.model_fields_set or payload.warehouse_override is None:
+            return
+        permissions.invalidate()
+        await permissions.ensure_loaded(force=True)
+        target = await db.get_admin_user(user_id)
+        if not target or target["role"] == "admin" or permissions.user_group_id(int(user_id)) is None:
+            return
+        wo = payload.warehouse_override
+        mode = str(wo.get("mode") or "inherit")
+        try:
+            await permissions.save_user_warehouses(int(user_id), mode, wo.get("warehouses"), int(actor_id))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+
     async def _uo40_user_response(user: dict[str, Any]) -> dict[str, Any]:
         permissions.invalidate()
         await permissions.ensure_loaded(force=True)
@@ -794,6 +818,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                               if getattr(db, "_pool", None) is not None else {}))
         except db.AdminUserError as exc:
             raise _db_admin_error(exc) from exc
+        await _uo42_apply_form_warehouses(int(created["id"]), payload, int(me["id"]))
         return JSONResponse({"ok": True, "user": await _uo40_user_response(created)}, status_code=201,
                             headers={"Cache-Control": "no-store"})
 
@@ -805,6 +830,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         email = _validate_email(payload.email)
         role, group_change = await _uo40_resolve_user_group(payload, int(me["id"]))
         codes = _validate_codes(payload.warehouse_codes)
+        await permissions.ensure_loaded(force=True)
+        uo42_prev_group = permissions.user_group_id(int(user_id))
         if user_id == me["id"] and (role != "admin" or group_change["group"]):
             raise _admin_error(400, "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้")
         try:
@@ -813,6 +840,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                               if getattr(db, "_pool", None) is not None else {}))
         except db.AdminUserError as exc:
             raise _db_admin_error(exc) from exc
+        permissions.invalidate()
+        await permissions.ensure_loaded(force=True)
+        if (uo42_prev_group is not None and permissions.user_group_id(int(user_id)) is None
+                and permissions.user_wh_setting(int(user_id))["mode"] == "custom"):
+            # UO-42: leaving a custom group drops a per-user warehouse override made for that group,
+            # so the built-in role's own warehouse list applies again.
+            await permissions.save_user_warehouses(user_id, "inherit", None, int(me["id"]))
+        await _uo42_apply_form_warehouses(user_id, payload, int(me["id"]))
         return JSONResponse({"ok": True, "user": await _uo40_user_response(updated)}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users/{user_id}/active")
@@ -4185,6 +4220,7 @@ class AdminCreateUserRequest(BaseModel):
     role: str = Field(default="viewer", max_length=32)
     warehouse_codes: list[str] | None = Field(default=None)
     permission_group: str | None = Field(default=None, max_length=128)
+    warehouse_override: dict[str, Any] | None = None  # UO-42: per-user warehouse override for custom-group members
 
 
 class AdminUpdateUserRequest(BaseModel):
@@ -4193,6 +4229,7 @@ class AdminUpdateUserRequest(BaseModel):
     role: str = Field(default="viewer", max_length=32)
     warehouse_codes: list[str] | None = Field(default=None)
     permission_group: str | None = Field(default=None, max_length=128)
+    warehouse_override: dict[str, Any] | None = None  # UO-42: per-user warehouse override for custom-group members
 
 
 class AdminProductPermRequest(BaseModel):
