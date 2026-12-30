@@ -295,7 +295,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "user": {"id": target["id"], "username": target["username"],
                                      "full_name": target.get("full_name"), "role": target["role"],
                                      "is_active": bool(target.get("is_active", True))},
-                "items": items, "features": permissions.features_public()}
+                "items": items, "features": permissions.features_public(),
+                "group": permissions.user_group_id(int(target["id"])),
+                "groupLabel": permissions.user_group_label(target),
+                "roleLabel": permissions.role_label(target["role"]),
+                "groups": [{"id": g["id"], "name": g["name"], "base": g["base"]} for g in permissions.groups_public()]}
 
     @app.get("/api/admin/permissions/users/{user_id}")
     async def uo37_user_get(user_id: int, request: Request) -> JSONResponse:
@@ -331,6 +335,122 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         target = await db.get_admin_user(user_id)
         out = await _uo37_user_payload(target)
         out["message"] = "บันทึกสิทธิ์ของผู้ใช้แล้ว"
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    # ---------------------------------------------------------- UO-38: custom permission groups / positions
+    async def _uo38_groups_payload() -> dict[str, Any]:
+        await permissions.ensure_loaded(force=True)
+        users = await db.list_users_with_warehouses()
+        members = permissions.members_by_group()
+        groups = permissions.groups_public()
+        for g in groups:
+            ids = set(members.get(g["id"], []))
+            g["members"] = [{"id": u["id"], "username": u["username"], "full_name": u.get("full_name"),
+                             "role": u["role"]} for u in users if int(u["id"]) in ids]
+            g["memberCount"] = len(g["members"])
+        builtin = []
+        for role in permissions.ROLES:
+            cnt = 0
+            for u in users:
+                if u["role"] != role:
+                    continue
+                if role != "admin" and permissions.user_group_id(int(u["id"])):
+                    continue
+                cnt += 1
+            builtin.append({"id": role, "name": permissions.role_label(role),
+                            "defaultName": permissions.ROLE_LABELS[role], "memberCount": cnt,
+                            "renameable": role in permissions.EDITABLE_ROLES})
+        return {"ok": True, "groups": groups, "builtin": builtin, "features": permissions.features_public(),
+                "roleLabels": permissions.role_labels(), "matrix": permissions.role_matrix(),
+                "baseRoles": list(permissions.EDITABLE_ROLES)}
+
+    async def _uo38_body(request: Request) -> dict[str, Any]:
+        try:
+            body = await request.json()
+        except Exception:
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        return body
+
+    @app.get("/api/admin/permissions/groups")
+    async def uo38_groups_get(request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        return JSONResponse(await _uo38_groups_payload(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/permissions/groups")
+    async def uo38_groups_create(request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        try:
+            gid = await permissions.create_group(body.get("name"), body.get("base"), int(me["id"]),
+                                                 body.get("copyFrom") or None)
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        out = await _uo38_groups_payload()
+        out.update({"id": gid, "message": "สร้างกลุ่มแล้ว"})
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/permissions/groups/{gid}")
+    async def uo38_groups_update(gid: str, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        feats = body.get("features") or {}
+        if not isinstance(feats, dict):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        try:
+            if gid in permissions.EDITABLE_ROLES:
+                if "name" not in body:
+                    raise ValueError("ไม่มีชื่อกลุ่ม")
+                await permissions.rename_builtin(gid, body.get("name"), int(me["id"]))
+            elif gid == "admin":
+                raise ValueError("กลุ่มผู้ดูแลระบบเปลี่ยนชื่อหรือแก้ไขไม่ได้")
+            else:
+                await permissions.update_group(gid, int(me["id"]), body.get("name") if "name" in body else None,
+                                               feats, bool(body.get("resetToBase")))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        out = await _uo38_groups_payload()
+        out["message"] = "บันทึกกลุ่มแล้ว"
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/permissions/groups/{gid}")
+    async def uo38_groups_delete(gid: str, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        if gid in permissions.ROLES:
+            raise _admin_error(400, "กลุ่มพื้นฐานลบไม่ได้ (เปลี่ยนชื่อได้เฉพาะ ฝ่ายขาย / พนักงานคลัง / ผู้ดูข้อมูล)")
+        try:
+            moved = await permissions.delete_group(gid, int(me["id"]))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        out = await _uo38_groups_payload()
+        out["moved"] = len(moved)
+        out["message"] = ("ลบกลุ่มแล้ว" + (f" · ย้ายสมาชิก {len(moved)} คนกลับไปใช้สิทธิ์ตามตำแหน่งเดิม" if moved else ""))
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/permissions/users/{user_id}/group")
+    async def uo38_user_group_put(user_id: int, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        if target["role"] == "admin":
+            raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่ม")
+        body = await _uo38_body(request)
+        gid = body.get("group")
+        if gid is not None and not isinstance(gid, str):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        try:
+            await permissions.assign_user_group(user_id, gid or None, int(me["id"]))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        target = await db.get_admin_user(user_id)
+        out = await _uo37_user_payload(target)
+        out["message"] = "บันทึกกลุ่มของผู้ใช้แล้ว"
         return JSONResponse(out, headers={"Cache-Control": "no-store"})
 
     # ---------------------------------------------------------- web admin: user management
@@ -13005,9 +13125,16 @@ async def _uo37_permission_command(text: str, user: dict[str, Any], line_user_id
     mine = low in ("สิทธิ์ของฉัน", "สิทธิของฉัน", "my permissions")
     admin_cmd = low in ("ตั้งสิทธิ์", "ตั้งสิทธิ", "สิทธิ์การใช้งาน") or \
         low.startswith(("ตั้งสิทธิ์ ", "ตั้งสิทธิ ", "สิทธิ์ ", "สิทธิ "))
-    if not mine and not admin_cmd:
+    group_cmd = low == "ตั้งกลุ่ม" or low.startswith("ตั้งกลุ่ม ") or low in ("กลุ่มสิทธิ์", "กลุ่มสิทธิ")
+    if not mine and not admin_cmd and not group_cmd:
         return None
     await permissions.ensure_loaded()
+    if group_cmd:
+        if not (user.get("role") == "admin" and user.get("is_active", True)):
+            await _log(text, user, line_user_id, None, "perm_admin_forbidden")
+            return [flex.text_message("⛔ ตั้งกลุ่มได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")]
+        await _log(text, user, line_user_id, None, "perm_group_assign")
+        return await _uo38_assign_group_command(t, user, s)
     if mine:
         await _log(text, user, line_user_id, None, "perm_mine")
         return [_uo37_user_card(user, own=True)]
@@ -13028,7 +13155,7 @@ async def _uo37_permission_command(text: str, user: dict[str, Any], line_user_id
         if target is None:
             return [flex.text_message(f"ไม่พบผู้ใช้ \"{arg}\" ครับ\nพิมพ์  สิทธิ์ <ชื่อผู้ใช้>  เช่น  สิทธิ์ user1")]
         return [_uo37_user_card(target, own=False, s=s)]
-    return [_uo37_roles_card(s)]
+    return [await _uo38_roles_card_async(s)]
 
 
 def _uo37_uri_button(s: Settings | None, label: str, path: str) -> dict[str, Any] | None:
@@ -13039,7 +13166,7 @@ def _uo37_uri_button(s: Settings | None, label: str, path: str) -> dict[str, Any
             "action": {"type": "uri", "label": label[:20], "uri": url}}
 
 
-def _uo37_roles_card(s: Settings) -> dict[str, Any]:
+def _uo37_roles_lines() -> list[dict[str, Any]]:
     matrix = permissions.role_matrix()
     body: list[dict[str, Any]] = [
         {"type": "text", "text": "🔐 สิทธิ์การใช้งานตามกลุ่ม", "weight": "bold", "size": "lg"},
@@ -13051,8 +13178,111 @@ def _uo37_roles_card(s: Settings) -> dict[str, Any]:
         n = sum(1 for f in editable if matrix[role][f["key"]]["allowed"])
         changed = sum(1 for f in editable if matrix[role][f["key"]]["source"] == "role")
         body.append({"type": "text", "size": "sm", "wrap": True,
-                     "text": f"• {permissions.ROLE_LABELS[role]}: ใช้ได้ {n}/{len(editable)} เมนู"
+                     "text": f"• {permissions.role_label(role)}: ใช้ได้ {n}/{len(editable)} เมนู"
                               + (f" (ปรับเอง {changed})" if changed else " (ค่าเริ่มต้น)")})
+    return body
+
+
+async def _uo38_roles_card_async(s: Settings) -> dict[str, Any]:
+    data = await _uo38_group_counts()
+    body = _uo37_roles_lines()
+    editable = [f for f in permissions.FEATURES if not f["locked"]]
+    for i, role in enumerate(("sales", "warehouse", "viewer")):
+        body[2 + i]["text"] += f" · {data['builtin'].get(role, 0)} คน"
+    groups = permissions.groups_public()
+    if groups:
+        body.append({"type": "separator", "margin": "sm"})
+        body.append({"type": "text", "text": "👥 กลุ่มที่สร้างเอง", "weight": "bold", "size": "sm", "margin": "sm"})
+        members = permissions.members_by_group()
+        for g in groups[:MAX_LINE_GROUPS]:
+            gm = g["matrix"]
+            n = sum(1 for f in editable if gm[f["key"]]["allowed"])
+            body.append({"type": "text", "size": "sm", "wrap": True,
+                         "text": f"• {g['name']} (ต้นแบบ {permissions.role_label(g['base'])}): "
+                                 f"ใช้ได้ {n}/{len(editable)} เมนู · {len(members.get(g['id'], []))} คน"})
+        if len(groups) > MAX_LINE_GROUPS:
+            body.append({"type": "text", "size": "xs", "text": f"… และอีก {len(groups) - MAX_LINE_GROUPS} กลุ่ม (ดูบนเว็บ)"})
+    else:
+        body.append({"type": "text", "size": "xs", "wrap": True, "color": "#666666", "margin": "sm",
+                     "text": "ยังไม่มีกลุ่มที่สร้างเอง · เพิ่มกลุ่มได้บนเว็บ ปุ่ม ➕ เพิ่มกลุ่ม/ตำแหน่ง"})
+    body.append({"type": "text", "size": "xs", "wrap": True, "color": "#666666", "margin": "sm",
+                 "text": "ดูรายคน: พิมพ์  สิทธิ์ <ชื่อผู้ใช้>\n"
+                         "กำหนดกลุ่มให้ผู้ใช้: พิมพ์  ตั้งกลุ่ม <ชื่อผู้ใช้> <ชื่อกลุ่ม>\n"
+                         "คืนเป็นตามตำแหน่ง: พิมพ์  ตั้งกลุ่ม <ชื่อผู้ใช้> ตามตำแหน่ง\n"
+                         "เพิ่ม/แก้/ลบกลุ่ม: เปิดหน้าเว็บ /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน: ตามกลุ่ม"})
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "spacing": "sm",
+                                                          "contents": body}}
+    btn = _uo37_uri_button(s, "🔐 เปิดหน้าตั้งค่าสิทธิ์", "/admin/users?tab=permissions")
+    if btn:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [btn]}
+    return flex._flex("สิทธิ์การใช้งาน", bubble) if hasattr(flex, "_flex") else {
+        "type": "flex", "altText": "สิทธิ์การใช้งาน", "contents": bubble}
+
+
+MAX_LINE_GROUPS = 20
+
+
+async def _uo38_group_counts() -> dict[str, Any]:
+    users = await db.list_users_with_warehouses()
+    builtin: dict[str, int] = {}
+    for u in users:
+        role = u["role"]
+        if role != "admin" and permissions.user_group_id(int(u["id"])):
+            continue
+        builtin[role] = builtin.get(role, 0) + 1
+    return {"builtin": builtin}
+
+
+async def _uo38_assign_group_command(t: str, actor: dict[str, Any], s: Settings) -> list[dict[str, Any]]:
+    usage = ("วิธีใช้:  ตั้งกลุ่ม <ชื่อผู้ใช้> <ชื่อกลุ่ม>\n"
+             "เช่น  ตั้งกลุ่ม sale1 หัวหน้าฝ่ายขาย\n"
+             "คืนเป็นตามตำแหน่ง:  ตั้งกลุ่ม sale1 ตามตำแหน่ง\n"
+             "ดูรายชื่อกลุ่ม: พิมพ์  ตั้งสิทธิ์")
+    rest = t[len("ตั้งกลุ่ม"):].strip() if t.lower().startswith("ตั้งกลุ่ม") else ""
+    if not rest:
+        return [await _uo38_roles_card_async(s), flex.text_message(usage)]
+    parts = rest.split(" ", 1)
+    if len(parts) < 2 or not parts[1].strip():
+        return [flex.text_message("กรุณาระบุชื่อกลุ่มด้วยครับ\n" + usage)]
+    uname, gname = parts[0].strip(), parts[1].strip()
+    target = await db.get_user_by_username(uname)
+    if target is None:
+        users = await db.list_users_with_warehouses()
+        target = next((u for u in users if str(u.get("full_name") or "").strip() == uname), None)
+    if target is None:
+        return [flex.text_message(f'ไม่พบผู้ใช้ "{uname}" ครับ\n' + usage)]
+    if target["role"] == "admin":
+        return [flex.text_message("ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่มครับ")]
+    gid: str | None = None
+    if gname not in ("ตามตำแหน่ง", "ตามกลุ่มเดิม", "ค่าเริ่มต้น", "-", "ไม่มี"):
+        gid = permissions.find_group_by_name(gname)
+        if gid is None:
+            b = permissions.builtin_by_name(gname)
+            if b == "admin":
+                return [flex.text_message("กำหนดให้เป็นผู้ดูแลระบบด้วยคำสั่งนี้ไม่ได้ครับ เปลี่ยนตำแหน่งได้ที่หน้าจัดการผู้ใช้")]
+            if b is not None and b != target["role"]:
+                return [flex.text_message(
+                    f'"{gname}" เป็นตำแหน่งพื้นฐาน ถ้าต้องการเปลี่ยนตำแหน่งของผู้ใช้ ให้แก้ที่หน้าจัดการผู้ใช้ครับ\n'
+                    "ถ้าต้องการใช้กลุ่มที่สร้างเอง ให้พิมพ์ชื่อกลุ่มนั้น")]
+            if b is None:
+                names = [g["name"] for g in permissions.groups_public()]
+                return [flex.text_message(f'ไม่พบกลุ่ม "{gname}" ครับ\n'
+                                          + ("กลุ่มที่มี: " + ", ".join(names) if names else
+                                             "ยังไม่มีกลุ่มที่สร้างเอง เพิ่มได้บนเว็บ /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน: ตามกลุ่ม")
+                                          + "\n" + usage)]
+    try:
+        await permissions.assign_user_group(int(target["id"]), gid, int(actor["id"]))
+    except ValueError as exc:
+        return [flex.text_message("⛔ " + str(exc))]
+    target = await db.get_admin_user(int(target["id"])) or target
+    label = permissions.user_group_label(target)
+    head = f"✅ ตั้งกลุ่มของ {target['username']} เป็น \"{label}\" แล้ว"
+    card = _uo37_user_card(target, own=False, s=s)
+    return [flex.text_message(head), card]
+
+
+def _uo37_roles_card(s: Settings) -> dict[str, Any]:
+    body = _uo37_roles_lines()
     body.append({"type": "text", "size": "xs", "wrap": True, "color": "#666666",
                  "text": "ดูรายคน: พิมพ์  สิทธิ์ <ชื่อผู้ใช้>\nแก้ไข: เปิดหน้าเว็บ /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน"})
     bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "spacing": "sm",
@@ -13067,12 +13297,14 @@ def _uo37_roles_card(s: Settings) -> dict[str, Any]:
 def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None) -> dict[str, Any]:
     role = user.get("role")
     src_th = {"admin": "admin", "user": "เฉพาะคน", "legacy": "เฉพาะคน", "role": "กลุ่ม", "default": "ค่าเริ่มต้น",
-              "locked": "ล็อก", "inactive": "ปิดใช้งาน"}
+              "locked": "ล็อก", "inactive": "ปิดใช้งาน", "group": "กลุ่ม"}
     title = "🔐 สิทธิ์ของฉัน" if own else f"🔐 สิทธิ์ของ {user.get('username')}"
     body: list[dict[str, Any]] = [
         {"type": "text", "text": title, "weight": "bold", "size": "lg"},
         {"type": "text", "size": "xs", "color": "#666666", "wrap": True,
-         "text": f"{user.get('full_name') or ''} · {permissions.ROLE_LABELS.get(role, role)}"
+         "text": f"{user.get('full_name') or ''} · ตำแหน่ง {permissions.role_label(role)}"
+                  + (f" · กลุ่ม {permissions.user_group_label(user)}"
+                     if role != "admin" and permissions.user_group_id(user.get("id")) else "")
                   + ("" if user.get("is_active", True) else " · ปิดใช้งาน")},
         {"type": "separator", "margin": "sm"},
     ]

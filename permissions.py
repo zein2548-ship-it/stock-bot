@@ -23,6 +23,8 @@ log = logging.getLogger("stockbot.permissions")
 ROLE_EVENT = "perm_role_cfg"
 USER_EVENT = "perm_user_cfg"
 AUDIT_EVENT = "audit_perm_change"
+GROUPS_EVENT = "perm_groups_cfg"   # UO-38: custom groups/positions + built-in display names (latest row wins)
+USER_GROUP_EVENT = "perm_user_group"  # UO-38: {"target_user_id": N, "group": "g3"|null} (latest row per user wins)
 
 ROLES = ("admin", "warehouse", "sales", "viewer")
 EDITABLE_ROLES = ("sales", "warehouse", "viewer")
@@ -85,10 +87,14 @@ FEATURES: list[dict[str, Any]] = [
 FEATURE_BY_KEY = {f["key"]: f for f in FEATURES}
 LEGACY_FEATURES = {f["legacy"]: f["key"] for f in FEATURES if f["legacy"]}
 
+GROUP_NAME_MAX = 40
+MAX_GROUPS = 30
+
 DENIED_MSG = ("บัญชีของคุณไม่มีสิทธิ์ใช้เมนูนี้ (ผู้ดูแลระบบปิดสิทธิ์ไว้) "
               "พิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของบัญชี")
 
-_CACHE: dict[str, Any] = {"at": 0.0, "loaded": False, "roles": {}, "users": {}, "legacy": {}}
+_CACHE: dict[str, Any] = {"at": 0.0, "loaded": False, "roles": {}, "users": {}, "legacy": {},
+                         "groups": {}, "labels": {}, "user_groups": {}, "next_group": 1}
 CACHE_TTL = 0.0  # reload on each ensure_loaded so legacy toggles and other instances apply immediately
 
 
@@ -167,7 +173,48 @@ async def _load(conn: Any = None) -> None:
             v = d.get({"logistics": "can_manage_logistics", "ocr": "can_manage_ocr", "cost": "can_view_cost"}[kind])
             if isinstance(v, bool):
                 slot[kind] = (int(r["id"]), v)
-    _CACHE.update({"roles": roles, "users": users, "legacy": legacy, "loaded": True, "at": time.monotonic()})
+    groups: dict[str, dict[str, Any]] = {}
+    labels: dict[str, str] = {}
+    next_group = 1
+    grow = await _one(
+        "SELECT id, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id DESC LIMIT 1", (GROUPS_EVENT,))
+    if grow:
+        d = _parse(grow["raw_query"]) or {}
+        for gid, g in (d.get("groups") or {}).items():
+            if not isinstance(g, dict) or g.get("base") not in EDITABLE_ROLES:
+                continue
+            name = str(g.get("name") or "").strip()
+            if not name:
+                continue
+            feats = g.get("features") if isinstance(g.get("features"), dict) else {}
+            groups[str(gid)] = {"name": name[:GROUP_NAME_MAX], "base": g["base"], "features": {
+                k: v for k, v in feats.items()
+                if k in FEATURE_BY_KEY and isinstance(v, bool) and not FEATURE_BY_KEY[k]["locked"]}}
+            try:
+                next_group = max(next_group, int(str(gid).lstrip("g")) + 1)
+            except Exception:
+                pass
+        for role, lab in (d.get("labels") or {}).items():
+            if role in EDITABLE_ROLES and isinstance(lab, str) and lab.strip():
+                labels[role] = lab.strip()[:GROUP_NAME_MAX]
+        try:
+            next_group = max(next_group, int(d.get("next") or 1))
+        except Exception:
+            pass
+    user_groups: dict[int, str | None] = {}
+    for r in await _all(
+            "SELECT id, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC", (USER_GROUP_EVENT,)):
+        d = _parse(r["raw_query"])
+        if not d:
+            continue
+        try:
+            tid = int(d["target_user_id"])
+        except Exception:
+            continue
+        g = d.get("group")
+        user_groups[tid] = str(g) if isinstance(g, str) and g else None
+    _CACHE.update({"roles": roles, "users": users, "legacy": legacy, "groups": groups, "labels": labels,
+                   "user_groups": user_groups, "next_group": next_group, "loaded": True, "at": time.monotonic()})
 
 
 def _pool_key() -> Any:
@@ -182,8 +229,10 @@ async def ensure_loaded(force: bool = False, conn: Any = None) -> None:
     pool = _pool_key()
     if pool is None:
         # No database (unit tests with fakes): behave exactly like the defaults.
-        if _CACHE["loaded"] or _CACHE["roles"] or _CACHE["users"] or _CACHE["legacy"]:
-            _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "loaded": False})
+        if _CACHE["loaded"] or _CACHE["roles"] or _CACHE["users"] or _CACHE["legacy"] or _CACHE.get("groups") \
+                or _CACHE.get("user_groups"):
+            _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "groups": {}, "labels": {}, "user_groups": {},
+                           "next_group": 1, "loaded": False})
         return
     if _CACHE.get("pool") is not pool:
         force = True
@@ -196,7 +245,8 @@ async def ensure_loaded(force: bool = False, conn: Any = None) -> None:
         if _CACHE["loaded"] and _CACHE.get("pool") is pool:
             _CACHE["at"] = time.monotonic()
         else:
-            _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "loaded": False, "pool": None})
+            _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "groups": {}, "labels": {}, "user_groups": {},
+                           "next_group": 1, "loaded": False, "pool": None})
             log.debug("permission load failed, using defaults: %s", exc)
 
 
@@ -235,6 +285,17 @@ def explain(user: dict[str, Any] | None, feature: str) -> dict[str, Any]:
     v = ((_CACHE["users"].get(uid) or {}).get("features") or {}).get(feature)
     if v in ("allow", "deny"):
         return {"allowed": v == "allow", "source": "user"}
+    g = user_group(uid)
+    if g is not None:
+        gv = g["features"].get(feature)
+        if isinstance(gv, bool):
+            return {"allowed": gv, "source": "group"}
+        return _role_effective(g["base"], feature)
+    return _role_effective(role, feature)
+
+
+def _role_effective(role: Any, feature: str) -> dict[str, Any]:
+    f = FEATURE_BY_KEY[feature]
     rv = (_CACHE["roles"].get(role) or {}).get(feature)
     if isinstance(rv, bool):
         return {"allowed": rv, "source": "role"}
@@ -351,3 +412,250 @@ async def save_user(target_id: int, changes: dict[str, Any], actor_id: int, rese
                          {"scope": "user", "target_user_id": target_id, "changes": changes, "reset": reset})
     invalidate()
     await ensure_loaded(force=True)
+
+
+# ------------------------------------------------------------------ UO-38: custom groups / positions
+def role_label(role: Any) -> str:
+    """Display name of a built-in role group (admin can rename sales / warehouse / viewer)."""
+    if role in EDITABLE_ROLES:
+        lab = (_CACHE.get("labels") or {}).get(role)
+        if lab:
+            return lab
+    return ROLE_LABELS.get(role, str(role))
+
+
+def role_labels() -> dict[str, str]:
+    return {r: role_label(r) for r in ROLES}
+
+
+def user_group_id(uid: Any) -> str | None:
+    try:
+        uid = int(uid)
+    except Exception:
+        return None
+    gid = (_CACHE.get("user_groups") or {}).get(uid)
+    return gid if gid and gid in (_CACHE.get("groups") or {}) else None
+
+
+def user_group(uid: Any) -> dict[str, Any] | None:
+    gid = user_group_id(uid)
+    return (_CACHE["groups"][gid] if gid else None)
+
+
+def group_name(gid: str) -> str:
+    g = (_CACHE.get("groups") or {}).get(gid)
+    return g["name"] if g else ""
+
+
+def user_group_label(user: dict[str, Any] | None) -> str:
+    """Name of the permission group a user effectively belongs to."""
+    if not user:
+        return ""
+    if user.get("role") == "admin":
+        return ROLE_LABELS["admin"]
+    try:
+        g = user_group(int(user["id"]))
+    except Exception:
+        g = None
+    return g["name"] if g else role_label(user.get("role"))
+
+
+def group_matrix(gid: str) -> dict[str, dict[str, Any]]:
+    g = _CACHE["groups"][gid]
+    out: dict[str, dict[str, Any]] = {}
+    for f in FEATURES:
+        if f["locked"]:
+            out[f["key"]] = {"allowed": False, "source": "locked"}
+            continue
+        gv = g["features"].get(f["key"])
+        if isinstance(gv, bool):
+            out[f["key"]] = {"allowed": gv, "source": "group"}
+        else:
+            e = _role_effective(g["base"], f["key"])
+            out[f["key"]] = {"allowed": e["allowed"], "source": e["source"]}
+    return out
+
+
+def groups_public() -> list[dict[str, Any]]:
+    out = []
+    for gid, g in sorted((_CACHE.get("groups") or {}).items(), key=lambda kv: int(kv[0][1:] or 0)
+                         if kv[0][1:].isdigit() else 0):
+        out.append({"id": gid, "name": g["name"], "base": g["base"], "baseLabel": role_label(g["base"]),
+                    "matrix": group_matrix(gid)})
+    return out
+
+
+def find_group_by_name(name: str) -> str | None:
+    want = " ".join(str(name or "").split()).lower()
+    for gid, g in (_CACHE.get("groups") or {}).items():
+        if " ".join(g["name"].split()).lower() == want:
+            return gid
+    return None
+
+
+def builtin_by_name(name: str) -> str | None:
+    want = " ".join(str(name or "").split()).lower()
+    for r in EDITABLE_ROLES:
+        if want in (role_label(r).lower(), ROLE_LABELS[r].lower(), r):
+            return r
+    if want in (ROLE_LABELS["admin"].lower(), "admin"):
+        return "admin"
+    return None
+
+
+def _clean_name(name: Any) -> str:
+    n = " ".join(str(name or "").split())
+    if not n:
+        raise ValueError("กรุณาใส่ชื่อกลุ่ม")
+    if len(n) > GROUP_NAME_MAX:
+        raise ValueError(f"ชื่อกลุ่มยาวได้ไม่เกิน {GROUP_NAME_MAX} ตัวอักษร")
+    return n
+
+
+def _check_unique(name: str, skip_gid: str | None = None, skip_role: str | None = None) -> None:
+    low = name.lower()
+    for r in ROLES:
+        if r != skip_role and low in (role_label(r).lower(), ROLE_LABELS[r].lower(), r):
+            raise ValueError(f'มีกลุ่มชื่อ "{name}" อยู่แล้ว กรุณาใช้ชื่ออื่น')
+    for gid, g in (_CACHE.get("groups") or {}).items():
+        if gid != skip_gid and g["name"].lower() == low:
+            raise ValueError(f'มีกลุ่มชื่อ "{name}" อยู่แล้ว กรุณาใช้ชื่ออื่น')
+
+
+def _groups_snapshot() -> dict[str, Any]:
+    return {"groups": {gid: {"name": g["name"], "base": g["base"], "features": dict(g["features"])}
+                       for gid, g in (_CACHE.get("groups") or {}).items()},
+            "labels": dict(_CACHE.get("labels") or {}),
+            "next": int(_CACHE.get("next_group") or 1)}
+
+
+async def _save_groups(snap: dict[str, Any], actor_id: int, audit: dict[str, Any]) -> None:
+    from app import db
+
+    payload = json.dumps(dict(snap, by=int(actor_id)), ensure_ascii=False)
+    await db.execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                     (int(actor_id), payload, GROUPS_EVENT))
+    await db.write_audit(AUDIT_EVENT, int(actor_id), audit)
+    invalidate()
+    await ensure_loaded(force=True)
+
+
+async def create_group(name: Any, base: Any, actor_id: int, copy_from: str | None = None) -> str:
+    await ensure_loaded(force=True)
+    name = _clean_name(name)
+    if base not in EDITABLE_ROLES:
+        raise ValueError("กลุ่มต้นแบบต้องเป็น ฝ่ายขาย / พนักงานคลัง / ผู้ดูข้อมูล")
+    if len(_CACHE.get("groups") or {}) >= MAX_GROUPS:
+        raise ValueError(f"สร้างกลุ่มได้ไม่เกิน {MAX_GROUPS} กลุ่ม")
+    _check_unique(name)
+    feats: dict[str, bool] = {}
+    src_group = (_CACHE.get("groups") or {}).get(copy_from) if copy_from else None
+    for f in FEATURES:
+        if f["locked"]:
+            continue
+        if src_group is not None:
+            gv = src_group["features"].get(f["key"])
+            feats[f["key"]] = gv if isinstance(gv, bool) else bool(_role_effective(src_group["base"], f["key"])["allowed"])
+        else:
+            feats[f["key"]] = bool(_role_effective(base, f["key"])["allowed"])
+    snap = _groups_snapshot()
+    gid = "g" + str(snap["next"])
+    snap["next"] = snap["next"] + 1
+    snap["groups"][gid] = {"name": name, "base": base, "features": feats}
+    await _save_groups(snap, actor_id, {"scope": "group_create", "group": gid, "name": name, "base": base,
+                                        "copy_from": copy_from})
+    return gid
+
+
+async def update_group(gid: str, actor_id: int, name: Any = None, features: dict[str, Any] | None = None,
+                       reset_to_base: bool = False) -> None:
+    await ensure_loaded(force=True)
+    gid = str(gid)
+    if gid not in (_CACHE.get("groups") or {}):
+        raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว)")
+    snap = _groups_snapshot()
+    g = snap["groups"][gid]
+    if name is not None:
+        new_name = _clean_name(name)
+        _check_unique(new_name, skip_gid=gid)
+        g["name"] = new_name
+    if reset_to_base:
+        g["features"] = {f["key"]: bool(_role_effective(g["base"], f["key"])["allowed"])
+                         for f in FEATURES if not f["locked"]}
+    for k, v in (features or {}).items():
+        f = FEATURE_BY_KEY.get(k)
+        if f is None:
+            raise ValueError("ไม่รู้จักเมนู " + str(k))
+        if f["locked"]:
+            raise ValueError("เมนูนี้ล็อกไว้เฉพาะผู้ดูแลระบบ แก้ไขไม่ได้")
+        if not isinstance(v, bool):
+            raise ValueError("ค่าสิทธิ์ต้องเป็น true/false")
+        g["features"][k] = v
+    await _save_groups(snap, actor_id, {"scope": "group_update", "group": gid, "name": g["name"],
+                                        "features": features or {}, "reset_to_base": reset_to_base})
+
+
+async def rename_builtin(role: str, name: Any, actor_id: int) -> None:
+    await ensure_loaded(force=True)
+    if role not in EDITABLE_ROLES:
+        raise ValueError("เปลี่ยนชื่อได้เฉพาะกลุ่ม ฝ่ายขาย / พนักงานคลัง / ผู้ดูข้อมูล")
+    snap = _groups_snapshot()
+    if name is None or not str(name).strip() or " ".join(str(name).split()) == ROLE_LABELS[role]:
+        snap["labels"].pop(role, None)
+        new_name = ROLE_LABELS[role]
+    else:
+        new_name = _clean_name(name)
+        _check_unique(new_name, skip_role=role)
+        snap["labels"][role] = new_name
+    await _save_groups(snap, actor_id, {"scope": "role_rename", "role": role, "name": new_name})
+
+
+async def _write_user_group(uid: int, gid: str | None, actor_id: int) -> None:
+    from app import db
+
+    payload = json.dumps({"target_user_id": int(uid), "group": gid, "by": int(actor_id)}, ensure_ascii=False)
+    await db.execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                     (int(actor_id), payload, USER_GROUP_EVENT))
+
+
+async def delete_group(gid: str, actor_id: int) -> list[int]:
+    """Delete a custom group; its members go back to their base-role group."""
+    await ensure_loaded(force=True)
+    gid = str(gid)
+    if gid not in (_CACHE.get("groups") or {}):
+        raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว)")
+    name = _CACHE["groups"][gid]["name"]
+    members = [uid for uid, g in (_CACHE.get("user_groups") or {}).items() if g == gid]
+    for uid in members:
+        await _write_user_group(uid, None, actor_id)
+    snap = _groups_snapshot()
+    snap["groups"].pop(gid, None)
+    await _save_groups(snap, actor_id, {"scope": "group_delete", "group": gid, "name": name,
+                                        "moved_members": members})
+    return members
+
+
+async def assign_user_group(uid: int, gid: str | None, actor_id: int) -> None:
+    await ensure_loaded(force=True)
+    uid = int(uid)
+    if gid is not None:
+        gid = str(gid)
+        if gid in ("", "none", "base"):
+            gid = None
+        elif gid not in (_CACHE.get("groups") or {}):
+            raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว)")
+    before = user_group_id(uid)
+    await _write_user_group(uid, gid, actor_id)
+    from app import db
+    await db.write_audit(AUDIT_EVENT, int(actor_id), {"scope": "user_group", "target_user_id": uid,
+                                                      "from": before, "to": gid})
+    invalidate()
+    await ensure_loaded(force=True)
+
+
+def members_by_group() -> dict[str, list[int]]:
+    out: dict[str, list[int]] = {gid: [] for gid in (_CACHE.get("groups") or {})}
+    for uid, gid in (_CACHE.get("user_groups") or {}).items():
+        if gid in out:
+            out[gid].append(uid)
+    return out

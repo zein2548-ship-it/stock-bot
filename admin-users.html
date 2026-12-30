@@ -221,12 +221,24 @@
             <button type="button" class="btn small" data-reset-role="warehouse">คืนค่าเริ่มต้นคลัง</button>
             <button type="button" class="btn small" data-reset-role="viewer">คืนค่าเริ่มต้นผู้ดูข้อมูล</button>
           </div>
+          <!-- UO-38: custom groups / positions -->
+          <div id="grpBox" style="border:1px solid #e3e8e5;border-radius:12px;padding:10px;margin-bottom:12px;background:#fafcfb">
+            <div style="font-weight:700;font-size:15px">👥 กลุ่ม / ตำแหน่ง</div>
+            <p class="hint" style="margin:4px 0 8px">เพิ่มกลุ่มหรือตำแหน่งใหม่ได้ เช่น "หัวหน้าฝ่ายขาย" หรือ "บัญชี" · กลุ่มใหม่เริ่มจากสิทธิ์ของกลุ่มต้นแบบที่เลือก แล้วปรับเปิด/ปิดทีละเมนูได้ · เปลี่ยนชื่อกลุ่มพื้นฐานได้ (ยกเว้นผู้ดูแลระบบ)</p>
+            <div id="grpList"></div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin-top:10px">
+              <input id="grpNewName" type="text" maxlength="40" placeholder="ชื่อกลุ่มใหม่ เช่น หัวหน้าฝ่ายขาย" style="flex:1 1 180px;min-width:0;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px" />
+              <select id="grpNewBase" aria-label="กลุ่มต้นแบบ" style="flex:0 1 170px;padding:10px;font-size:16px;border:1px solid #ccc;border-radius:8px"></select>
+              <button type="button" class="btn primary" id="grpAdd" style="min-height:42px">➕ เพิ่มกลุ่ม/ตำแหน่ง</button>
+            </div>
+          </div>
           <div id="permRolesBox"></div>
           <button type="button" class="btn primary" id="permRolesSave" style="margin-top:10px">💾 บันทึกสิทธิ์ตามกลุ่ม</button>
         </div>
         <div id="permUserView" hidden>
           <label for="permUserPick">เลือกผู้ใช้</label>
           <select id="permUserPick" style="width:100%;padding:10px;font-size:16px;margin:6px 0 10px"></select>
+          <div id="permUserGroupBox" style="border:1px solid #e3e8e5;border-radius:12px;padding:10px;margin-bottom:10px;background:#fafcfb"></div>
           <div id="permUserBox"></div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
             <button type="button" class="btn primary" id="permUserSave">💾 บันทึกสิทธิ์รายผู้ใช้</button>
@@ -859,8 +871,9 @@
   (function () {
     var CSRF = { "X-Requested-With": "stockbot-admin" };
     var ROLE_TH = { admin: "admin", sales: "ฝ่ายขาย", warehouse: "คลัง", viewer: "viewer" };
-    var SRC_TH = { admin: "ผู้ดูแลระบบ (สิทธิ์เต็ม)", user: "กำหนดเฉพาะคน", legacy: "กำหนดเฉพาะคน", role: "กลุ่ม", "default": "ค่าเริ่มต้น", locked: "เฉพาะผู้ดูแลระบบ", inactive: "บัญชีถูกปิด" };
+    var SRC_TH = { admin: "ผู้ดูแลระบบ (สิทธิ์เต็ม)", user: "กำหนดเฉพาะคน", legacy: "กำหนดเฉพาะคน", role: "กลุ่ม", "default": "ค่าเริ่มต้น", locked: "เฉพาะผู้ดูแลระบบ", inactive: "บัญชีถูกปิด", group: "กลุ่มที่กำหนด" };
     var features = [], matrix = null, roleDraft = {}, currentUser = null, userDraft = {};
+    var gdata = null, groupDraft = {}, editing = null; // editing = {kind:"group"|"role", id}
     function $(id) { return document.getElementById(id); }
     function msg(t, bad) { var m = $("permMsg"); m.textContent = t || ""; m.style.color = bad ? "#b00020" : "#1b5e20"; }
     async function api(path, opts) {
@@ -874,6 +887,14 @@
       return data;
     }
     function el(tag, text, style) { var n = document.createElement(tag); if (text != null) n.textContent = text; if (style) n.style.cssText = style; return n; }
+    function btn(text, style, fn) { var b = el("button", text, style); b.type = "button"; if (fn) b.addEventListener("click", fn); return b; }
+    var SMALL = "padding:8px 10px;min-height:40px;border-radius:8px;border:1px solid #ccc;background:#fff;font-size:14px;cursor:pointer;";
+    function label(role) {
+      if (gdata && gdata.roleLabels && gdata.roleLabels[role]) return gdata.roleLabels[role];
+      return ROLE_TH[role] || role;
+    }
+    function customGroups() { return (gdata && gdata.groups) || []; }
+    function findGroup(id) { return customGroups().filter(function (g) { return g.id === id; })[0] || null; }
     var usersMain = null;
     function show(which) {
       var panel = $("permPanel");
@@ -906,63 +927,237 @@
     }
     async function loadRoles() {
       try {
-        var d = await api("/api/admin/permissions/roles");
-        features = d.features; matrix = d.matrix; roleDraft = {};
+        var d = await api("/api/admin/permissions/groups");
+        gdata = d; features = d.features; matrix = d.matrix; roleDraft = {}; groupDraft = {};
+        if (editing && editing.kind === "group" && !findGroup(editing.id)) editing = null;
+        fillBaseSelect();
+        renderGroupList();
         renderRoles();
       } catch (e) { msg(e.message, true); }
     }
-    function roleVal(role, key) {
-      if (roleDraft[role] && key in roleDraft[role]) return roleDraft[role][key];
-      return matrix[role][key].allowed;
+    function fillBaseSelect() {
+      var sel = $("grpNewBase"); var prev = sel.value; sel.textContent = "";
+      ["sales", "warehouse", "viewer"].forEach(function (r) {
+        var o = document.createElement("option"); o.value = r; o.textContent = "ต้นแบบ: " + label(r); sel.appendChild(o);
+      });
+      if (prev) sel.value = prev;
+    }
+    function hasDraft() {
+      return Object.keys(roleDraft).some(function (r) { return Object.keys(roleDraft[r]).length; }) ||
+        Object.keys(groupDraft).some(function (g) { return Object.keys(groupDraft[g]).length; });
+    }
+    function renderGroupList() {
+      var box = $("grpList"); box.textContent = "";
+      if (!gdata) return;
+      function row(title, sub, actions, highlight) {
+        var r = el("div", null, "display:flex;gap:6px;flex-wrap:wrap;align-items:center;justify-content:space-between;max-width:100%;border-top:1px solid #e8ece9;padding:8px 0" + (highlight ? ";background:#eef6ff" : ""));
+        var left = el("div", null, "flex:1 1 160px;min-width:0");
+        left.appendChild(el("div", title, "font-weight:600;font-size:14px;word-break:break-word"));
+        if (sub) left.appendChild(el("div", sub, "font-size:12px;color:#666"));
+        r.appendChild(left);
+        var right = el("div", null, "display:flex;gap:6px;flex-wrap:wrap;flex:1 1 100%;max-width:100%");
+        actions.forEach(function (a) { right.appendChild(a); });
+        r.appendChild(right);
+        box.appendChild(r);
+      }
+      (gdata.builtin || []).forEach(function (b) {
+        var acts = [];
+        if (b.renameable) {
+          acts.push(btn("✏️ เปลี่ยนชื่อ", SMALL, function () { renameBuiltin(b); }));
+          if (b.name !== b.defaultName) acts.push(btn("คืนชื่อเดิม", SMALL, function () { saveBuiltinName(b.id, ""); }));
+        }
+        row((b.id === "admin" ? "🛡️ " : "• ") + b.name + (b.id === "admin" ? " (คงที่)" : ""),
+          "กลุ่มพื้นฐาน · " + b.memberCount + " คน" + (b.name !== b.defaultName ? " · ชื่อเดิม: " + b.defaultName : ""), acts, false);
+      });
+      customGroups().forEach(function (g) {
+        var isEd = editing && editing.kind === "group" && editing.id === g.id;
+        var acts = [
+          btn(isEd ? "กำลังแก้ไข" : "⚙️ แก้ไขสิทธิ์", SMALL + (isEd ? "background:#dbeafe;" : ""), function () {
+            if (hasDraft() && !confirm("มีการแก้ไขที่ยังไม่บันทึก ต้องการทิ้งแล้วไปแก้กลุ่มนี้หรือไม่?")) return;
+            roleDraft = {}; groupDraft = {}; editing = { kind: "group", id: g.id }; renderGroupList(); renderRoles();
+            $("permRolesBox").scrollIntoView({ behavior: "smooth", block: "start" });
+          }),
+          btn("✏️ เปลี่ยนชื่อ", SMALL, function () { renameGroup(g); }),
+          btn("🗑️ ลบ", SMALL + "color:#b00020;border-color:#e5a3a3;", function () { deleteGroup(g); })
+        ];
+        row("👥 " + g.name, "กลุ่มที่สร้างเอง · ต้นแบบ " + g.baseLabel + " · " + g.memberCount + " คน", acts, isEd);
+      });
+      if (!customGroups().length) box.appendChild(el("div", "ยังไม่มีกลุ่มที่สร้างเอง", "font-size:13px;color:#777;padding:6px 0"));
+    }
+    async function saveBuiltinName(role, name) {
+      try {
+        var d = await api("/api/admin/permissions/groups/" + encodeURIComponent(role), { method: "PUT", body: { name: name } });
+        gdata = d; renderGroupList(); fillBaseSelect(); renderRoles(); msg("เปลี่ยนชื่อกลุ่มแล้ว");
+      } catch (e) { msg(e.message, true); }
+    }
+    function renameBuiltin(b) {
+      var n = prompt("ชื่อใหม่ของกลุ่ม " + b.name, b.name);
+      if (n === null) return;
+      saveBuiltinName(b.id, n);
+    }
+    async function renameGroup(g) {
+      var n = prompt("ชื่อใหม่ของกลุ่ม " + g.name, g.name);
+      if (n === null || !n.trim() || n.trim() === g.name) return;
+      try {
+        var d = await api("/api/admin/permissions/groups/" + encodeURIComponent(g.id), { method: "PUT", body: { name: n.trim() } });
+        gdata = d; renderGroupList(); renderRoles(); msg("เปลี่ยนชื่อกลุ่มแล้ว");
+      } catch (e) { msg(e.message, true); }
+    }
+    async function deleteGroup(g) {
+      var t = 'ลบกลุ่ม "' + g.name + '" ?';
+      if (g.memberCount) t += "\nสมาชิก " + g.memberCount + " คนจะกลับไปใช้สิทธิ์ตามตำแหน่งเดิม";
+      if (!confirm(t)) return;
+      try {
+        var d = await api("/api/admin/permissions/groups/" + encodeURIComponent(g.id), { method: "DELETE" });
+        if (editing && editing.id === g.id) editing = null;
+        delete groupDraft[g.id];
+        gdata = d; renderGroupList(); renderRoles(); msg(d.message || "ลบกลุ่มแล้ว");
+      } catch (e) { msg(e.message, true); }
+    }
+    async function addGroup() {
+      var name = $("grpNewName").value.trim();
+      if (!name) { msg("กรุณาใส่ชื่อกลุ่มใหม่", true); $("grpNewName").focus(); return; }
+      try {
+        var d = await api("/api/admin/permissions/groups", { method: "POST", body: { name: name, base: $("grpNewBase").value } });
+        $("grpNewName").value = "";
+        gdata = d; features = d.features; matrix = d.matrix;
+        editing = { kind: "group", id: d.id };
+        renderGroupList(); fillBaseSelect(); renderRoles();
+        msg('สร้างกลุ่ม "' + name + '" แล้ว · ปรับสิทธิ์ของกลุ่มนี้ในตารางด้านล่าง แล้วกด 💾 บันทึกสิทธิ์ตามกลุ่ม');
+      } catch (e) { msg(e.message, true); }
+    }
+    function columns() {
+      var cols = [{ id: "sales", kind: "role" }, { id: "warehouse", kind: "role" }, { id: "viewer", kind: "role" }];
+      customGroups().forEach(function (g) { cols.push({ id: g.id, kind: "group", g: g }); });
+      return cols;
+    }
+    function colName(c) { return c.kind === "role" ? label(c.id) : c.g.name; }
+    function cellInfo(c, key) {
+      return c.kind === "role" ? matrix[c.id][key] : c.g.matrix[key];
+    }
+    function cellVal(c, key) {
+      var dr = c.kind === "role" ? roleDraft[c.id] : groupDraft[c.id];
+      if (dr && key in dr) return dr[key];
+      return cellInfo(c, key).allowed;
+    }
+    function toggleCell(c, key) {
+      var store = c.kind === "role" ? roleDraft : groupDraft;
+      store[c.id] = store[c.id] || {};
+      store[c.id][key] = !cellVal(c, key);
+      renderRoles();
     }
     function renderRoles() {
       var box = $("permRolesBox"); box.textContent = "";
-      var roles = ["sales", "warehouse", "viewer"];
+      if (!matrix) return;
+      var cols = columns();
+      var head = el("div", null, "display:flex;gap:6px;flex-wrap:wrap;align-items:center;margin:6px 0");
+      if (editing && editing.kind === "group") {
+        var g = findGroup(editing.id);
+        head.appendChild(el("div", "กำลังแก้สิทธิ์ของกลุ่ม: " + (g ? g.name : ""), "font-weight:700;color:#1d4ed8;flex:1 1 200px"));
+        head.appendChild(btn("↩️ คืนเป็นสิทธิ์ต้นแบบ", SMALL, function () { resetGroupToBase(g); }));
+        head.appendChild(btn("ดูทุกกลุ่ม", SMALL, function () { editing = null; renderGroupList(); renderRoles(); }));
+      } else {
+        head.appendChild(el("div", "ตารางสิทธิ์ทุกกลุ่ม · เลื่อนซ้าย-ขวาเพื่อดูกลุ่มอื่น · กดปุ่มเพื่อเปิด/ปิด แล้วกดบันทึก", "font-size:13px;color:#555"));
+      }
+      box.appendChild(head);
+      var wrap = el("div", null, "overflow-x:auto;-webkit-overflow-scrolling:touch;border:1px solid #e3e8e5;border-radius:10px");
+      var table = document.createElement("table");
+      table.style.cssText = "border-collapse:separate;border-spacing:0;min-width:100%;font-size:14px";
+      var thead = document.createElement("thead"); var tr = document.createElement("tr");
+      var th0 = el("th", "เมนู", "position:sticky;left:0;background:#f4f7f5;text-align:left;padding:8px;min-width:150px;z-index:1");
+      tr.appendChild(th0);
+      var tha = el("th", "admin ✓", "padding:8px;background:#f4f7f5;white-space:nowrap"); tr.appendChild(tha);
+      cols.forEach(function (c) {
+        var show = !(editing && editing.kind === "group") || (c.kind === "group" && c.id === editing.id);
+        if (!show) return;
+        var th = el("th", colName(c), "padding:8px;background:#f4f7f5;white-space:nowrap;max-width:140px;overflow:hidden;text-overflow:ellipsis");
+        if (c.kind === "group") th.title = "ต้นแบบ " + c.g.baseLabel;
+        tr.appendChild(th);
+      });
+      thead.appendChild(tr); table.appendChild(thead);
+      var tb = document.createElement("tbody");
       sections(features).forEach(function (sec) {
-        box.appendChild(el("h3", sec.name, "margin:14px 0 6px;font-size:15px"));
+        var sr = document.createElement("tr");
+        var sd = el("td", sec.name, "padding:8px;font-weight:700;background:#fafafa");
+        sd.colSpan = 2 + cols.length;
+        sr.appendChild(sd); tb.appendChild(sr);
         sec.items.forEach(function (f) {
-          var row = el("div", null, "border-top:1px solid #eee;padding:8px 0");
-          row.appendChild(el("div", f.label + (f.locked ? " 🔒" : ""), "font-weight:600;font-size:14px"));
-          if (f.hint) row.appendChild(el("div", f.hint, "font-size:12px;color:#777"));
-          var line = el("div", null, "display:flex;gap:6px;flex-wrap:wrap;margin-top:6px");
-          var adm = el("span", "admin ✓", "padding:6px 8px;border-radius:8px;background:#e8f5e9;font-size:13px");
-          line.appendChild(adm);
-          roles.forEach(function (r) {
-            var on = roleVal(r, f.key);
-            var b = el("button", ROLE_TH[r] + (f.locked ? " ✕" : (on ? " ✓" : " ✕")),
-              "padding:8px 10px;border-radius:8px;border:1px solid #ccc;font-size:14px;min-width:84px;" +
-              (f.locked ? "background:#f3f3f3;color:#999" : (on ? "background:#dff3e4;border-color:#2e7d32" : "background:#fdecea;border-color:#c62828")));
-            b.type = "button";
-            if (matrix[r][f.key].source === "role" && !(roleDraft[r] && f.key in roleDraft[r])) b.textContent += " *";
+          var r = document.createElement("tr");
+          var td = el("td", null, "position:sticky;left:0;background:#fff;padding:6px 8px;border-top:1px solid #eee;min-width:150px;max-width:220px");
+          td.appendChild(el("div", f.label + (f.locked ? " 🔒" : ""), "font-weight:600"));
+          if (f.hint) td.appendChild(el("div", f.hint, "font-size:11px;color:#777"));
+          r.appendChild(td);
+          var ta = el("td", "✓", "text-align:center;border-top:1px solid #eee;color:#2e7d32"); r.appendChild(ta);
+          cols.forEach(function (c) {
+            var show = !(editing && editing.kind === "group") || (c.kind === "group" && c.id === editing.id);
+            if (!show) return;
+            var cell = el("td", null, "text-align:center;border-top:1px solid #eee;padding:4px");
+            var on = cellVal(c, f.key);
+            var info = cellInfo(c, f.key);
+            var b = btn(f.locked ? "✕" : (on ? "✓" : "✕"),
+              "min-width:64px;min-height:42px;padding:8px 10px;border-radius:8px;border:1px solid #ccc;font-size:16px;cursor:pointer;" +
+              (f.locked ? "background:#f3f3f3;color:#999" : (on ? "background:#dff3e4;border-color:#2e7d32;color:#1b5e20" : "background:#fdecea;border-color:#c62828;color:#b00020")));
+            var dr = c.kind === "role" ? roleDraft[c.id] : groupDraft[c.id];
+            if ((info.source === "role" || info.source === "group") && !(dr && f.key in dr) && c.kind === "role") b.textContent += " *";
+            if (dr && f.key in dr) b.style.outline = "2px solid #f59e0b";
             b.disabled = !!f.locked;
-            b.addEventListener("click", function () {
-              roleDraft[r] = roleDraft[r] || {};
-              roleDraft[r][f.key] = !roleVal(r, f.key);
-              renderRoles();
-            });
-            line.appendChild(b);
+            b.setAttribute("aria-label", colName(c) + " · " + f.label + " · " + (on ? "ใช้ได้" : "ใช้ไม่ได้"));
+            b.setAttribute("data-col", c.id); b.setAttribute("data-feat", f.key);
+            b.addEventListener("click", function () { toggleCell(c, f.key); });
+            cell.appendChild(b); r.appendChild(cell);
           });
-          row.appendChild(line);
-          box.appendChild(row);
+          tb.appendChild(r);
         });
       });
-      box.appendChild(el("div", "* = แอดมินปรับจากค่าเริ่มต้น", "font-size:12px;color:#777;margin-top:6px"));
+      table.appendChild(tb); wrap.appendChild(table); box.appendChild(wrap);
+      box.appendChild(el("div", "* = แอดมินปรับจากค่าเริ่มต้น · กรอบสีส้ม = แก้ไขแล้วยังไม่บันทึก", "font-size:12px;color:#777;margin-top:6px"));
+    }
+    async function resetGroupToBase(g) {
+      if (!g || !confirm('คืนสิทธิ์ของกลุ่ม "' + g.name + '" เป็นเหมือนกลุ่มต้นแบบ (' + g.baseLabel + ') ?')) return;
+      try {
+        var d = await api("/api/admin/permissions/groups/" + encodeURIComponent(g.id), { method: "PUT", body: { resetToBase: true } });
+        gdata = d; delete groupDraft[g.id]; renderGroupList(); renderRoles(); msg("คืนเป็นสิทธิ์ต้นแบบแล้ว");
+      } catch (e) { msg(e.message, true); }
     }
     async function saveRoles(reset) {
       try {
-        var d = await api("/api/admin/permissions/roles", { method: "PUT", body: { roles: reset ? {} : roleDraft, reset: reset || [] } });
-        matrix = d.matrix; roleDraft = {};
-        renderRoles(); msg(reset ? "คืนค่าเริ่มต้นแล้ว" : (d.message || "บันทึกแล้ว"));
-      } catch (e) { msg(e.message, true); }
+        var notes = [];
+        if (reset) {
+          var d0 = await api("/api/admin/permissions/roles", { method: "PUT", body: { roles: {}, reset: reset } });
+          matrix = d0.matrix; roleDraft = {};
+          notes.push("คืนค่าเริ่มต้นแล้ว");
+        } else {
+          var roleChanges = {};
+          Object.keys(roleDraft).forEach(function (r) { if (Object.keys(roleDraft[r]).length) roleChanges[r] = roleDraft[r]; });
+          if (Object.keys(roleChanges).length) {
+            var d = await api("/api/admin/permissions/roles", { method: "PUT", body: { roles: roleChanges, reset: [] } });
+            matrix = d.matrix;
+          }
+          var ids = Object.keys(groupDraft).filter(function (g) { return Object.keys(groupDraft[g]).length; });
+          for (var i = 0; i < ids.length; i++) {
+            await api("/api/admin/permissions/groups/" + encodeURIComponent(ids[i]), { method: "PUT", body: { features: groupDraft[ids[i]] } });
+          }
+          notes.push("บันทึกสิทธิ์ตามกลุ่มแล้ว");
+        }
+        roleDraft = {}; groupDraft = {};
+        var gd = await api("/api/admin/permissions/groups");
+        gdata = gd; matrix = gd.matrix; features = gd.features;
+        renderGroupList(); renderRoles(); msg(notes.join(" · "));
+      } catch (e) {
+        try { var gd2 = await api("/api/admin/permissions/groups"); gdata = gd2; matrix = gd2.matrix; renderGroupList(); renderRoles(); } catch (e2) {}
+        msg("บันทึกไม่สำเร็จ: " + e.message, true);
+      }
     }
     async function loadUserList() {
       try {
+        var gd = await api("/api/admin/permissions/groups");
+        gdata = gd;
         var d = await api("/api/admin/users");
         var sel = $("permUserPick"); var prev = sel.value; sel.textContent = "";
         (d.users || []).forEach(function (u) {
           var o = document.createElement("option");
           o.value = u.id;
-          o.textContent = u.username + " · " + (u.full_name || "") + " (" + (ROLE_TH[u.role] || u.role) + ")" + (u.is_active === false ? " [ปิด]" : "");
+          o.textContent = u.username + " · " + (u.full_name || "") + " (" + label(u.role) + ")" + (u.is_active === false ? " [ปิด]" : "");
           sel.appendChild(o);
         });
         if (prev) sel.value = prev;
@@ -973,8 +1168,35 @@
       try {
         var d = await api("/api/admin/permissions/users/" + encodeURIComponent(id));
         currentUser = d; userDraft = {}; features = d.features;
+        renderUserGroup();
         renderUser();
       } catch (e) { msg(e.message, true); }
+    }
+    function renderUserGroup() {
+      var box = $("permUserGroupBox"); box.textContent = "";
+      if (!currentUser) return;
+      var u = currentUser.user;
+      box.appendChild(el("div", "👥 กลุ่ม / ตำแหน่งที่ใช้สิทธิ์", "font-weight:700;font-size:15px"));
+      box.appendChild(el("div", "ตำแหน่งพื้นฐาน: " + (currentUser.roleLabel || label(u.role)) + " · กลุ่มปัจจุบัน: " + (currentUser.groupLabel || "-"),
+        "font-size:13px;color:#555;margin:4px 0"));
+      if (u.role === "admin") { box.appendChild(el("div", "ผู้ดูแลระบบมีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่ม", "font-size:13px")); return; }
+      var sel = document.createElement("select");
+      sel.id = "permUserGroupPick";
+      sel.style.cssText = "width:100%;padding:10px;font-size:16px;margin-top:4px";
+      var o0 = document.createElement("option"); o0.value = ""; o0.textContent = "ตามตำแหน่ง (" + (currentUser.roleLabel || label(u.role)) + ")"; sel.appendChild(o0);
+      (currentUser.groups || []).forEach(function (g) {
+        var o = document.createElement("option"); o.value = g.id; o.textContent = g.name + " (ต้นแบบ " + label(g.base) + ")"; sel.appendChild(o);
+      });
+      sel.value = currentUser.group || "";
+      box.appendChild(sel);
+      var b = btn("💾 บันทึกกลุ่มของผู้ใช้นี้", "margin-top:8px;min-height:42px;padding:8px 12px;border-radius:8px;border:1px solid #2e7d32;background:#2e7d32;color:#fff;font-size:15px;cursor:pointer", async function () {
+        try {
+          var d = await api("/api/admin/permissions/users/" + u.id + "/group", { method: "PUT", body: { group: sel.value || null } });
+          currentUser = d; renderUserGroup(); renderUser(); msg(d.message || "บันทึกกลุ่มแล้ว");
+        } catch (e) { msg(e.message, true); }
+      });
+      box.appendChild(b);
+      if (!(currentUser.groups || []).length) box.appendChild(el("div", "ยังไม่มีกลุ่มที่สร้างเอง · เพิ่มได้ที่แท็บ 🔐 สิทธิ์การใช้งาน: ตามกลุ่ม", "font-size:12px;color:#777;margin-top:6px"));
     }
     function renderUser() {
       var box = $("permUserBox"); box.textContent = "";
@@ -988,7 +1210,9 @@
           var it = byKey[f.key] || {};
           var row = el("div", null, "border-top:1px solid #eee;padding:8px 0");
           row.appendChild(el("div", f.label + (f.locked ? " 🔒" : ""), "font-weight:600;font-size:14px"));
-          row.appendChild(el("div", (it.allowed ? "✅ ใช้ได้" : "⛔ ใช้ไม่ได้") + " · ที่มา: " + (SRC_TH[it.source] || it.source),
+          var src = SRC_TH[it.source] || it.source;
+          if (it.source === "group" && currentUser.groupLabel) src = "กลุ่ม " + currentUser.groupLabel;
+          row.appendChild(el("div", (it.allowed ? "✅ ใช้ได้" : "⛔ ใช้ไม่ได้") + " · ที่มา: " + src,
             "font-size:13px;color:" + (it.allowed ? "#1b5e20" : "#b00020")));
           if (isAdmin || f.locked) return box.appendChild(row);
           var sel = document.createElement("select");
@@ -1008,9 +1232,11 @@
       $("permTabRoles").addEventListener("click", function () { show("roles"); });
       $("permTabOne").addEventListener("click", function () { show("user"); });
       $("permRolesSave").addEventListener("click", function () { saveRoles(null); });
+      $("grpAdd").addEventListener("click", addGroup);
+      $("grpNewName").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); addGroup(); } });
       Array.prototype.forEach.call(document.querySelectorAll("[data-reset-role]"), function (b) {
         b.addEventListener("click", function () {
-          if (confirm("คืนค่าเริ่มต้นของกลุ่ม " + ROLE_TH[b.getAttribute("data-reset-role")] + " ?")) saveRoles([b.getAttribute("data-reset-role")]);
+          if (confirm("คืนค่าเริ่มต้นของกลุ่ม " + label(b.getAttribute("data-reset-role")) + " ?")) saveRoles([b.getAttribute("data-reset-role")]);
         });
       });
       $("permUserPick").addEventListener("change", function () { loadUser(this.value); });
@@ -1018,14 +1244,14 @@
         if (!currentUser) return;
         try {
           var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { features: userDraft } });
-          currentUser = d; userDraft = {}; renderUser(); msg(d.message || "บันทึกแล้ว");
+          currentUser = d; userDraft = {}; renderUserGroup(); renderUser(); msg(d.message || "บันทึกแล้ว");
         } catch (e) { msg(e.message, true); }
       });
       $("permUserReset").addEventListener("click", async function () {
         if (!currentUser || !confirm("คืนสิทธิ์ของผู้ใช้นี้เป็นตามกลุ่มทั้งหมด?")) return;
         try {
           var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { reset: true } });
-          currentUser = d; userDraft = {}; renderUser(); msg("คืนเป็นตามกลุ่มแล้ว");
+          currentUser = d; userDraft = {}; renderUserGroup(); renderUser(); msg("คืนเป็นตามกลุ่มแล้ว");
         } catch (e) { msg(e.message, true); }
       });
       var q = new URLSearchParams(location.search).get("tab");

@@ -2556,6 +2556,7 @@ AUDIT_LOG_TYPES = (
     "customer_event", "ar_invoice_event", "ar_payment_event", "bulk_import_event", "backup_export_event",  # UO-23
     "quote_event", "quote_profile",  # UO-24
     "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
+    "perm_groups_cfg", "perm_user_group",  # UO-38
 )
 
 
@@ -6846,6 +6847,7 @@ BACKUP_BUSINESS_TYPES = (
     "bulk_import_event", "backup_export_event", "rsv_meta",
     "quote_event", "quote_profile",  # UO-24
     "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
+    "perm_groups_cfg", "perm_user_group",  # UO-38
     "audit_wh_update", "audit_product_update", "audit_photo_add", "audit_photo_del",
 )
 BACKUP_EXCLUDED_FIELDS = [
