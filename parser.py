@@ -1112,7 +1112,7 @@ def _parse_uo34(cleaned: str, low: str) -> Command | None:
 
     rest = _match_doc_prefix(cleaned, low, PROMPTPAY_SETUP_PREFIXES)
     if rest is not None:
-        return Command("promptpay_setup", query=rest.strip()[:200])
+        return Command("promptpay_setup", query=rest.strip()[:800])
 
     rest = _match_doc_prefix(cleaned, low, PROMPTPAY_QR_PREFIXES)
     if rest is not None:

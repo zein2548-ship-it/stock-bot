@@ -17,13 +17,19 @@ from typing import Any
 from urllib.parse import urlencode
 
 PROMPTPAY_AID = "A000000677010111"
+BILL_PAYMENT_AID = "A000000677010112"
 MAX_PROMPTPAY_AMOUNT = Decimal("99999999.99")
+# Max stored length of a PromptPay target (raw EMVCo merchant QR strings are ~300-500 chars).
+MAX_PROMPTPAY_TARGET_LEN = 600
 
 TARGET_TYPE_TH = {
     "mobile": "เบอร์มือถือ",
     "tax_id": "เลขบัตรประชาชน / เลขผู้เสียภาษี",
     "ewallet": "e-Wallet ID",
+    "bill_payment": "QR ร้านค้า / Bill Payment",
 }
+
+_BAD_QR_MSG = "โค้ด QR ไม่ถูกต้องหรือไม่ใช่ Thai QR Payment (พร้อมเพย์ / QR ร้านค้า Bill Payment)"
 
 
 class PromptPayError(ValueError):
@@ -31,22 +37,7 @@ class PromptPayError(ValueError):
 
 
 # ------------------------------------------------------------------ EMVCo Payload
-def clean_promptpay_id(raw: Any) -> tuple[str, str]:
-    """Validate and normalize a Thai PromptPay target ID.
-
-    Returns (digits_only, target_type) where target_type is one of:
-    'mobile' (10 digits starting with 0), 'tax_id' (13 digits), 'ewallet' (15 digits).
-    """
-    text = str(raw or "").strip()
-    if not text:
-        raise PromptPayError("กรุณาระบุเลขพร้อมเพย์ (เบอร์มือถือ 10 หลัก, เลขประจำตัว 13 หลัก หรือ e-Wallet 15 หลัก)")
-    digits = re.sub(r"[\s\-().]+", "", text)
-    if digits.startswith("+66") and len(digits) == 12 and digits[3:].isdigit():
-        digits = "0" + digits[3:]
-    elif digits.startswith("66") and len(digits) == 11 and digits.isdigit():
-        digits = "0" + digits[2:]
-    if not digits.isdigit():
-        raise PromptPayError("เลขพร้อมเพย์ต้องเป็นตัวเลขเท่านั้น")
+def _digits_target(digits: str) -> tuple[str, str]:
     if len(digits) == 10:
         if not digits.startswith("0"):
             raise PromptPayError("เบอร์มือถือพร้อมเพย์ต้องขึ้นต้นด้วย 0 และมี 10 หลัก")
@@ -58,12 +49,222 @@ def clean_promptpay_id(raw: Any) -> tuple[str, str]:
     raise PromptPayError("เลขพร้อมเพย์ต้องเป็นเบอร์มือถือ 10 หลัก, เลข 13 หลัก หรือ e-Wallet 15 หลัก")
 
 
+# ------------------------------------------------------------------ EMVCo TLV parser / validator (UO-35)
+def parse_emv_tlv(data: str, *, label: str = "QR") -> list[tuple[str, str]]:
+    """Parse an EMVCo TLV string ("TTLLVALUE"...) into an ordered list of (tag, value)."""
+    s = str(data or "")
+    out: list[tuple[str, str]] = []
+    i = 0
+    n = len(s)
+    while i < n:
+        if i + 4 > n:
+            raise PromptPayError(_BAD_QR_MSG)
+        tag, ln = s[i:i + 2], s[i + 2:i + 4]
+        if not (tag.isascii() and tag.isdigit() and ln.isascii() and ln.isdigit()):
+            raise PromptPayError(_BAD_QR_MSG)
+        length = int(ln)
+        val = s[i + 4:i + 4 + length]
+        if len(val) != length:
+            raise PromptPayError(_BAD_QR_MSG)
+        out.append((tag, val))
+        i += 4 + length
+    if not out:
+        raise PromptPayError(_BAD_QR_MSG)
+    return out
+
+
+def _tlv_map(items: list[tuple[str, str]]) -> dict[str, str]:
+    m: dict[str, str] = {}
+    for tag, val in items:
+        if tag in m:
+            raise PromptPayError(_BAD_QR_MSG)
+        m[tag] = val
+    return m
+
+
+def validate_emv_qr(payload: str) -> dict[str, Any]:
+    """Validate a Thai QR Payment EMVCo string and describe its PromptPay target.
+
+    Returns dict with keys: tags (ordered list), map, crc_ok, kind ('bill_payment' | 'promptpay'),
+    and for bill_payment: biller_id, ref1, ref2, merchant_name; for promptpay: target, target_type.
+    """
+    s = str(payload or "").strip()  # keep inner spaces (e.g. merchant name "HOUSE CERAMIC")
+    if len(s) > MAX_PROMPTPAY_TARGET_LEN + 8:
+        raise PromptPayError("โค้ด QR ยาวเกินกำหนด")
+    try:
+        s.encode("ascii")
+    except UnicodeEncodeError:
+        raise PromptPayError(_BAD_QR_MSG) from None
+    items = parse_emv_tlv(s)
+    m = _tlv_map(items)
+    if m.get("00") != "01":
+        raise PromptPayError(_BAD_QR_MSG)
+    crc_ok: bool | None = None
+    if "63" in m:
+        if items[-1][0] != "63" or len(m["63"]) != 4 or not s[-8:-4] == "6304":
+            raise PromptPayError(_BAD_QR_MSG)
+        crc_ok = verify_promptpay_crc(s)
+        if not crc_ok:
+            raise PromptPayError("โค้ด QR ตรวจสอบ CRC ไม่ผ่าน (คัดลอกไม่ครบหรือถูกแก้ไข) กรุณาวางโค้ดใหม่ทั้งชุด")
+    info: dict[str, Any] = {"tags": items, "map": m, "crc_ok": crc_ok, "merchant_name": m.get("59", "").strip()}
+    if "30" in m:
+        sub = _tlv_map(parse_emv_tlv(m["30"]))
+        if sub.get("00", "").upper() == BILL_PAYMENT_AID:
+            biller = sub.get("01", "").strip()
+            ref1 = sub.get("02", "").strip()
+            ref2 = sub.get("03", "").strip()
+            if not biller or not ref1:
+                raise PromptPayError("QR ร้านค้า (Bill Payment) ไม่มี Biller ID หรือ Ref1")
+            if m.get("53") not in (None, "764"):
+                raise PromptPayError("QR ร้านค้านี้ไม่ได้ใช้สกุลเงินบาท (THB)")
+            info.update({"kind": "bill_payment", "biller_id": biller, "ref1": ref1, "ref2": ref2})
+            return info
+    if "29" in m:
+        sub = _tlv_map(parse_emv_tlv(m["29"]))
+        if sub.get("00", "").upper() == PROMPTPAY_AID:
+            if "01" in sub:
+                mob = sub["01"].strip()
+                if len(mob) == 13 and mob.startswith("0066"):
+                    mob = "0" + mob[4:]
+                target, ttype = _digits_target(mob)
+            elif "02" in sub:
+                target, ttype = _digits_target(sub["02"].strip())
+            elif "03" in sub:
+                target, ttype = _digits_target(sub["03"].strip())
+            else:
+                raise PromptPayError(_BAD_QR_MSG)
+            if ttype == "mobile" and len(target) != 10:
+                raise PromptPayError(_BAD_QR_MSG)
+            info.update({"kind": "promptpay", "target": target, "target_type": ttype})
+            return info
+    raise PromptPayError("โค้ด QR นี้ไม่มีข้อมูลพร้อมเพย์ (Tag 29) หรือ QR ร้านค้า Bill Payment (Tag 30)")
+
+
+_BILL_KEEP_ORDER = ("52", "53", "58", "59", "60", "62")
+
+
+def _bill_template_from_map(m: dict[str, str], tag30: str) -> str:
+    parts = [_tlv("00", "01"), _tlv("01", "11"), _tlv("30", tag30)]
+    for tag in _BILL_KEEP_ORDER:
+        if tag == "53":
+            parts.append(_tlv("53", "764"))
+        elif tag == "58":
+            parts.append(_tlv("58", "TH"))
+        elif m.get(tag):
+            parts.append(_tlv(tag, m[tag]))
+    body = "".join(parts) + "6304"
+    return f"{body}{crc16_ccitt_false(body.encode('ascii')):04X}"
+
+
+def _normalize_bill_payment(payload: str) -> str:
+    info = validate_emv_qr(payload)
+    if info["kind"] != "bill_payment":
+        raise PromptPayError(_BAD_QR_MSG)
+    m = info["map"]
+    # Rebuild Tag 30 compactly: AID + Biller ID + Ref1 (+ Ref2), dropping terminal-only subtags.
+    sub = _tlv_map(parse_emv_tlv(m["30"]))
+    tag30 = _tlv("00", BILL_PAYMENT_AID) + _tlv("01", info["biller_id"]) + _tlv("02", info["ref1"])
+    if info["ref2"]:
+        tag30 += _tlv("03", info["ref2"])
+    for t, v in sub.items():
+        if t not in ("00", "01", "02", "03"):
+            tag30 += _tlv(t, v)
+    if len(tag30) > 99:
+        raise PromptPayError("ข้อมูล QR ร้านค้ายาวเกินกำหนด")
+    tpl = _bill_template_from_map(m, tag30)
+    if len(tpl) > MAX_PROMPTPAY_TARGET_LEN:
+        raise PromptPayError("ข้อมูล QR ร้านค้ายาวเกินกำหนด")
+    return tpl
+
+
+def _looks_like_emv(text: str) -> bool:
+    s = re.sub(r"\s+", "", text)
+    return len(s) >= 20 and s.startswith("0002")
+
+
+def clean_promptpay_id(raw: Any) -> tuple[str, str]:
+    """Validate and normalize a Thai PromptPay target.
+
+    Returns (normalized_id, target_type) where target_type is one of:
+    'mobile' (10 digits starting with 0), 'tax_id' (13 digits), 'ewallet' (15 digits),
+    or 'bill_payment' (normalized compact EMVCo Bill Payment template, UO-35).
+
+    Accepts: 10/13/15-digit PromptPay IDs, a raw EMVCo Thai QR string (Tag 30 Bill Payment
+    such as K SHOP / Mae Manee merchant QR, or Tag 29 PromptPay), or the shorthand
+    'biller:<biller_id>:<ref1>[:<ref2>]'.
+    """
+    text = str(raw or "").strip()
+    if not text:
+        raise PromptPayError(
+            "กรุณาระบุเลขพร้อมเพย์ (เบอร์มือถือ 10 หลัก, เลขประจำตัว 13 หลัก หรือ e-Wallet 15 หลัก) "
+            "หรือวางโค้ด QR ร้านค้า (ขึ้นต้นด้วย 000201)"
+        )
+    if len(text) > MAX_PROMPTPAY_TARGET_LEN + 64:
+        raise PromptPayError("โค้ด QR ยาวเกินกำหนด")
+    if _looks_like_emv(text):
+        info = validate_emv_qr(text)
+        if info["kind"] == "bill_payment":
+            return _normalize_bill_payment(text), "bill_payment"
+        return info["target"], info["target_type"]
+    if text.lower().startswith("biller:"):
+        parts = [x.strip() for x in text.split(":")]
+        if len(parts) not in (3, 4) or not parts[1] or not parts[2] or (len(parts) == 4 and not parts[3]):
+            raise PromptPayError("รูปแบบ Bill Payment ต้องเป็น biller:<Biller ID>:<Ref1>[:<Ref2>]")
+        biller, ref1 = parts[1], parts[2]
+        ref2 = parts[3] if len(parts) == 4 else ""
+        for v, lim in ((biller, 15), (ref1, 20), (ref2, 20)):
+            if v and (not re.fullmatch(r"[0-9A-Za-z]+", v) or len(v) > lim):
+                raise PromptPayError("Biller ID / Ref1 / Ref2 ต้องเป็นตัวอักษรหรือตัวเลข และยาวไม่เกินกำหนด")
+        tag30 = _tlv("00", BILL_PAYMENT_AID) + _tlv("01", biller) + _tlv("02", ref1)
+        if ref2:
+            tag30 += _tlv("03", ref2)
+        return _bill_template_from_map({}, tag30), "bill_payment"
+    digits = re.sub(r"[\s\-().]+", "", text)
+    if digits.startswith("+66") and len(digits) == 12 and digits[3:].isdigit():
+        digits = "0" + digits[3:]
+    elif digits.startswith("66") and len(digits) == 11 and digits.isdigit():
+        digits = "0" + digits[2:]
+    if not digits.isdigit():
+        raise PromptPayError(
+            "เลขพร้อมเพย์ต้องเป็นตัวเลข หรือวางโค้ด QR ร้านค้า (Thai QR ที่ขึ้นต้นด้วย 000201)"
+        )
+    return _digits_target(digits)
+
+
+def bill_payment_info(template: str) -> dict[str, str]:
+    """Extract biller_id / ref1 / ref2 / merchant_name from a normalized Bill Payment template."""
+    info = validate_emv_qr(template)
+    if info.get("kind") != "bill_payment":
+        raise PromptPayError(_BAD_QR_MSG)
+    return {
+        "biller_id": info["biller_id"],
+        "ref1": info["ref1"],
+        "ref2": info["ref2"],
+        "merchant_name": info.get("merchant_name") or "",
+    }
+
+
+def _mask_mid(s: str) -> str:
+    if len(s) <= 6:
+        return s
+    return s[:3] + "x" * (len(s) - 6) + s[-3:]
+
+
 def format_promptpay_id(raw: str, *, masked: bool = False) -> str:
-    """Human-readable Thai formatting for PromptPay IDs."""
+    """Human-readable Thai formatting for PromptPay IDs / Bill Payment merchant QR."""
     try:
         digits, kind = clean_promptpay_id(raw)
     except PromptPayError:
         return str(raw or "")
+    if kind == "bill_payment":
+        try:
+            bi = bill_payment_info(digits)
+        except PromptPayError:
+            return "QR ร้านค้า"
+        ref = bi["ref2"] or bi["ref1"]
+        if masked:
+            return f"Biller {_mask_mid(bi['biller_id'])} · {_mask_mid(ref)}"
+        return f"Biller {bi['biller_id']} · {ref}"
     if kind == "mobile":
         if masked:
             return f"{digits[:2]}x-xxx-{digits[6:]}"
@@ -115,13 +316,37 @@ def crc16_ccitt_false(data: bytes) -> int:
     return crc
 
 
+def _build_bill_payment_payload(template: str, amount: Any | None) -> str:
+    items = parse_emv_tlv(template)
+    m = _tlv_map(items)
+    amt_dec: Decimal | None = None
+    if amount is not None:
+        amt_dec = normalize_amount(amount)
+    parts = [_tlv("00", "01"), _tlv("01", "12" if amt_dec is not None else "11"), _tlv("30", m["30"])]
+    if m.get("52"):
+        parts.append(_tlv("52", m["52"]))
+    parts.append(_tlv("53", "764"))
+    if amt_dec is not None:
+        parts.append(_tlv("54", f"{amt_dec:.2f}"))
+    parts.append(_tlv("58", "TH"))
+    for tag in ("59", "60", "62"):
+        if m.get(tag):
+            parts.append(_tlv(tag, m[tag]))
+    body = "".join(parts) + "6304"
+    crc = crc16_ccitt_false(body.encode("ascii"))
+    return f"{body}{crc:04X}"
+
+
 def build_promptpay_payload(target_id: str, amount: Any | None = None) -> str:
     """Build EMVCo Merchant-Presented Thai QR Payment (PromptPay) payload string.
 
     When amount is provided (> 0), emits Dynamic QR (tag 01 = '12') with locked
     2-decimal THB amount in tag 54 so the payer's banking app pre-fills the exact amount.
+    Supports PromptPay IDs (Tag 29) and merchant Bill Payment QR templates (Tag 30, UO-35).
     """
     digits, kind = clean_promptpay_id(target_id)
+    if kind == "bill_payment":
+        return _build_bill_payment_payload(digits, amount)
     if kind == "mobile":
         target_subtag = _tlv("01", "0066" + digits[1:])
     elif kind == "tax_id":
@@ -148,6 +373,11 @@ def build_promptpay_payload(target_id: str, amount: Any | None = None) -> str:
     body = "".join(parts) + "6304"
     crc = crc16_ccitt_false(body.encode("ascii"))
     return f"{body}{crc:04X}"
+
+
+def render_promptpay_png(target_id: str, amount: Any | None = None, *, scale: int = 8, border: int = 4) -> bytes:
+    """Build the locked-amount payload for a target and render it as PNG."""
+    return render_qr_png(build_promptpay_payload(target_id, amount), scale=scale, border=border)
 
 
 def verify_promptpay_crc(payload: str) -> bool:
@@ -201,7 +431,7 @@ def build_signed_qr_url(
 
 
 # ------------------------------------------------------------------ Pure-Python ISO/IEC 18004 QR Encoder
-# Versions 1..10, Error Correction Level M (15% recovery), Byte Mode.
+# Versions 1..12, Error Correction Level M (15% recovery), Byte Mode (ECC L fallback for long payloads).
 # PromptPay EMVCo payloads are 55..95 ASCII bytes (typically Version 4..6).
 # Spec table: version -> (total_data_cw, ec_cw_per_block, ((num_blocks, data_cw), ...))
 _QR_M_SPECS: dict[int, tuple[int, int, tuple[tuple[int, int], ...]]] = {
@@ -215,7 +445,28 @@ _QR_M_SPECS: dict[int, tuple[int, int, tuple[tuple[int, int], ...]]] = {
     8:  (154, 22, ((2, 38), (2, 39))),
     9:  (182, 22, ((3, 36), (2, 37))),
     10: (216, 26, ((4, 43), (1, 44))),
+    11: (254, 30, ((1, 50), (4, 51))),
+    12: (290, 22, ((6, 36), (2, 37))),
 }
+
+# ECC Level L (7% recovery) — fallback only for payloads too long for Level M (UO-35).
+_QR_L_SPECS: dict[int, tuple[int, int, tuple[tuple[int, int], ...]]] = {
+    1:  (19,  7,  ((1, 19),)),
+    2:  (34,  10, ((1, 34),)),
+    3:  (55,  15, ((1, 55),)),
+    4:  (80,  20, ((1, 80),)),
+    5:  (108, 26, ((1, 108),)),
+    6:  (136, 18, ((2, 68),)),
+    7:  (156, 20, ((2, 78),)),
+    8:  (194, 24, ((2, 97),)),
+    9:  (232, 30, ((2, 116),)),
+    10: (274, 18, ((2, 68), (2, 69))),
+    11: (324, 20, ((4, 81),)),
+    12: (370, 24, ((2, 92), (2, 93))),
+}
+
+# Format-info ECC indicator bits
+_ECC_FORMAT_BITS = {"L": 0b01, "M": 0b00}
 
 _ALIGN_POS: dict[int, tuple[int, ...]] = {
     1: (),
@@ -228,6 +479,8 @@ _ALIGN_POS: dict[int, tuple[int, ...]] = {
     8: (6, 24, 42),
     9: (6, 26, 46),
     10: (6, 28, 50),
+    11: (6, 30, 54),
+    12: (6, 32, 58),
 }
 
 # GF(256) with primitive polynomial 0x11d (x^8 + x^4 + x^3 + x^2 + 1)
@@ -292,18 +545,32 @@ def _bch_version_bits(version: int) -> int:
     return (version << 12) | rem
 
 
+def _capacity_bytes(specs: dict[int, tuple[int, int, tuple[tuple[int, int], ...]]], v: int) -> int:
+    header_bits = 4 + (8 if v <= 9 else 16)
+    return (specs[v][0] * 8 - header_bits) // 8
+
+
 def _select_version_m(data_len: int) -> int:
-    for v in range(1, 11):
-        total_cw = _QR_M_SPECS[v][0]
-        header_bits = 4 + (8 if v <= 9 else 16)
-        max_bytes = (total_cw * 8 - header_bits) // 8
-        if data_len <= max_bytes:
+    for v in sorted(_QR_M_SPECS):
+        if data_len <= _capacity_bytes(_QR_M_SPECS, v):
             return v
     raise PromptPayError("ข้อมูล QR ยาวเกินกว่าที่รองรับ")
 
 
-def _encode_codewords(payload_bytes: bytes, version: int) -> list[int]:
-    total_data_cw, ec_len, groups = _QR_M_SPECS[version]
+def _select_version(data_len: int) -> tuple[int, str]:
+    """Pick the smallest version at ECC M; fall back to ECC L (up to V12) for longer payloads."""
+    for v in sorted(_QR_M_SPECS):
+        if data_len <= _capacity_bytes(_QR_M_SPECS, v):
+            return v, "M"
+    for v in sorted(_QR_L_SPECS):
+        if data_len <= _capacity_bytes(_QR_L_SPECS, v):
+            return v, "L"
+    raise PromptPayError("ข้อมูล QR ยาวเกินกว่าที่รองรับ")
+
+
+def _encode_codewords(payload_bytes: bytes, version: int, ecc: str = "M") -> list[int]:
+    specs = _QR_M_SPECS if ecc == "M" else _QR_L_SPECS
+    total_data_cw, ec_len, groups = specs[version]
     bits: list[int] = []
 
     def push(val: int, width: int) -> None:
@@ -435,10 +702,10 @@ def _penalty(mat: list[list[int]]) -> int:
     return score
 
 
-def _place_format_info(mat: list[list[int]], mask_id: int) -> None:
+def _place_format_info(mat: list[list[int]], mask_id: int, ecc: str = "M") -> None:
     n = len(mat)
-    # ECC Level M = 00
-    fbits = _bch_format_bits(0b00, mask_id)
+    # ECC Level M = 00, L = 01
+    fbits = _bch_format_bits(_ECC_FORMAT_BITS[ecc], mask_id)
     # Bit 14 (MSB) -> index 0 in standard placement, bit 0 (LSB) -> index 14
     def bit(i: int) -> int:
         return (fbits >> (14 - i)) & 1
@@ -461,7 +728,7 @@ def _place_format_info(mat: list[list[int]], mask_id: int) -> None:
 def encode_qr_matrix(text: str) -> list[list[int]]:
     """Encode an ASCII/UTF-8 string into an ISO/IEC 18004 QR matrix (0=light, 1=dark)."""
     payload_bytes = text.encode("utf-8")
-    version = _select_version_m(len(payload_bytes))
+    version, ecc = _select_version(len(payload_bytes))
     n = 17 + 4 * version
     mat = [[0] * n for _ in range(n)]
     func = [[False] * n for _ in range(n)]
@@ -495,7 +762,9 @@ def encode_qr_matrix(text: str) -> list[list[int]]:
     centers = _ALIGN_POS[version]
     for ar in centers:
         for ac in centers:
-            if func[ar][ac]:
+            # Skip only alignment patterns overlapping the three finder patterns.
+            # (Centers on the timing line, e.g. (6, 22) from version 7 up, ARE placed.)
+            if (ar <= 8 and ac <= 8) or (ar <= 8 and ac >= n - 8) or (ar >= n - 8 and ac <= 8):
                 continue
             for dr in range(-2, 3):
                 for dc in range(-2, 3):
@@ -525,7 +794,7 @@ def encode_qr_matrix(text: str) -> list[list[int]]:
             set_func(c, r, bit)
 
     # Place data + EC codewords in zig-zag order
-    codewords = _encode_codewords(payload_bytes, version)
+    codewords = _encode_codewords(payload_bytes, version, ecc)
     data_bits: list[int] = []
     for cw in codewords:
         for s in range(7, -1, -1):
@@ -556,7 +825,7 @@ def encode_qr_matrix(text: str) -> list[list[int]]:
             for c in range(n):
                 if not func[r][c] and _mask_fn(mask_id, r, c):
                     cand[r][c] ^= 1
-        _place_format_info(cand, mask_id)
+        _place_format_info(cand, mask_id, ecc)
         sc = _penalty(cand)
         if sc < best_score:
             best_score = sc

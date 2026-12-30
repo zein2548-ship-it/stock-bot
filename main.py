@@ -12123,6 +12123,10 @@ async def promptpay_setup_line_messages(
         left, right = raw.split("|", 1)
         pp_id_raw = left.strip()
         pp_name = right.strip()[:120]
+    elif raw.startswith("0002"):
+        # UO-35: raw EMVCo merchant QR may contain spaces (e.g. merchant name) -> never split on spaces.
+        pp_id_raw = raw
+        pp_name = ""
     else:
         parts = raw.split(None, 1)
         pp_id_raw = parts[0].strip()
@@ -12131,7 +12135,7 @@ async def promptpay_setup_line_messages(
     try:
         digits, _ = promptpay.clean_promptpay_id(pp_id_raw)
     except promptpay.PromptPayError as exc:
-        return [flex.text_message(f"⚠️ {exc}\nตัวอย่าง: ตั้งพร้อมเพย์ 0812345678 | ชื่อบัญชี")]
+        return [flex.text_message(f"⚠️ {exc}\nตัวอย่าง: ตั้งพร้อมเพย์ 0812345678 | ชื่อบัญชี\nหรือวางโค้ด QR ร้านค้า (K SHOP / Bill Payment ที่ขึ้นต้นด้วย 000201): ตั้งพร้อมเพย์ 000201... | ชื่อบัญชี")]
 
     update: dict[str, Any] = {"promptpay_id": digits, "promptpay_enabled": True}
     if pp_name:

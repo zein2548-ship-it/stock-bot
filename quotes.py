@@ -26,7 +26,7 @@ BKK = timezone(timedelta(hours=7))
 PROFILE_LIMITS = {"company_name": 200, "company_name_en": 200, "address": 500, "tax_id": 30, "phone": 60,
                   "email": 200, "website": 200, "logo_url": 1000, "default_terms": 3000,
                   "default_payment_terms": 500, "default_delivery_time": 500, "signatory_name": 200,
-                  "promptpay_id": 30, "promptpay_name": 120}
+                  "promptpay_id": 600, "promptpay_name": 120}
 PROFILE_DEFAULTS: dict[str, Any] = {k: "" for k in PROFILE_LIMITS}
 PROFILE_DEFAULTS.update({"default_validity_days": 30, "default_vat_mode": "exclude", "promptpay_enabled": True})
 
@@ -321,6 +321,7 @@ def resolve_promptpay_config(
         raw_id = env_id.strip()
         raw_name = (env_name or "").strip() or db_name or company_name
         source = "env"
+    explicit_name = db_name or ((env_name or "").strip() if source == "env" else "")
 
     if not raw_id:
         return {
@@ -348,6 +349,13 @@ def resolve_promptpay_config(
             "target_type_label": "",
             "source": source,
         }
+    if kind == "bill_payment" and not explicit_name:
+        try:
+            merchant = promptpay.bill_payment_info(digits).get("merchant_name") or ""
+        except promptpay.PromptPayError:
+            merchant = ""
+        if merchant:
+            raw_name = merchant
     return {
         "configured": bool(enabled),
         "enabled": bool(enabled),

@@ -3565,6 +3565,7 @@ def promptpay_setup_card(
     body.append(_txt("วิธีตั้งค่า (เฉพาะผู้ดูแลระบบ):", size="xs", weight="bold", color=MUTED, margin="sm"))
     body.append(_txt("• ตั้งพร้อมเพย์ 0812345678 | ชื่อบัญชี", size="xs", color="#111827", margin="xs", wrap=True))
     body.append(_txt("• ตั้งพร้อมเพย์ 0115560005354 | ชื่อบริษัท", size="xs", color="#111827", margin="xs", wrap=True))
+    body.append(_txt("• QR ร้านค้า (K SHOP / แม่มณี ฯลฯ): ตั้งพร้อมเพย์ <วางโค้ด QR ที่ขึ้นต้นด้วย 000201> | ชื่อบัญชี", size="xs", color="#111827", margin="xs", wrap=True))
     body.append(_txt("• ปิดใช้งาน: ตั้งพร้อมเพย์ ปิด", size="xs", color="#111827", margin="xs", wrap=True))
     body.append(_txt("วิธีสร้าง QR ล็อกยอด: พร้อมเพย์ 1500.50 [หมายเหตุ]", size="xs", color="#003D6A", weight="bold", margin="sm", wrap=True))
     footer: list[dict[str, Any]] = []
