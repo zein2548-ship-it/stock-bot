@@ -27,6 +27,17 @@ USER_EVENT = "perm_user_cfg"
 AUDIT_EVENT = "audit_perm_change"
 GROUPS_EVENT = "perm_groups_cfg"   # UO-38: custom groups/positions + built-in display names (latest row wins)
 USER_GROUP_EVENT = "perm_user_group"  # UO-38: {"target_user_id": N, "group": "g3"|null} (latest row per user wins)
+USER_WH_EVENT = "perm_user_wh"        # UO-41: {"target_user_id": N, "mode": "inherit"|"custom", "warehouses": {...}}
+
+WH_ACTIONS = ("view", "deduct", "reserve", "receive", "transfer_out", "transfer_in")
+WH_ACTION_LABELS = {
+    "view": "ดูสต็อก",
+    "deduct": "ตัด",
+    "reserve": "จอง",
+    "receive": "รับเข้า",
+    "transfer_out": "โอนออก",
+    "transfer_in": "โอนเข้า",
+}
 
 ROLES = ("admin", "warehouse", "sales", "viewer")
 EDITABLE_ROLES = ("sales", "warehouse", "viewer")
@@ -98,7 +109,22 @@ DENIED_MSG = ("บัญชีของคุณไม่มีสิทธิ�
               "พิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของบัญชี")
 
 _CACHE: dict[str, Any] = {"at": 0.0, "loaded": False, "roles": {}, "users": {}, "legacy": {},
-                         "groups": {}, "labels": {}, "user_groups": {}, "next_group": 1}
+                         "groups": {}, "labels": {}, "user_groups": {}, "user_warehouses": {}, "next_group": 1}
+
+
+def normalize_warehouses(raw: Any) -> dict[str, dict[str, bool]]:
+    """Normalize {WH_CODE: {action: bool}} keeping only known actions and codes with >=1 True flag."""
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, bool]] = {}
+    for code, acts in raw.items():
+        c = str(code or "").strip().upper()
+        if not c or not isinstance(acts, dict):
+            continue
+        cleaned = {a: bool(acts.get(a, False)) for a in WH_ACTIONS}
+        if any(cleaned.values()):
+            out[c] = cleaned
+    return out
 CACHE_TTL = 0.0  # reload on each ensure_loaded so legacy toggles and other instances apply immediately
 
 
@@ -193,15 +219,18 @@ async def _load(conn: Any = None) -> bool:
     if grow:
         d = _parse(grow["raw_query"]) or {}
         for gid, g in (d.get("groups") or {}).items():
-            if not isinstance(g, dict) or g.get("base") not in EDITABLE_ROLES:
+            if not isinstance(g, dict):
                 continue
             name = str(g.get("name") or "").strip()
             if not name:
                 continue
+            base = g.get("base") if g.get("base") in EDITABLE_ROLES else None
             feats = g.get("features") if isinstance(g.get("features"), dict) else {}
-            groups[str(gid)] = {"name": name[:GROUP_NAME_MAX], "base": g["base"], "features": {
+            whs = normalize_warehouses(g.get("warehouses"))
+            groups[str(gid)] = {"name": name[:GROUP_NAME_MAX], "base": base, "features": {
                 k: v for k, v in feats.items()
-                if k in FEATURE_BY_KEY and isinstance(v, bool) and not FEATURE_BY_KEY[k]["locked"]}}
+                if k in FEATURE_BY_KEY and isinstance(v, bool) and not FEATURE_BY_KEY[k]["locked"]},
+                "warehouses": whs}
             try:
                 next_group = max(next_group, int(str(gid).lstrip("g")) + 1)
             except Exception:
@@ -231,8 +260,21 @@ async def _load(conn: Any = None) -> bool:
     if load_seq < _LOAD_STATE["applied"]:
         return True
     _LOAD_STATE["applied"] = load_seq
+    user_warehouses: dict[int, dict[str, Any]] = {}
+    for r in await _all(
+            "SELECT id, raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id ASC", (USER_WH_EVENT,)):
+        d = _parse(r["raw_query"])
+        if not d:
+            continue
+        try:
+            tid = int(d["target_user_id"])
+        except Exception:
+            continue
+        mode = "custom" if d.get("mode") == "custom" else "inherit"
+        user_warehouses[tid] = {"mode": mode, "warehouses": normalize_warehouses(d.get("warehouses")) if mode == "custom" else {}}
     _CACHE.update({"roles": roles, "users": users, "legacy": legacy, "groups": groups, "labels": labels,
-                   "user_groups": user_groups, "next_group": next_group, "loaded": True, "at": time.monotonic()})
+                   "user_groups": user_groups, "user_warehouses": user_warehouses,
+                   "next_group": next_group, "loaded": True, "at": time.monotonic()})
     return True
 
 
@@ -249,9 +291,9 @@ async def ensure_loaded(force: bool = False, conn: Any = None) -> None:
     if pool is None:
         # No database (unit tests with fakes): behave exactly like the defaults.
         if _CACHE["loaded"] or _CACHE["roles"] or _CACHE["users"] or _CACHE["legacy"] or _CACHE.get("groups") \
-                or _CACHE.get("user_groups"):
+                or _CACHE.get("user_groups") or _CACHE.get("user_warehouses"):
             _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "groups": {}, "labels": {}, "user_groups": {},
-                           "next_group": 1, "loaded": False})
+                           "user_warehouses": {}, "next_group": 1, "loaded": False})
         return
     if _CACHE.get("pool") is not pool:
         force = True
@@ -269,7 +311,7 @@ async def ensure_loaded(force: bool = False, conn: Any = None) -> None:
             _CACHE["at"] = time.monotonic()
         else:
             _CACHE.update({"roles": {}, "users": {}, "legacy": {}, "groups": {}, "labels": {}, "user_groups": {},
-                           "next_group": 1, "loaded": False, "pool": None})
+                           "user_warehouses": {}, "next_group": 1, "loaded": False, "pool": None})
             log.debug("permission load failed, using defaults: %s", exc)
 
 
@@ -311,9 +353,7 @@ def explain(user: dict[str, Any] | None, feature: str) -> dict[str, Any]:
     g = user_group(uid)
     if g is not None:
         gv = g["features"].get(feature)
-        if isinstance(gv, bool):
-            return {"allowed": gv, "source": "group"}
-        return _role_effective(g["base"], feature)
+        return {"allowed": bool(gv) if isinstance(gv, bool) else False, "source": "group"}
     return _role_effective(role, feature)
 
 
@@ -491,20 +531,26 @@ def group_matrix(gid: str) -> dict[str, dict[str, Any]]:
             out[f["key"]] = {"allowed": False, "source": "locked"}
             continue
         gv = g["features"].get(f["key"])
-        if isinstance(gv, bool):
-            out[f["key"]] = {"allowed": gv, "source": "group"}
-        else:
-            e = _role_effective(g["base"], f["key"])
-            out[f["key"]] = {"allowed": e["allowed"], "source": e["source"]}
+        out[f["key"]] = {"allowed": bool(gv) if isinstance(gv, bool) else False, "source": "group"}
     return out
+
+
+def group_warehouses(gid: str) -> dict[str, dict[str, bool]]:
+    g = (_CACHE.get("groups") or {}).get(gid)
+    if not g:
+        return {}
+    return {c: dict(acts) for c, acts in (g.get("warehouses") or {}).items()}
 
 
 def groups_public() -> list[dict[str, Any]]:
     out = []
     for gid, g in sorted((_CACHE.get("groups") or {}).items(), key=lambda kv: int(kv[0][1:] or 0)
                          if kv[0][1:].isdigit() else 0):
-        out.append({"id": gid, "name": g["name"], "base": g["base"], "baseLabel": role_label(g["base"]),
-                    "matrix": group_matrix(gid)})
+        base = g.get("base")
+        out.append({"id": gid, "name": g["name"], "base": base,
+                    "baseLabel": role_label(base) if base in EDITABLE_ROLES else "",
+                    "matrix": group_matrix(gid),
+                    "warehouses": group_warehouses(gid)})
     return out
 
 
@@ -564,7 +610,8 @@ def _check_unique(name: str, skip_gid: str | None = None, skip_role: str | None 
 
 
 def _groups_snapshot() -> dict[str, Any]:
-    return {"groups": {gid: {"name": g["name"], "base": g["base"], "features": dict(g["features"])}
+    return {"groups": {gid: {"name": g["name"], "base": g.get("base"), "features": dict(g["features"]),
+                             "warehouses": group_warehouses(gid)}
                        for gid, g in (_CACHE.get("groups") or {}).items()},
             "labels": dict(_CACHE.get("labels") or {}),
             "next": int(_CACHE.get("next_group") or 1)}
@@ -581,35 +628,52 @@ async def _save_groups(snap: dict[str, Any], actor_id: int, audit: dict[str, Any
     await ensure_loaded(force=True)
 
 
-async def create_group(name: Any, base: Any, actor_id: int, copy_from: str | None = None) -> str:
+async def create_group(name: Any, base: Any = None, actor_id: int = 0, copy_from: str | None = None,
+                       warehouses: dict[str, Any] | None = None) -> str:
     await ensure_loaded(force=True)
     name = _clean_name(name)
-    if base not in EDITABLE_ROLES:
-        raise ValueError("กลุ่มต้นแบบต้องเป็น ฝ่ายขาย / พนักงานคลัง / ผู้ดูข้อมูล")
+    if base in ("", None):
+        base = None
+    elif base not in EDITABLE_ROLES:
+        raise ValueError("กลุ่มที่ระบุไม่ถูกต้อง (ต้องเป็น ฝ่ายขาย / พนักงานคลัง / ผู้ดูข้อมูล หรือเว้นว่าง)")
     if len(_CACHE.get("groups") or {}) >= MAX_GROUPS:
         raise ValueError(f"สร้างกลุ่มได้ไม่เกิน {MAX_GROUPS} กลุ่ม")
     _check_unique(name)
     feats: dict[str, bool] = {}
-    src_group = (_CACHE.get("groups") or {}).get(copy_from) if copy_from else None
+    whs: dict[str, dict[str, bool]] = {}
+    cf = str(copy_from or "").strip()
+    if cf.startswith("group:"):
+        cf = cf[6:]
+    elif cf.startswith("role:"):
+        cf = cf[5:]
+    src_group = (_CACHE.get("groups") or {}).get(cf) if cf else None
+    src_role = cf if (cf in EDITABLE_ROLES and src_group is None) else None
     for f in FEATURES:
         if f["locked"]:
             continue
         if src_group is not None:
-            gv = src_group["features"].get(f["key"])
-            feats[f["key"]] = gv if isinstance(gv, bool) else bool(_role_effective(src_group["base"], f["key"])["allowed"])
-        else:
+            feats[f["key"]] = bool(src_group["features"].get(f["key"], False))
+        elif src_role is not None:
+            feats[f["key"]] = bool(_role_effective(src_role, f["key"])["allowed"])
+        elif base is not None:
             feats[f["key"]] = bool(_role_effective(base, f["key"])["allowed"])
+        else:
+            feats[f["key"]] = False
+    if warehouses is not None:
+        whs = normalize_warehouses(warehouses)
+    elif src_group is not None:
+        whs = group_warehouses(cf)
     snap = _groups_snapshot()
     gid = "g" + str(snap["next"])
     snap["next"] = snap["next"] + 1
-    snap["groups"][gid] = {"name": name, "base": base, "features": feats}
+    snap["groups"][gid] = {"name": name, "base": base, "features": feats, "warehouses": whs}
     await _save_groups(snap, actor_id, {"scope": "group_create", "group": gid, "name": name, "base": base,
-                                        "copy_from": copy_from})
+                                        "copy_from": cf or None})
     return gid
 
 
 async def update_group(gid: str, actor_id: int, name: Any = None, features: dict[str, Any] | None = None,
-                       reset_to_base: bool = False) -> None:
+                       reset_to_base: bool = False, warehouses: dict[str, Any] | None = None) -> None:
     await ensure_loaded(force=True)
     gid = str(gid)
     if gid not in (_CACHE.get("groups") or {}):
@@ -621,8 +685,12 @@ async def update_group(gid: str, actor_id: int, name: Any = None, features: dict
         _check_unique(new_name, skip_gid=gid)
         g["name"] = new_name
     if reset_to_base:
-        g["features"] = {f["key"]: bool(_role_effective(g["base"], f["key"])["allowed"])
-                         for f in FEATURES if not f["locked"]}
+        if g.get("base") in EDITABLE_ROLES:
+            g["features"] = {f["key"]: bool(_role_effective(g["base"], f["key"])["allowed"])
+                             for f in FEATURES if not f["locked"]}
+        else:
+            g["features"] = {f["key"]: False for f in FEATURES if not f["locked"]}
+            g["warehouses"] = {}
     for k, v in (features or {}).items():
         f = FEATURE_BY_KEY.get(k)
         if f is None:
@@ -632,9 +700,11 @@ async def update_group(gid: str, actor_id: int, name: Any = None, features: dict
         if not isinstance(v, bool):
             raise ValueError("ค่าสิทธิ์ต้องเป็น true/false")
         g["features"][k] = v
+    if warehouses is not None:
+        g["warehouses"] = normalize_warehouses(warehouses)
     await _save_groups(snap, actor_id, {"scope": "group_update", "group": gid, "name": g["name"],
-                                        "features": features or {}, "reset_to_base": reset_to_base})
-
+                                        "features": features or {}, "warehouses": g.get("warehouses") or {},
+                                        "reset_to_base": bool(reset_to_base)})
 
 async def rename_builtin(role: str, name: Any, actor_id: int) -> None:
     await ensure_loaded(force=True)
@@ -703,7 +773,7 @@ def members_by_group() -> dict[str, list[int]]:
 
 
 async def set_user_group_with_base(uid: int, gid: str | None, actor_id: int, role: str | None = None) -> None:
-    """UO-40: assign a custom group and align the user's base role, or select a built-in group."""
+    """UO-40/UO-41: assign a custom group (without requiring a base role) or select a built-in group."""
     from app import db
 
     await ensure_loaded(force=True)
@@ -712,7 +782,8 @@ async def set_user_group_with_base(uid: int, gid: str | None, actor_id: int, rol
         if not resolved:
             raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว) กรุณาเลือกกลุ่มใหม่")
         gid = resolved
-        role = _CACHE["groups"][gid]["base"]
+        # Keep the user's existing non-admin role (base-free custom groups do not depend on users.role).
+        role = None
     else:
         gid = None
     await db.set_user_permission_group(int(uid), gid, int(actor_id), role)
@@ -725,5 +796,84 @@ def user_group_display(user: dict[str, Any]) -> str:
         return ROLE_LABELS["admin"]
     g = user_group(int(user["id"]))
     if g:
-        return f'{g["name"]} (ฐาน: {ROLE_LABELS[g["base"]]})'
+        return g["name"]
     return role_label(user.get("role"))
+
+
+# ------------------------------------------------------------------ UO-41: per-group & per-user warehouse permissions
+def user_wh_setting(uid: Any) -> dict[str, Any]:
+    """Raw per-user warehouse override: {'mode': 'inherit'|'custom', 'warehouses': {...}}."""
+    try:
+        uid_i = int(uid)
+    except Exception:
+        return {"mode": "inherit", "warehouses": {}}
+    cur = (_CACHE.get("user_warehouses") or {}).get(uid_i)
+    if not cur or cur.get("mode") != "custom":
+        return {"mode": "inherit", "warehouses": {}}
+    return {"mode": "custom", "warehouses": {c: dict(a) for c, a in (cur.get("warehouses") or {}).items()}}
+
+
+def has_custom_warehouse_scope(user: dict[str, Any] | None) -> bool:
+    """True when warehouse visibility/actions are governed by custom group or per-user warehouse override."""
+    if not user or user.get("role") == "admin":
+        return False
+    try:
+        uid = int(user["id"])
+    except Exception:
+        return False
+    if user_wh_setting(uid)["mode"] == "custom":
+        return True
+    return user_group(uid) is not None
+
+
+def effective_warehouses(user: dict[str, Any] | None) -> dict[str, dict[str, bool]] | None:
+    """Return {WH_CODE: {action: bool}} for users under custom warehouse scope, or None for legacy built-in roles."""
+    if not user or user.get("role") == "admin":
+        return None
+    try:
+        uid = int(user["id"])
+    except Exception:
+        return None
+    uwh = user_wh_setting(uid)
+    if uwh["mode"] == "custom":
+        return uwh["warehouses"]
+    g = user_group(uid)
+    if g is not None:
+        return {c: dict(a) for c, a in (g.get("warehouses") or {}).items()}
+    return None
+
+
+def visible_warehouse_codes(user: dict[str, Any] | None) -> set[str] | None:
+    """Return set of uppercase warehouse codes where user has 'view', or None when using legacy built-in logic."""
+    eff = effective_warehouses(user)
+    if eff is None:
+        return None
+    return {code for code, acts in eff.items() if acts.get("view")}
+
+
+def can_warehouse(user: dict[str, Any] | None, warehouse_code: str, action: str) -> bool | None:
+    """Check per-warehouse action under custom scope. Returns None if user uses legacy built-in role logic."""
+    eff = effective_warehouses(user)
+    if eff is None:
+        return None
+    acts = eff.get(str(warehouse_code or "").strip().upper()) or {}
+    if action == "adjust":
+        return any(acts.values())
+    return bool(acts.get(action, False))
+
+
+async def save_user_warehouses(target_id: int, mode: str, warehouses: dict[str, Any] | None, actor_id: int) -> None:
+    from app import db
+
+    target_id = int(target_id)
+    if mode not in ("inherit", "custom"):
+        raise ValueError("โหมดสิทธิ์คลังต้องเป็น inherit หรือ custom")
+    whs = normalize_warehouses(warehouses) if mode == "custom" else {}
+    payload = json.dumps({"target_user_id": target_id, "mode": mode, "warehouses": whs, "by": int(actor_id)},
+                         ensure_ascii=False)
+    await db.execute("INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+                     (int(actor_id), payload, USER_WH_EVENT))
+    await db.write_audit(AUDIT_EVENT, int(actor_id),
+                         {"scope": "user_warehouses", "target_user_id": target_id, "mode": mode, "warehouses": whs})
+    invalidate()
+    await ensure_loaded(force=True)

@@ -349,14 +349,19 @@ async def deduct_stock(
                 warehouse_id = int(wh["id"])
 
                 if role != "admin":
-                    cur = await conn.execute(
-                        "SELECT can_deduct FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
-                        (user_id, warehouse_id),
-                    )
-                    perm = await cur.fetchone()
-                    extra = role not in ("admin", "warehouse", "sales")
-                    if not perm or not (extra or perm["can_deduct"]):
-                        return _fail(f"คุณไม่มีสิทธิ์ตัดสต็อกคลัง {warehouse_code}")
+                    cw = _perm.can_warehouse({"id": int(user_id), "role": role, "is_active": True}, wh_clean, "deduct")
+                    if cw is not None:
+                        if not cw:
+                            return _fail(f"คุณไม่มีสิทธิ์ตัดสต็อกคลัง {warehouse_code}")
+                    else:
+                        cur = await conn.execute(
+                            "SELECT can_deduct FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
+                            (user_id, warehouse_id),
+                        )
+                        perm = await cur.fetchone()
+                        extra = role not in ("admin", "warehouse", "sales")
+                        if not perm or not (extra or perm["can_deduct"]):
+                            return _fail(f"คุณไม่มีสิทธิ์ตัดสต็อกคลัง {warehouse_code}")
 
                 cur = await conn.execute(
                     "SELECT on_hand_qty, reserved_qty FROM inventory "
@@ -576,8 +581,8 @@ async def set_user_permission_group(user_id: int, gid: str | None, actor_id: int
                     "SELECT raw_query FROM chatbot_logs WHERE response_type = 'perm_groups_cfg' ORDER BY id DESC LIMIT 1")
                 grow = await cur.fetchone()
                 g = ((json.loads(grow["raw_query"]).get("groups") or {}).get(gid)) if grow else None
-                if not g or g.get("base") != role:
-                    raise ValueError("ไม่พบกลุ่มนี้หรือตำแหน่งพื้นฐานไม่ตรงกัน กรุณาเลือกกลุ่มใหม่")
+                if not g:
+                    raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว) กรุณาเลือกกลุ่มใหม่")
             try:
                 await _store_permission_group(conn, int(user_id), gid, int(actor_id), role)
             except AdminUserError as exc:
@@ -846,19 +851,29 @@ async def _resolve_stock_target(
         return _stock_fail(f"ไม่พบรหัสคลัง {warehouse_code}"), None
 
     if movement_type == "ADJUST" and role != "admin":
-        cur = await conn.execute(
-            "SELECT 1 FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s", (user_id, wh["id"]))
-        if not await cur.fetchone():
-            return _stock_fail(f"คุณไม่มีสิทธิ์ปรับยอดใน{wh['name']} ({wh['code']})"), None
+        cw = _perm.can_warehouse(_pu, wh["code"], "adjust")
+        if cw is not None:
+            if not cw:
+                return _stock_fail(f"คุณไม่มีสิทธิ์ปรับยอดใน{wh['name']} ({wh['code']})"), None
+        else:
+            cur = await conn.execute(
+                "SELECT 1 FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s", (user_id, wh["id"]))
+            if not await cur.fetchone():
+                return _stock_fail(f"คุณไม่มีสิทธิ์ปรับยอดใน{wh['name']} ({wh['code']})"), None
     if movement_type == "IN" and role != "admin":
-        cur = await conn.execute(
-            "SELECT can_receive FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
-            (user_id, wh["id"]),
-        )
-        perm = await cur.fetchone()
-        extra = role not in ("admin", "warehouse")
-        if not perm or not (extra or perm["can_receive"]):
-            return _stock_fail(f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{wh['name']} ({wh['code']})"), None
+        cw = _perm.can_warehouse(_pu, wh["code"], "receive")
+        if cw is not None:
+            if not cw:
+                return _stock_fail(f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{wh['name']} ({wh['code']})"), None
+        else:
+            cur = await conn.execute(
+                "SELECT can_receive FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
+                (user_id, wh["id"]),
+            )
+            perm = await cur.fetchone()
+            extra = role not in ("admin", "warehouse")
+            if not perm or not (extra or perm["can_receive"]):
+                return _stock_fail(f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{wh['name']} ({wh['code']})"), None
     return None, {"product": product, "warehouse": wh}
 
 
@@ -2193,17 +2208,30 @@ async def _transfer_permission(conn: Any, user_id: int, src_id: int, dst_id: int
     if not _perm.can({"id": int(user_id), "role": u["role"], "is_active": True}, "stock.transfer"):
         return "บัญชีนี้ไม่มีสิทธิ์โอนย้ายสินค้าระหว่างคลัง (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
     if u["role"] != "admin":
-        cur = await conn.execute(
-            "SELECT warehouse_id, can_deduct, can_receive, can_transfer FROM user_warehouses "
-            "WHERE user_id = %s AND warehouse_id IN (%s, %s)",
-            (user_id, src_id, dst_id),
-        )
-        rows = {int(r["warehouse_id"]): r for r in await cur.fetchall()}
-        src = rows.get(int(src_id))
-        # Source: must be an assigned warehouse where the user may move stock out (can_deduct),
-        # or explicitly granted can_transfer.
-        if not src or not (src["can_deduct"] or src["can_transfer"]):
-            return f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{src_label}"
+        _pu = {"id": int(user_id), "role": u["role"], "is_active": True}
+        if _perm.has_custom_warehouse_scope(_pu):
+            cur = await conn.execute(
+                "SELECT id, code, name FROM warehouses WHERE id IN (%s, %s)", (src_id, dst_id))
+            wmap = {int(r["id"]): r for r in await cur.fetchall()}
+            sw = wmap.get(int(src_id))
+            dw = wmap.get(int(dst_id))
+            if not sw or not _perm.can_warehouse(_pu, sw["code"], "transfer_out"):
+                return f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{src_label}"
+            if int(dst_id) != int(src_id) and (not dw or not _perm.can_warehouse(_pu, dw["code"], "transfer_in")):
+                dlabel = f"{dw['name']} ({dw['code']})" if dw else str(dst_id)
+                return f"คุณไม่มีสิทธิ์โอนสินค้าเข้า{dlabel}"
+        else:
+            cur = await conn.execute(
+                "SELECT warehouse_id, can_deduct, can_receive, can_transfer FROM user_warehouses "
+                "WHERE user_id = %s AND warehouse_id IN (%s, %s)",
+                (user_id, src_id, dst_id),
+            )
+            rows = {int(r["warehouse_id"]): r for r in await cur.fetchall()}
+            src = rows.get(int(src_id))
+            # Source: must be an assigned warehouse where the user may move stock out (can_deduct),
+            # or explicitly granted can_transfer.
+            if not src or not (src["can_deduct"] or src["can_transfer"]):
+                return f"คุณไม่มีสิทธิ์โอนสินค้าออกจาก{src_label}"
     return None
 
 
@@ -2646,7 +2674,7 @@ AUDIT_LOG_TYPES = (
     "customer_event", "ar_invoice_event", "ar_payment_event", "bulk_import_event", "backup_export_event",  # UO-23
     "quote_event", "quote_profile",  # UO-24
     "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
-    "perm_groups_cfg", "perm_user_group",  # UO-38
+    "perm_groups_cfg", "perm_user_group", "perm_user_wh",  # UO-38/UO-41
 )
 
 
@@ -2824,12 +2852,19 @@ async def _reserve_permission(conn: Any, user_id: int, warehouse_id: int, wh_lab
     if not _perm.can({"id": int(user_id), "role": role, "is_active": True}, "stock.reserve"):
         return RESERVE_FORBIDDEN_MSG
     if role != "admin":
-        cur = await conn.execute(
-            "SELECT can_deduct, can_receive, can_transfer FROM user_warehouses "
-            "WHERE user_id = %s AND warehouse_id = %s", (user_id, warehouse_id))
-        p = await cur.fetchone()
-        if not p or not (p["can_deduct"] or p["can_transfer"] or p["can_receive"]):
-            return f"คุณไม่ได้รับมอบหมายให้ดูแล{wh_label} จึงจอง/ปลดจองสต็อกในคลังนี้ไม่ได้"
+        _pu = {"id": int(user_id), "role": role, "is_active": True}
+        if _perm.has_custom_warehouse_scope(_pu):
+            cur = await conn.execute("SELECT code FROM warehouses WHERE id = %s", (warehouse_id,))
+            wr = await cur.fetchone()
+            if not wr or not _perm.can_warehouse(_pu, wr["code"], "reserve"):
+                return f"คุณไม่ได้รับมอบหมายให้ดูแล{wh_label} จึงจอง/ปลดจองสต็อกในคลังนี้ไม่ได้"
+        else:
+            cur = await conn.execute(
+                "SELECT can_deduct, can_receive, can_transfer FROM user_warehouses "
+                "WHERE user_id = %s AND warehouse_id = %s", (user_id, warehouse_id))
+            p = await cur.fetchone()
+            if not p or not (p["can_deduct"] or p["can_transfer"] or p["can_receive"]):
+                return f"คุณไม่ได้รับมอบหมายให้ดูแล{wh_label} จึงจอง/ปลดจองสต็อกในคลังนี้ไม่ได้"
     return None
 
 
@@ -2853,10 +2888,16 @@ async def reserve_permission_error(user_id: int, warehouse_code: str | None = No
         if not _perm.can({"id": int(user_id), "role": u["role"], "is_active": True}, "stock.reserve"):
             return RESERVE_FORBIDDEN_MSG
         if u["role"] != "admin":
-            cur = await conn.execute("SELECT 1 FROM user_warehouses WHERE user_id = %s AND "
-                                     "(can_deduct OR can_transfer OR can_receive) LIMIT 1", (user_id,))
-            if not await cur.fetchone():
-                return "คุณยังไม่ได้รับมอบหมายคลังใด จึงจอง/ปลดจองสต็อกไม่ได้"
+            _pu = {"id": int(user_id), "role": u["role"], "is_active": True}
+            eff = _perm.effective_warehouses(_pu)
+            if eff is not None:
+                if not any(acts.get("reserve") for acts in eff.values()):
+                    return "คุณยังไม่ได้รับสิทธิ์จองสต็อกในคลังใด"
+            else:
+                cur = await conn.execute("SELECT 1 FROM user_warehouses WHERE user_id = %s AND "
+                                         "(can_deduct OR can_transfer OR can_receive) LIMIT 1", (user_id,))
+                if not await cur.fetchone():
+                    return "คุณยังไม่ได้รับมอบหมายคลังใด จึงจอง/ปลดจองสต็อกไม่ได้"
         return None
 
 
@@ -6937,7 +6978,7 @@ BACKUP_BUSINESS_TYPES = (
     "bulk_import_event", "backup_export_event", "rsv_meta",
     "quote_event", "quote_profile",  # UO-24
     "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
-    "perm_groups_cfg", "perm_user_group",  # UO-38
+    "perm_groups_cfg", "perm_user_group", "perm_user_wh",  # UO-38/UO-41
     "audit_wh_update", "audit_product_update", "audit_photo_add", "audit_photo_del",
 )
 BACKUP_EXCLUDED_FIELDS = [

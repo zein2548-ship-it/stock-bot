@@ -52,7 +52,17 @@ SALES_NO_WAREHOUSE_MSG = "ยังไม่ได้กำหนดคลัง
 
 
 async def _sales_warehouse_scope(user: dict[str, Any]) -> tuple[set[int] | None, set[str] | None]:
-    """For role == 'sales', returns (allowed_ids, allowed_codes) from live DB; for other roles returns (None, None)."""
+    """Returns (allowed_ids, allowed_codes) for users with custom warehouse scope or built-in sales; (None, None) for all."""
+    if not user or user.get("role") == "admin":
+        return None, None
+    await permissions.ensure_loaded()
+    vis_codes = permissions.visible_warehouse_codes(user)
+    if vis_codes is not None:
+        if not vis_codes:
+            return set(), set()
+        all_whs = await db.list_warehouses(include_quarantine=True)
+        matched = [w for w in all_whs if str(w["code"]).upper() in vis_codes]
+        return {int(w["id"]) for w in matched}, {str(w["code"]).upper() for w in matched}
     if user.get("role") != "sales":
         return None, None
     whs = await db.list_user_assigned_warehouses(int(user["id"]))
@@ -292,6 +302,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             e = permissions.explain(target, f["key"])
             items.append({"key": f["key"], "allowed": e["allowed"], "source": e["source"],
                           "setting": "inherit" if target.get("role") == "admin" else permissions.user_setting(int(target["id"]), f["key"])})
+        all_whs = [{"id": w["id"], "code": w["code"], "name": w["name"]}
+                   for w in await db.list_warehouses(include_quarantine=True)]
+        wh_setting = {"mode": "inherit", "warehouses": {}} if target.get("role") == "admin" else permissions.user_wh_setting(int(target["id"]))
+        eff_wh = permissions.effective_warehouses(target)
         return {"ok": True, "user": {"id": target["id"], "username": target["username"],
                                      "full_name": target.get("full_name"), "role": target["role"],
                                      "is_active": bool(target.get("is_active", True))},
@@ -299,7 +313,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "group": permissions.user_group_id(int(target["id"])),
                 "groupLabel": permissions.user_group_label(target),
                 "roleLabel": permissions.role_label(target["role"]),
-                "groups": [{"id": g["id"], "name": g["name"], "base": g["base"]} for g in permissions.groups_public()]}
+                "groups": [{"id": g["id"], "name": g["name"], "base": g["base"],
+                            "warehouses": g.get("warehouses") or {}} for g in permissions.groups_public()],
+                "warehouseSetting": wh_setting,
+                "effectiveWarehouses": eff_wh,
+                "allWarehouses": all_whs,
+                "whActions": list(permissions.WH_ACTIONS),
+                "whActionLabels": dict(permissions.WH_ACTION_LABELS)}
 
     @app.get("/api/admin/permissions/users/{user_id}")
     async def uo37_user_get(user_id: int, request: Request) -> JSONResponse:
@@ -329,7 +349,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not isinstance(changes, dict):
             raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
         try:
-            await permissions.save_user(user_id, changes, int(me["id"]), bool(body.get("reset")))
+            if body.get("reset"):
+                await permissions.save_user(user_id, changes, int(me["id"]), True)
+                await permissions.save_user_warehouses(user_id, "inherit", None, int(me["id"]))
+            else:
+                if "features" in body or not ("warehouseOverride" in body):
+                    await permissions.save_user(user_id, changes, int(me["id"]), False)
+                if "warehouseOverride" in body:
+                    wo = body.get("warehouseOverride")
+                    if not isinstance(wo, dict):
+                        raise ValueError("ข้อมูลสิทธิ์คลังไม่ถูกต้อง")
+                    await permissions.save_user_warehouses(
+                        user_id, str(wo.get("mode") or "inherit"), wo.get("warehouses"), int(me["id"]))
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
         target = await db.get_admin_user(user_id)
@@ -360,9 +391,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             builtin.append({"id": role, "name": permissions.role_label(role),
                             "defaultName": permissions.ROLE_LABELS[role], "memberCount": cnt,
                             "renameable": role in permissions.EDITABLE_ROLES})
+        all_whs = [{"id": w["id"], "code": w["code"], "name": w["name"]}
+                   for w in await db.list_warehouses(include_quarantine=True)]
         return {"ok": True, "groups": groups, "builtin": builtin, "features": permissions.features_public(),
                 "roleLabels": permissions.role_labels(), "matrix": permissions.role_matrix(),
-                "baseRoles": list(permissions.EDITABLE_ROLES)}
+                "baseRoles": list(permissions.EDITABLE_ROLES),
+                "warehouses": all_whs,
+                "whActions": list(permissions.WH_ACTIONS),
+                "whActionLabels": dict(permissions.WH_ACTION_LABELS)}
 
     async def _uo38_body(request: Request) -> dict[str, Any]:
         try:
@@ -385,7 +421,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body = await _uo38_body(request)
         try:
             gid = await permissions.create_group(body.get("name"), body.get("base"), int(me["id"]),
-                                                 body.get("copyFrom") or None)
+                                                 body.get("copyFrom") or None,
+                                                 body.get("warehouses") if "warehouses" in body else None)
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
         out = await _uo38_groups_payload()
@@ -409,7 +446,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise ValueError("กลุ่มผู้ดูแลระบบเปลี่ยนชื่อหรือแก้ไขไม่ได้")
             else:
                 await permissions.update_group(gid, int(me["id"]), body.get("name") if "name" in body else None,
-                                               feats, bool(body.get("resetToBase")))
+                                               feats, bool(body.get("resetToBase")),
+                                               body.get("warehouses") if "warehouses" in body else None)
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
         out = await _uo38_groups_payload()
@@ -540,7 +578,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "stock.web", "ar.view", "ar.manage", "quote.use", "products.import", "po.manage"))
         if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi
                 or _login_ocr or _login_extra):
-            if user["role"] == "viewer":
+            if user["role"] == "viewer" and not permissions.user_group_id(int(user["id"])):
                 raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
 
@@ -606,9 +644,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.get("/api/admin/warehouses")
-    async def admin_warehouses(request: Request) -> JSONResponse:
-        await require_feature(request, "stock.web|admin.users")
-        rows = await db.list_warehouses()
+    async def admin_warehouses(request: Request, include_quarantine: bool = False) -> JSONResponse:
+        me = await require_feature(request, "stock.web|admin.users")
+        wh_ids, wh_codes = await _sales_warehouse_scope(me)
+        want_q = bool(include_quarantine) or (wh_codes is not None and "WH-RTN" in wh_codes)
+        rows = await (db.list_warehouses(include_quarantine=True) if want_q else db.list_warehouses())
+        if wh_codes is not None:
+            rows = [w for w in rows if str(w["code"]).upper() in wh_codes]
         return JSONResponse(
             {"ok": True, "warehouses": [{"id": w["id"], "code": w["code"], "name": w["name"]} for w in rows]},
             headers={"Cache-Control": "no-store"},
@@ -651,7 +693,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "roleLabels": permissions.role_labels(),
              "baseRoleLabels": dict(permissions.ROLE_LABELS),
              "groups": [{"id": g["id"], "name": g["name"], "base": g["base"],
-                         "baseLabel": permissions.ROLE_LABELS[g["base"]]}
+                         "baseLabel": permissions.ROLE_LABELS.get(g["base"], "")}
                         for g in permissions.groups_public()]},
             headers={"Cache-Control": "no-store"},
         )
@@ -717,7 +759,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise _admin_error(400, "ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว) กรุณาเลือกกลุ่มใหม่")
             if role == "admin":
                 raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่ม")
-            role = next(g["base"] for g in permissions.groups_public() if g["id"] == gid)
+            gobj = next((g for g in permissions.groups_public() if g["id"] == gid), None)
+            gbase = gobj.get("base") if gobj else None
+            if gbase in permissions.EDITABLE_ROLES:
+                role = gbase
+            elif role not in permissions.EDITABLE_ROLES:
+                role = "sales"
         return _validate_role(role), {"specified": specified, "group": gid, "actor": int(actor_id)}
 
     async def _uo40_user_response(user: dict[str, Any]) -> dict[str, Any]:
@@ -813,8 +860,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/admin/inventory")
     async def admin_inventory(request: Request, search: str | None = None, warehouse_code: str | None = None,
                               limit: int = 500) -> JSONResponse:
-        await require_feature(request, "stock.web")
+        me = await require_feature(request, "stock.web")
+        _, wh_codes = await _sales_warehouse_scope(me)
         rows = await db.list_inventory_items(search, warehouse_code, limit)
+        if wh_codes is not None:
+            rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
         inv_items = [_inventory_item(r) for r in rows]
         await _attach_incoming_eta(inv_items)
         return JSONResponse({"ok": True, "items": inv_items},
@@ -851,10 +901,13 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_stock_movements(request: Request, search: str | None = None, warehouse_code: str | None = None,
                                     movement_type: str | None = None, ref_no: str | None = None,
                                     limit: int = 100) -> JSONResponse:
-        await require_feature(request, "stock.web")
+        me = await require_feature(request, "stock.web")
         if movement_type and movement_type.strip() and movement_type.strip().upper() not in db.MOVEMENT_TYPES:
             raise _admin_error(400, "ประเภทความเคลื่อนไหวไม่ถูกต้อง")
+        _, wh_codes = await _sales_warehouse_scope(me)
         rows = await db.list_stock_movements(search, warehouse_code, movement_type, ref_no, limit)
+        if wh_codes is not None:
+            rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
         return JSONResponse({"ok": True, "movements": [_movement_item(r) for r in rows]},
                             headers={"Cache-Control": "no-store"})
 
@@ -1348,11 +1401,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         p_recv = permissions.can(user, "stock.receive")
         p_ded = permissions.can(user, "stock.deduct")
         p_xfer = permissions.can(user, "stock.transfer")
-        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role != "admin" else {}
+        eff_wh = permissions.effective_warehouses(user)
+        flags = await db.scan_user_warehouse_flags(int(user["id"])) if (role != "admin" and eff_wh is None) else {}
         warehouses = []
-        for w in await db.list_warehouses():
+        for w in await (db.list_warehouses(include_quarantine=True) if (eff_wh is not None and "WH-RTN" in eff_wh) else db.list_warehouses()):
             if role == "admin":
                 f = {"can_receive": True, "can_deduct": True, "can_transfer": True}
+            elif eff_wh is not None:
+                acts = eff_wh.get(str(w["code"]).upper())
+                if not acts or not any(acts.values()):
+                    continue
+                f = {"can_receive": p_recv and bool(acts.get("receive")),
+                     "can_deduct": p_ded and bool(acts.get("deduct")),
+                     "can_transfer": p_xfer and bool(acts.get("transfer_out"))}
             elif role == "warehouse":
                 wf = flags.get(w["code"], {})
                 f = {"can_receive": p_recv and bool(wf.get("can_receive")),
@@ -1816,8 +1877,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/admin/stock/reservations")
     async def admin_reservations(request: Request, sku: str | None = None, warehouse_code: str | None = None,
                                  ref_no: str | None = None) -> JSONResponse:
-        await require_feature(request, "stock.web")
+        me = await require_feature(request, "stock.web")
+        _, wh_codes = await _sales_warehouse_scope(me)
         rows = await db.list_active_reservations(sku, warehouse_code, ref_no)
+        if wh_codes is not None:
+            rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
         return JSONResponse({"ok": True, "count": len(rows), "reservations": [_reservation_item(r) for r in rows]},
                             headers={"Cache-Control": "no-store"})
 
@@ -1999,7 +2063,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return JSONResponse(dict({"ok": True}, **(await build_daily_summary(date))),
                                 headers={"Cache-Control": "no-store"})
         _rep_user = await require_feature(request, "stock.web")
-        data = await build_daily_summary(date)
+        _rep_wh_ids, _ = await _sales_warehouse_scope(_rep_user)
+        data = await build_daily_summary(date, warehouse_ids=(sorted(_rep_wh_ids) if _rep_wh_ids is not None else None))
         if await db.can_view_cost(_rep_user):
             ov = await db.cost_overview()
             data = dict(data, cost_summary={
@@ -2229,7 +2294,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "canManageOcr": await db.can_manage_ocr(user),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
-            "canStock": user["role"] in ("admin", "warehouse"),
+            "canStock": permissions.can(user, "stock.web") or user["role"] in ("admin", "warehouse"),
             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
             "aiConfigured": bool(provider), "aiProvider": provider or None,
             "aiNotice": None if provider else ocr.UNCONFIGURED_MSG,
@@ -3356,6 +3421,9 @@ async def _stock_menu_allowed(action: str, user: dict[str, Any], stock: list[dic
         return []
     if role == "admin":
         return list(stock)
+    if permissions.has_custom_warehouse_scope(user):
+        act_key = {"adjust": "adjust", "in": "receive"}.get(action, "deduct")
+        return [r for r in stock if permissions.can_warehouse(user, r["code"], act_key)]
     perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
     if action == "adjust":
         return [r for r in stock if perms.get(r["code"])]
@@ -3948,8 +4016,13 @@ async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_u
         return [flex.text_message(f"ไม่พบคลัง {cmd.warehouse_code}")]
 
     if user["role"] != "admin":
-        perms = await db.get_user_warehouse_permissions(user["id"])
-        if not any(p["code"] == warehouse["code"] and p["can_deduct"] for p in perms):
+        cw = permissions.can_warehouse(user, warehouse["code"], "deduct")
+        if cw is not None:
+            allowed_wh = cw
+        else:
+            perms = await db.get_user_warehouse_permissions(user["id"])
+            allowed_wh = any(p["code"] == warehouse["code"] and p["can_deduct"] for p in perms)
+        if not allowed_wh:
             await _log(raw, user, line_user_id, product["id"], "deduct_no_wh_permission")
             return [flex.text_message(f"คุณไม่มีสิทธิ์ตัดสต็อกใน{warehouse['name']} ({warehouse['code']})")]
 
@@ -4153,17 +4226,27 @@ async def _line_stock_permission(kind: str, user: dict[str, Any], warehouse: dic
         if not permissions.can(user, "stock.adjust"):
             return "การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"
         if user["role"] != "admin":
-            perms = await db.get_user_warehouse_permissions(user["id"])
-            if not any(p["code"] == warehouse["code"] for p in perms):
-                return f"คุณไม่มีสิทธิ์ปรับยอดใน{warehouse['name']} ({warehouse['code']})"
+            cw = permissions.can_warehouse(user, warehouse["code"], "adjust")
+            if cw is not None:
+                if not cw:
+                    return f"คุณไม่มีสิทธิ์ปรับยอดใน{warehouse['name']} ({warehouse['code']})"
+            else:
+                perms = await db.get_user_warehouse_permissions(user["id"])
+                if not any(p["code"] == warehouse["code"] for p in perms):
+                    return f"คุณไม่มีสิทธิ์ปรับยอดใน{warehouse['name']} ({warehouse['code']})"
         return None
     if not permissions.can(user, "stock.receive"):
         return "บัญชีของคุณไม่มีสิทธิ์รับเข้าสต็อก (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
     if user["role"] != "admin":
-        perms = await db.get_user_warehouse_permissions(user["id"])
-        extra = user["role"] not in RECEIVE_ROLES
-        if not any(p["code"] == warehouse["code"] and (extra or p["can_receive"]) for p in perms):
-            return f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{warehouse['name']} ({warehouse['code']})"
+        cw = permissions.can_warehouse(user, warehouse["code"], "receive")
+        if cw is not None:
+            if not cw:
+                return f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{warehouse['name']} ({warehouse['code']})"
+        else:
+            perms = await db.get_user_warehouse_permissions(user["id"])
+            extra = user["role"] not in RECEIVE_ROLES
+            if not any(p["code"] == warehouse["code"] and (extra or p["can_receive"]) for p in perms):
+                return f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{warehouse['name']} ({warehouse['code']})"
     return None
 
 
@@ -4373,6 +4456,11 @@ async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, st
         return [], "", REPORT_DENIED_MSG
     if role == "admin":
         return None, "ทุกคลัง", None
+    if permissions.has_custom_warehouse_scope(user):
+        wh_ids, wh_codes = await _sales_warehouse_scope(user)
+        if not wh_ids:
+            return [], "", SALES_NO_WAREHOUSE_MSG
+        return sorted(wh_ids), ", ".join(sorted(wh_codes or set())), None
     if role == "viewer":
         return None, "ทุกคลัง", None
     if role in ("warehouse", "sales"):
@@ -4397,7 +4485,7 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
                  or (wh_codes is not None and str(r.get("code") or "").upper() in wh_codes)]
     menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
     extra: list[tuple[str, Any]] = []
-    if line_user_id and user["role"] in ("admin", "warehouse", "sales"):
+    if line_user_id and permissions.can(user, "reports.movement"):
         extra.append(("📋 ประวัติเข้า-ออก",
                       report_postback(s.action_signing_secret, user["id"], int(product["id"]))))
     extra.append(("☰ เมนู", {"type": "message", "text": "เมนู"}))
@@ -5301,6 +5389,8 @@ async def _transfer_sources(user: dict[str, Any], stock: list[dict[str, Any]]) -
         return list(stock)
     if not permissions.can(user, "stock.transfer"):
         return []
+    if permissions.has_custom_warehouse_scope(user):
+        return [r for r in stock if permissions.can_warehouse(user, r["code"], "transfer_out")]
     perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
     return [r for r in stock if perms.get(r["code"]) and (perms[r["code"]].get("can_deduct")
                                                           or perms[r["code"]].get("can_transfer"))]
@@ -7886,6 +7976,10 @@ async def _ocr_warehouse_choices(user: dict[str, Any], action: str) -> list[dict
     rows = await db.list_warehouses()
     if user.get("role") == "admin":
         return rows
+    await permissions.ensure_loaded()
+    if permissions.has_custom_warehouse_scope(user):
+        act_key = "receive" if action == "stock_in" else "deduct"
+        return [w for w in rows if permissions.can_warehouse(user, w["code"], act_key)]
     flags = await db.scan_user_warehouse_flags(int(user["id"]))
     key = "can_receive" if action == "stock_in" else "can_deduct"
     return [w for w in rows if (flags.get(w["code"]) or {}).get(key)]
@@ -8228,9 +8322,15 @@ async def rma_create_messages(cmd: Any, raw: str, user: dict[str, Any], line_use
         return [flex.text_message("⚠️ " + cmd.error)]
     wh = "WH-01"
     try:
-        assigned = await db.list_user_assigned_warehouses(int(user["id"]))
-        if user.get("role") in ("warehouse", "sales") and assigned:
-            wh = assigned[0]["code"]
+        _, vis_codes = await _sales_warehouse_scope(user)
+        if vis_codes is not None:
+            sellable = sorted(c for c in vis_codes if c != "WH-RTN")
+            if sellable:
+                wh = sellable[0]
+        else:
+            assigned = await db.list_user_assigned_warehouses(int(user["id"]))
+            if user.get("role") in ("warehouse", "sales") and assigned:
+                wh = assigned[0]["code"]
     except Exception:
         pass
     try:
@@ -13567,7 +13667,7 @@ async def _uo37_permission_command(text: str, user: dict[str, Any], line_user_id
         return await _uo38_assign_group_command(t, user, s)
     if mine:
         await _log(text, user, line_user_id, None, "perm_mine")
-        return [_uo37_user_card(user, own=True)]
+        return [await _uo37_user_card_async(user, own=True)]
     if not (user.get("role") == "admin" and user.get("is_active", True)):
         await _log(text, user, line_user_id, None, "perm_admin_forbidden")
         return [flex.text_message("⛔ ตั้งค่าสิทธิ์ได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น\nพิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของบัญชีคุณ")]
@@ -13584,7 +13684,7 @@ async def _uo37_permission_command(text: str, user: dict[str, Any], line_user_id
             target = next((u for u in users if str(u.get("full_name") or "").strip() == arg), None)
         if target is None:
             return [flex.text_message(f"ไม่พบผู้ใช้ \"{arg}\" ครับ\nพิมพ์  สิทธิ์ <ชื่อผู้ใช้>  เช่น  สิทธิ์ user1")]
-        return [_uo37_user_card(target, own=False, s=s)]
+        return [await _uo37_user_card_async(target, own=False, s=s)]
     return [await _uo38_roles_card_async(s)]
 
 
@@ -13724,7 +13824,7 @@ async def _uo38_assign_group_command(t: str, actor: dict[str, Any], s: Settings)
     target = await db.get_admin_user(int(target["id"])) or target
     label = permissions.user_group_display(target)
     head = f"✅ ตั้งกลุ่มของ {target['username']} เป็น \"{label}\" แล้ว"
-    card = _uo37_user_card(target, own=False, s=s)
+    card = await _uo37_user_card_async(target, own=False, s=s)
     return [flex.text_message(head), card]
 
 
@@ -13775,20 +13875,51 @@ def _uo37_roles_card(s: Settings) -> dict[str, Any]:
         "type": "flex", "altText": "สิทธิ์การใช้งาน", "contents": bubble}
 
 
-def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None) -> dict[str, Any]:
+async def _uo37_user_card_async(user: dict[str, Any], own: bool, s: Settings | None = None) -> dict[str, Any]:
+    wh_summary = ""
+    role = user.get("role")
+    if role == "admin":
+        wh_summary = "ทุกคลัง (ผู้ดูแลระบบ)"
+    else:
+        eff = permissions.effective_warehouses(user)
+        if eff is not None:
+            vis = sorted(c for c, acts in eff.items() if acts.get("view"))
+            if vis:
+                parts = []
+                for c in vis:
+                    acts = eff.get(c) or {}
+                    tags = [permissions.WH_ACTION_LABELS[a] for a in permissions.WH_ACTIONS if a != "view" and acts.get(a)]
+                    parts.append(f"{c} ({'/'.join(tags)})" if tags else f"{c} (ดูอย่างเดียว)")
+                wh_summary = ", ".join(parts)
+            else:
+                wh_summary = "ยังไม่ได้กำหนดคลังที่มองเห็น"
+        elif role == "sales":
+            whs = await db.list_user_assigned_warehouses(int(user["id"]))
+            wh_summary = ", ".join(w["code"] for w in whs) if whs else "ยังไม่ได้กำหนดคลัง"
+        else:
+            wh_summary = "ทุกคลัง"
+    return _uo37_user_card(user, own=own, s=s, wh_summary=wh_summary)
+
+
+def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None,
+                    wh_summary: str | None = None) -> dict[str, Any]:
     role = user.get("role")
     src_th = {"admin": "admin", "user": "เฉพาะคน", "legacy": "เฉพาะคน", "role": "กลุ่ม", "default": "ค่าเริ่มต้น",
               "locked": "ล็อก", "inactive": "ปิดใช้งาน", "group": "กลุ่ม"}
     title = "🔐 สิทธิ์ของฉัน" if own else f"🔐 สิทธิ์ของ {user.get('username')}"
+    has_custom_grp = role != "admin" and permissions.user_group_id(user.get("id"))
+    sub_text = (f"{user.get('full_name') or ''} · กลุ่ม {permissions.user_group_label(user)}"
+                if has_custom_grp else f"{user.get('full_name') or ''} · ตำแหน่ง {permissions.role_label(role)}")
+    if not user.get("is_active", True):
+        sub_text += " · ปิดใช้งาน"
     body: list[dict[str, Any]] = [
         {"type": "text", "text": title, "weight": "bold", "size": "lg"},
-        {"type": "text", "size": "xs", "color": "#666666", "wrap": True,
-         "text": f"{user.get('full_name') or ''} · ตำแหน่ง {permissions.role_label(role)}"
-                  + (f" · กลุ่ม {permissions.user_group_label(user)}"
-                     if role != "admin" and permissions.user_group_id(user.get("id")) else "")
-                  + ("" if user.get("is_active", True) else " · ปิดใช้งาน")},
+        {"type": "text", "size": "xs", "color": "#666666", "wrap": True, "text": sub_text},
         {"type": "separator", "margin": "sm"},
     ]
+    if wh_summary:
+        body.append({"type": "text", "text": "🏭 คลังที่มีสิทธิ์ดู", "weight": "bold", "size": "sm", "margin": "sm"})
+        body.append({"type": "text", "text": wh_summary, "size": "xs", "wrap": True, "color": "#333333"})
     allowed, denied = [], []
     for f in permissions.FEATURES:
         if f["locked"] and role != "admin":
