@@ -189,8 +189,8 @@
     <main class="page">
       <div class="tabs" role="tablist">
         <button id="tabInv" type="button" role="tab" class="active" aria-selected="true">📊 สต็อกคงเหลือ</button>
-        <button id="tabMov" type="button" role="tab" aria-selected="false">🧾 ประวัติความเคลื่อนไหว</button>
-        <button id="tabWh" type="button" role="tab" aria-selected="false">🏬 คลังสินค้า</button>
+        <button id="tabMov" data-perm="reports.movement" type="button" role="tab" aria-selected="false">🧾 ประวัติความเคลื่อนไหว</button>
+        <button id="tabWh" data-perm="admin.warehouses" type="button" role="tab" aria-selected="false">🏬 คลังสินค้า</button>
         <button id="tabLow" type="button" role="tab" aria-selected="false">⚠️ สินค้าใกล้หมด <span id="lowCount" class="badge"></span></button>
         <button id="tabRsv" type="button" role="tab" aria-selected="false">📌 จองสต็อกโครงการ <span id="rsvCount" class="badge"></span></button>
       </div>
@@ -201,10 +201,10 @@
         <div class="filters">
           <input id="invSearch" type="search" placeholder="ค้นหา SKU / ชื่อสินค้า / บาร์โค้ด" aria-label="ค้นหาสินค้า" />
           <select id="invWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
-          <button id="openReceiveBtn" type="button" class="btn primary">+ รับเข้าสต็อก</button>
-          <button id="openAdjustBtn" type="button" class="btn blue">ปรับยอด</button>
-          <button id="openTransferBtn" type="button" class="btn">🔄 โอนย้ายระหว่างคลัง</button>
-          <button id="openReserveBtn" type="button" class="btn">📌 จองสต็อก</button>
+          <button id="openReceiveBtn" data-perm="stock.receive" type="button" class="btn primary">+ รับเข้าสต็อก</button>
+          <button id="openAdjustBtn" data-perm="stock.adjust" type="button" class="btn blue">ปรับยอด</button>
+          <button id="openTransferBtn" data-perm="stock.transfer" type="button" class="btn">🔄 โอนย้ายระหว่างคลัง</button>
+          <button id="openReserveBtn" data-perm="stock.reserve" type="button" class="btn">📌 จองสต็อก</button>
           <button id="exportInvBtn" type="button" class="btn">📥 ส่งออก CSV/Excel</button>
         </div>
         <div class="table-wrap">
@@ -243,7 +243,7 @@
           <input id="rsvSearch" type="search" placeholder="กรองตาม SKU" aria-label="กรองรายการจองตาม SKU" />
           <select id="rsvWh" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select>
           <button id="rsvFilterBtn" type="button" class="btn primary">ค้นหา</button>
-          <button id="openReserveBtn2" type="button" class="btn">📌 จองสต็อก</button>
+          <button id="openReserveBtn2" data-perm="stock.reserve" type="button" class="btn">📌 จองสต็อก</button>
           <button id="exportRsvBtn" type="button" class="btn">📥 ส่งออก CSV/Excel</button>
         </div>
         <div class="table-wrap">
@@ -1501,5 +1501,6 @@
       })();
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

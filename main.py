@@ -643,6 +643,67 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    @app.get("/static/admin-nav.js")
+    async def admin_nav_js() -> Response:
+        js = (STATIC_DIR / "admin-nav.js").read_text(encoding="utf-8")
+        return Response(content=js, media_type="application/javascript; charset=utf-8",
+                        headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/me/permissions")
+    async def me_permissions(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        feat_map = {f["key"]: permissions.can(user, f["key"]) for f in permissions.FEATURES}
+
+        def _any(*keys: str) -> bool:
+            return True if not keys else any(feat_map.get(k, False) for k in keys)
+
+        nav_defs = [
+            ("/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า และจัดการรูปภาพ", ("products.edit", "products.delete", "products.import", "reports.category")),
+            ("/admin/stock", "📦 สต็อกและประวัติเข้า-ออก", "ดูยอดสต็อก รับเข้า โอนย้าย และประวัติเข้า-ออก", ("stock.web",)),
+            ("/admin/logistics", "🚚 แพ็กและจัดส่งสินค้า", "ติดตามสถานะแพ็กของและจัดส่งให้ลูกค้า", ("logistics.view", "logistics.manage")),
+            ("/admin/ocr", "🧾 สแกนเอกสารและบัญชี", "สแกนใบเสร็จ สลิป PO และดูสรุปบัญชี", ("ocr.manage",)),
+            ("/admin/expenses", "💳 เบิกค่าใช้จ่ายส่วนตัว", "ดูและจัดการรายการเบิกค่าใช้จ่าย", ("expenses.use", "expenses.approve")),
+            ("/admin/rma", "↩️ รับคืนและของชำรุด", "จัดการเคสรับคืนสินค้าและคลังพักของชำรุด", ("rma.view", "rma.create", "rma.manage")),
+            ("/admin/stocktake", "🧮 นับสต็อกตรวจยอด", "เปิดรอบตรวจนับสต็อกและตรวจผลต่าง", ("stocktake.view", "stocktake.count", "stocktake.approve")),
+            ("/admin/po", "🛒 ใบสั่งซื้อและรับของเข้า", "ดูใบสั่งซื้อซัพพลายเออร์และรับของเข้าคลัง", ("po.view", "po.receive", "po.manage")),
+            ("/admin/ar", "💰 ลูกค้าและลูกหนี้", "จัดการลูกค้าโครงการ ใบแจ้งหนี้ และยอดค้างชำระ", ("ar.view", "ar.manage")),
+            ("/admin/quote", "📄 ใบเสนอราคา", "สร้าง แก้ไข และพิมพ์ใบเสนอราคา", ("quote.use",)),
+            ("/admin/attendance", "🕘 รายงานลงเวลาพนักงาน", "ดูสรุปเวลาเข้า-ออกงานและเช็คอิน GPS", ("attendance.view_all",)),
+            ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
+            ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
+            ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
+            ("/admin/guide", "📖 คู่มือวิธีใช้งาน", "ดูคำอธิบายการใช้งานระบบ", ()),
+            ("/liff/scan", "📷 สแกนบาร์โค้ดสินค้า", "เปิดกล้องสแกนบาร์โค้ดเพื่อเช็กสต็อก", ("stock.view",)),
+        ]
+        nav = [
+            {"href": href, "label": label, "desc": desc}
+            for href, label, desc, req in nav_defs
+            if _any(*req)
+        ]
+        vis_wh = permissions.visible_warehouse_codes(user)
+        eff_wh = permissions.effective_warehouses(user)
+        return JSONResponse(
+            {
+                "ok": True,
+                "user": {
+                    "id": user["id"],
+                    "username": user["username"],
+                    "full_name": user["full_name"],
+                    "role": user["role"],
+                    "groupLabel": permissions.user_group_label(user),
+                },
+                "permissions": feat_map,
+                "warehouses": {
+                    "custom": permissions.has_custom_warehouse_scope(user),
+                    "visible": sorted(vis_wh) if vis_wh is not None else None,
+                    "effective": eff_wh,
+                },
+                "nav": nav,
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
     @app.get("/api/admin/warehouses")
     async def admin_warehouses(request: Request, include_quarantine: bool = False) -> JSONResponse:
         me = await require_feature(request, "stock.web|admin.users")
@@ -4512,6 +4573,7 @@ async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, st
 async def product_check_messages(product: dict[str, Any], user: dict[str, Any], line_user_id: str | None,
                                  s: Settings) -> list[dict[str, Any]]:
     """Stock-check card (with menu + history/menu buttons) followed by a photo carousel when >1 photo."""
+    await permissions.ensure_loaded()
     wh_ids, wh_codes = await _sales_warehouse_scope(user)
     if wh_ids is not None and not wh_ids:
         return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
@@ -4534,7 +4596,7 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
     if line_user_id and await _can_reserve_any(user):
         manage.append(("📌 จองสต็อก", reserve_postback(s.action_signing_secret, "rvb", user["id"], int(product["id"]))))
         manage.append(("🔓 ปลดจอง", reserve_postback(s.action_signing_secret, "rlb", user["id"], int(product["id"]))))
-    if line_user_id:
+    if line_user_id and permissions.can(user, "products.spec"):
         manage.append(("📤 แชร์สเปก", reserve_postback(s.action_signing_secret, "spc", user["id"], int(product["id"]))))
     if line_user_id:
         perms = await _product_perms(user)
@@ -4542,10 +4604,12 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
             manage.append(("✏️ แก้ไข", product_action_postback(s.action_signing_secret, "pe", user["id"], int(product["id"]))))
         if perms["can_delete_products"]:
             manage.append(("🗑️ ลบสินค้า", product_action_postback(s.action_signing_secret, "pda", user["id"], int(product["id"]))))
+    inc_note = (await _incoming_note(int(product["id"]), stock, allowed_wh_ids=wh_ids)
+                if permissions.can(user, "po.view") else None)
     messages = [flex.product_stock_card(product, stock, user["role"], stock_menu_buttons=menu, extra_buttons=extra,
                                         manage_buttons=manage,
-                                        incoming_note=await _incoming_note(int(product["id"]), stock,
-                                                                           allowed_wh_ids=wh_ids))]
+                                        incoming_note=inc_note,
+                                        restricted_warehouses=(wh_ids is not None))]
     carousel = flex.product_image_carousel(
         product, images, delete_actions=await _delete_actions(product, images, user, line_user_id, s))
     if carousel:
@@ -4653,206 +4717,220 @@ async def handle_report_postback(params: dict[str, list[str]], user: dict[str, A
 
 
 async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
-    role = user["role"]
+    await permissions.ensure_loaded()
+    role = user.get("role") or "viewer"
+    can_feat = lambda k: permissions.can(user, k)
+
+    # Compute warehouse scope text strictly from what this user can actually access
     assigned = await db.list_user_assigned_warehouses(user["id"]) if role in ("warehouse", "sales") else []
-    can_recv = [w for w in assigned if w.get("can_receive")]
-    can_ded = [w for w in assigned if w.get("can_deduct")]
-
-    def names(ws: list[dict[str, Any]]) -> str:
-        return ", ".join(str(w.get("name") or w.get("code")) for w in ws)
-
-    can: list[str] = ["เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า (สินค้าที่มีหลายรูปจะแสดงรูปทั้งหมดแบบเลื่อนดูได้)"]
-    cannot: list[str] = []
-    buttons: list[tuple[str, str]] = []
-
+    has_custom_wh = permissions.has_custom_warehouse_scope(user)
+    has_any_wh = True
     if role == "admin":
-        scope = "ทุกคลัง"
-        can += [
-            "รายงานเข้า-ออกทุกคลัง: พิมพ์  รายงาน  หรือ  รายงาน <SKU>  (หรือกดปุ่ม 📋 ประวัติเข้า-ออก ในการ์ดสินค้า)",
-            "รับเข้าสต็อกทุกคลัง: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า",
-            "ตัดสต็อกทุกคลัง: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก",
-            "ปรับยอดคงเหลือ: พิมพ์  ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>  หรือกดปุ่ม 🧮 ปรับยอด",
-            "โอนย้ายระหว่างคลัง: พิมพ์  โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>  หรือ  โอนย้าย  (หรือกดปุ่ม 🔄 โอนคลัง ในการ์ดสินค้า)",
-            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
-            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
-            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
-            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
-            "หน้าเว็บแอดมิน: /admin/products, /admin/stock และ /admin/users",
-        ]
-        cannot = ["ไม่มี — สิทธิ์เต็มทุกระบบ"]
-    elif role == "warehouse":
-        if assigned:
-            scope = names(assigned)
+        scope = "ทุกคลัง (ผู้ดูแลระบบ)"
+    elif has_custom_wh:
+        eff = permissions.effective_warehouses(user) or {}
+        vis_codes = sorted(c for c, acts in eff.items() if acts.get("view"))
+        if vis_codes:
             parts = []
-            if can_recv:
-                parts.append("รับเข้าได้: " + names(can_recv))
-            if can_ded:
-                parts.append("ตัดสต็อกได้: " + names(can_ded))
-            scope += (" (" + " · ".join(parts) + ")") if parts else " (ดูรายงานได้อย่างเดียว)"
-            can.append("รายงานเข้า-ออกเฉพาะคลังที่ได้รับมอบหมาย: พิมพ์  รายงาน  หรือ  รายงาน <SKU>")
+            for c in vis_codes:
+                acts = eff.get(c) or {}
+                tags = [permissions.WH_ACTION_LABELS[a] for a in permissions.WH_ACTIONS if a != "view" and acts.get(a)]
+                parts.append(f"{c} ({'/'.join(tags)})" if tags else f"{c} (ดูสต็อก)")
+            scope = ", ".join(parts)
+        else:
+            scope = "ยังไม่ได้กำหนดคลังสินค้า"
+            has_any_wh = False
+    elif role == "viewer":
+        scope = "ทุกคลัง (ดูสต็อก)"
+    else:
+        if assigned:
+            parts = []
+            for w in assigned:
+                wname = str(w.get("name") or w.get("code"))
+                tags = []
+                if w.get("can_receive"):
+                    tags.append("รับเข้า")
+                if w.get("can_deduct"):
+                    tags.append("ตัดสต็อก")
+                parts.append(f"{wname} ({'/'.join(tags)})" if tags else f"{wname} (ดูสต็อก)")
+            scope = ", ".join(parts)
         else:
             scope = "ยังไม่ได้รับมอบหมายคลัง"
-        if can_recv:
-            can.append("รับเข้าสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>  หรือกดปุ่ม 📥 รับเข้า")
-        if can_ded:
-            can.append("ตัดสต็อกในคลังที่ได้รับสิทธิ์: พิมพ์  ตัด <SKU> <คลัง> <จำนวน>  หรือกดปุ่ม ✂️ ตัดสต็อก")
-        if can_ded:
-            can.append("โอนย้ายระหว่างคลัง (จากคลังที่ตัดสต็อกได้): พิมพ์  โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>  หรือ  โอนย้าย  (หรือกดปุ่ม 🔄 โอนคลัง)")
-        can += [
-            "สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)",
-            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
-            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
-            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
-            "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)",
-        ]
-        cannot.append("ปรับยอดคงเหลือ (เฉพาะ admin)")
-        if not can_ded:
-            cannot.append("โอนย้ายระหว่างคลัง" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
-        if not can_recv:
-            cannot.append("รับเข้าสต็อก" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
-        elif len(can_recv) < len(assigned):
-            cannot.append("รับเข้าสต็อกในคลังที่ไม่ได้รับสิทธิ์รับเข้า")
-        if not can_ded:
-            cannot.append("ตัดสต็อก" + ("" if assigned else " (ยังไม่ได้รับมอบหมายคลัง)"))
-        elif len(can_ded) < len(assigned):
-            cannot.append("ตัดสต็อกในคลังที่ไม่ได้รับสิทธิ์ตัดสต็อก")
-        if assigned:
-            cannot.append("ดูรายงานหรือทำรายการในคลังที่ไม่ได้รับมอบหมาย")
-        else:
-            cannot.append("ดูรายงานเข้า-ออก (ยังไม่ได้รับมอบหมายคลัง)")
-        cannot += ["จัดการผู้ใช้", "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
-    elif role == "sales":
-        scope = f"เฉพาะคลังที่ได้รับมอบหมาย: {names(assigned)}" if assigned else "ยังไม่ได้รับมอบหมายคลัง (แจ้งผู้ดูแลระบบกำหนดที่ /admin/users)"
-        if can_ded:
-            can.append(f"ตัดสต็อก ({names(can_ded)}): พิมพ์  ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]  หรือกดปุ่ม ✂️ ตัดสต็อก ในการ์ดสินค้า")
-        if assigned:
-            can.append("รายงานเข้า-ออก (เฉพาะคลังที่ได้รับมอบหมาย): พิมพ์  รายงาน  หรือ  รายงาน <SKU>")
-            can.append("สินค้าใกล้หมด (เฉพาะคลังที่ได้รับมอบหมาย): พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด)")
-        can += [
-            "สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
-            "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
-            "ลบรูปสินค้า: พิมพ์  ลบรูป <SKU>  หรือกดปุ่ม 🗑️ ลบรูป ในการ์ด/แกลเลอรีรูป (มีการถามยืนยันก่อนลบ)",
-            "หน้าเว็บ: /admin/products (สินค้า & รูป), /admin/quote (ใบเสนอราคา), /admin/ar (ลูกหนี้)",
-        ]
-        cannot = ["รับเข้าสต็อก", "ปรับยอดคงเหลือ", "โอนย้ายระหว่างคลัง"]
-        if assigned:
-            cannot.append("ดูสต็อกหรือทำรายการในคลังที่ไม่ได้รับมอบหมาย")
-        else:
-            cannot.append("เช็กสต็อก / ตัดสต็อก / ดูรายงาน (ยังไม่ได้รับมอบหมายคลัง)")
-        cannot += ["จัดการผู้ใช้", "หน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)"]
-    else:
-        scope = "ดูยอดสต็อกได้ทุกคลังที่เปิดใช้งาน (ดูอย่างเดียว)"
-        can.append("สินค้าใกล้หมด: พิมพ์  ของใกล้หมด  (หรือ  สินค้าใกล้หมด / แจ้งเตือนสต็อก)")
-        cannot = ["สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "รับเข้าสต็อก", "ตัดสต็อก", "ปรับยอดคงเหลือ",
-                  "โอนย้ายระหว่างคลัง",
-                  "ดูรายงานเข้า-ออก", "จัดการผู้ใช้",
-                  "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)"]
-    # UO-15: product permissions are per user (set by admin in /admin/users)
-    perms = await _product_perms(user)
-    product_lines = ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "หน้าเว็บแอดมิน: /admin/products")
-    if not perms["can_edit_products"]:
-        can = [c for c in can if not c.startswith(product_lines)]
-        for item in ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า", "แก้ไขสินค้า"):
-            if item not in cannot:
-                cannot.append(item)
-        if role != "admin" and not perms["can_delete_products"]:
-            cannot = [c for c in cannot if not c.startswith("เข้าหน้าเว็บแอดมิน")]
-            if role == "viewer" and "เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)" not in cannot:
-                cannot.append("เข้าหน้าเว็บแอดมิน (/admin/products, /admin/stock, /admin/users)")
-    else:
-        can.append("แก้ไขสินค้า: พิมพ์  แก้สินค้า <SKU>  หรือกดปุ่ม ✏️ แก้ไข ในการ์ดสินค้า")
-        if role == "viewer":
-            cannot = [c for c in cannot if c not in ("สร้างสินค้าใหม่", "เพิ่มรูปสินค้า", "ลบรูปสินค้า")
-                      and not c.startswith("เข้าหน้าเว็บแอดมิน")]
-            can += ["สร้างสินค้าใหม่: พิมพ์  สร้างสินค้า <SKU> <ชื่อสินค้า>",
-                    "เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา",
-                    "หน้าเว็บแอดมิน: /admin/products (สินค้า & รูป)"]
-            cannot.append("เข้าหน้าเว็บ /admin/stock และ /admin/users (เฉพาะ admin)")
-    if perms["can_delete_products"]:
-        can.append("ลบสินค้า/ปลดรหัส SKU: พิมพ์  ลบสินค้า <SKU>  หรือกดปุ่ม 🗑️ ลบสินค้า ในการ์ดสินค้า (มีการถามยืนยันก่อน)")
-        if role != "admin":
-            cannot = [c for c in cannot if c != "ลบสินค้า/ปลดรหัส SKU"]
-    else:
-        cannot.append("ลบสินค้า/ปลดรหัส SKU (ผู้ดูแลระบบต้องเปิดสิทธิ์ให้)")
-    can.append("สิทธิ์ของบัญชีนี้: แก้ไขสินค้า/รูป: " + ("ได้" if perms["can_edit_products"] else "ไม่ได้") +
-               " · ลบ/ปลดรหัสสินค้า: " + ("ได้" if perms["can_delete_products"] else "ไม่ได้") +
-               " · จัดการแพ็ก/จัดส่ง: " + ("ได้" if await db.can_manage_logistics(user) else "ไม่ได้"))
-    if cannot == [] or (role == "admin"):
-        pass
-    if role != "admin" and "ไม่มี — สิทธิ์เต็มทุกระบบ" in cannot:
-        cannot.remove("ไม่มี — สิทธิ์เต็มทุกระบบ")
+            has_any_wh = False
 
-    # UO-18
-    spec_line = "แชร์สเปก/ใบเสนอราคาให้ลูกค้า: พิมพ์  สเปก <SKU>  หรือ  แชร์ <SKU>  (หรือกดปุ่ม 📤 แชร์สเปก ในการ์ดสินค้า)"
-    if await _can_reserve_any(user):
-        scope_note = ""
-        if role in ("warehouse", "sales"):
-            scope_note = " (เฉพาะคลังที่ได้รับมอบหมาย)"
-        can.append("จองสต็อกโครงการ" + scope_note + ": พิมพ์  จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]  หรือกดปุ่ม 📌 จองสต็อก ในการ์ดสินค้า")
-        can.append("ปลดจองสต็อก" + scope_note + ": พิมพ์  ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT>  หรือกดปุ่ม 🔓 ปลดจอง")
-    elif role != "viewer":
-        cannot.append("จอง/ปลดจองสต็อก (ยังไม่ได้รับมอบหมายคลัง)")
-    if role != "viewer":
-        can.append("ดูรายการจอง: พิมพ์  รายการจอง  หรือ  ดูจอง <SKU>")
-        can.append("สรุปสต็อกประจำวัน: พิมพ์  สรุปวันนี้  (หรือ  สรุปสต็อก)")
-    else:
-        cannot.append("จอง/ปลดจองสต็อก และดูรายการจอง")
-    can.append(spec_line)
-    # UO-19: logistics
-    _logi_ok = await db.can_manage_logistics(user)
-    can.append("ดูรายการแพ็ก/จัดส่ง: พิมพ์  แพ็ก  หรือ  รายการส่ง  · ดูสถานะ: พิมพ์  สถานะส่ง <เลขเอกสาร หรือ SHP-...>")
-    if _logi_ok:
-        can.append("จัดการแพ็ก/จัดส่ง: พิมพ์  สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]  · แนบรูป:  แนบรูปแพ็ก <เลขเอกสาร>  หรือ  แนบรูปส่ง <เลขเอกสาร>  แล้วส่งรูปตามมา  · หน้าเว็บ /admin/logistics")
-    else:
-        cannot.append("จัดการแพ็ก/จัดส่ง (สร้าง/เปลี่ยนสถานะ/แนบรูป) — ผู้ดูแลระบบต้องเปิดสิทธิ์ให้")
+    tips: list[str] = []
+    if can_feat("stock.view") and has_any_wh:
+        tips.append("💡 พิมพ์ชื่อสินค้าหรือรหัส SKU ในแชตนี้เพื่อเช็กสต็อกได้เลย")
 
-    if await db.can_manage_ocr(user):
-        can.append("สแกนใบเสร็จ/สลิป/PO: พิมพ์  สแกนเอกสาร  แล้วส่งรูป · สรุปบัญชี: พิมพ์  สรุปบัญชี  · หน้าเว็บ /admin/ocr")
-    can.append("รับคืน/ของชำรุด: พิมพ์  รับคืน  หรือ  ของชำรุด" + ("  · เปิดเคส:  สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]  · แนบรูป:  แนบรูปคืน <RMA-...>" if user.get("role") in ("admin", "warehouse", "sales") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/rma")
-    can.append("นับสต็อก: พิมพ์  นับสต็อก" + ("  · เปิดนับ <WH-01>  · นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  · ส่งอนุมัติ <ST-...>" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + "  · หน้าเว็บ /admin/stocktake")
-    can.append("ใบสั่งซื้อ/ของกำลังเข้า: พิมพ์  ของกำลังเข้า  หรือ  po  หรือ  ใบสั่งซื้อ" + ("  · รับสินค้าเข้าคลัง:  รับpo <PO-...> [SKU] [จำนวน]  แล้วกดยืนยัน" if user.get("role") in ("admin", "warehouse") else " (ดูอย่างเดียว)") + ("  · หน้าเว็บ /admin/po" if user.get("role") == "admin" else ""))
-    can.append("ดูต้นทุน/กำไรขั้นต้น: " + ("ได้" if await db.can_view_cost(user) else "ไม่ได้ (ผู้ดูแลระบบต้องเปิดสิทธิ์ ดูต้นทุน/กำไร ให้)"))
-    can.append("ค่าใช้จ่ายส่วนตัว/เบิกค่าใช้จ่าย: พิมพ์  เมนูพิเศษ")
-    can.append("คู่มือวิธีใช้ทุกฟีเจอร์: พิมพ์  คู่มือ  หรือ  วิธีใช้  (หรือหน้าเว็บ /admin/guide)")
-    can.append("ออกจากระบบ: พิมพ์  ออกจากระบบ")
+    sections: list[dict[str, Any]] = []
 
-    if role == "admin":
-        can.append("ศูนย์อนุมัติ (แอดมิน): พิมพ์  รออนุมัติ  (อนุมัติเบิกค่าใช้จ่าย/ใบเสนอราคา/PO/นับสต็อก/รับคืนในแชต)")
-        can.append("คลังพักรับคืน: พิมพ์  คลังพักสินค้า  เพื่อตรวจของคืนใน WH-RTN และอนุมัติโอนไปสต๊อกขาย/ส่งคืนซัพฯ/ทำลายทิ้ง")
-        can.append("สร้างเอกสารตรงในแชต:  สร้าง PO  ·  สร้างลูกค้า  ·  สร้างใบแจ้งหนี้  ·  รับชำระ  ·  บันทึกรายรับ/บันทึกรายจ่าย")
-        buttons.append(("📋 รออนุมัติ", "รออนุมัติ"))
-    elif await db.can_manage_ocr(user):
-        can.append("บันทึกบัญชีตรง: พิมพ์  บันทึกรายรับ <ยอด> <รายละเอียด>  หรือ  บันทึกรายจ่าย <ยอด> <รายละเอียด>")
-    if role == "admin" or (role in ("warehouse", "sales") and assigned):
-        buttons.append(("📋 รายงานเข้า-ออก", "รายงาน"))
-    if _expense_can_use(user):
-        buttons.append(("⭐ เมนูพิเศษ", "เมนูพิเศษ"))
-    buttons.append(("☰ เมนูนี้", "เมนู"))
-    buttons.append(("📦 รายงานสินค้าตามหมวด", "รายงานสินค้าตามหมวด"))
-    if ar_caps(user)["canView"]:
-        buttons.append(("💼 รายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ"))
-    if quote_caps(user)["canView"]:
-        buttons.append(("📄 ใบเสนอราคา", "ใบเสนอราคา"))
-    if _can_use_promptpay(user):
-        buttons.insert(0, ("📱 พร้อมเพย์", "พร้อมเพย์"))
-        can.append("QR พร้อมเพย์: กดปุ่ม  📱 พร้อมเพย์  แล้วพิมพ์ยอดเงิน  หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]")
-    await permissions.ensure_loaded()
-    if permissions.can(user, "attendance.checkin"):
-        buttons.insert(0, ("🕘 ลงเวลา / เช็คอิน", "ลงเวลา"))
-        can.append("ลงเวลา / เช็คอิน GPS นอกสถานที่: กดปุ่ม  🕘 ลงเวลา / เช็คอิน  หรือพิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา")
-    buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
-    if await db.can_manage_ocr(user):
-        buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
-    can.append("สแกนบาร์โค้ด/QR ด้วยกล้องมือถือ: กดปุ่ม  📷 สแกนบาร์โค้ด/QR  ด้านล่าง")
-    if role == "admin":
-        buttons.append(("🔐 ตั้งค่าสิทธิ์", "ตั้งสิทธิ์"))
-    buttons.append(("🔑 สิทธิ์ของฉัน", "สิทธิ์ของฉัน"))
-    await permissions.ensure_loaded()
-    buttons = [(lb, tx) for lb, tx in buttons if _uo37_button_allowed(user, tx)]
+    # 1. Stock & Products
+    stock_items: list[dict[str, Any]] = []
     scan_url = _scan_page_url()
-    uri_buttons = [("📷 สแกนบาร์โค้ด/QR", scan_url)] if scan_url else []
-    return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons,
-                           uri_buttons=uri_buttons)]
+    if can_feat("stock.view") and scan_url:
+        stock_items.append({
+            "label": "📷 สแกนบาร์โค้ดสินค้า",
+            "desc": "เปิดกล้องมือถือสแกนบาร์โค้ด/QR เพื่อเช็กสต็อกทันที",
+            "uri": scan_url,
+            "style": "primary",
+        })
+    if can_feat("stock.low") and has_any_wh:
+        stock_items.append({
+            "label": "⚠️ ดูสินค้าใกล้หมด",
+            "desc": "ดูรายการสินค้าที่สต็อกต่ำกว่าจุดแจ้งเตือน",
+            "text": "ของใกล้หมด",
+        })
+    if can_feat("stock.summary") and has_any_wh:
+        stock_items.append({
+            "label": "📊 สรุปสต็อกวันนี้",
+            "desc": "ดูยอดรับเข้า ตัดออก และสินค้าเคลื่อนไหววันนี้",
+            "text": "สรุปวันนี้",
+        })
+    if can_feat("stock.reservations") and has_any_wh:
+        stock_items.append({
+            "label": "📌 ดูรายการจองสต็อก",
+            "desc": "ดูสินค้าที่จองไว้ให้ลูกค้าหรือโครงการ",
+            "text": "รายการจอง",
+        })
+    if can_feat("reports.movement") and has_any_wh:
+        stock_items.append({
+            "label": "📋 ดูประวัติเข้า-ออก",
+            "desc": "ดูรายการรับเข้า ตัดออก และโอนย้ายสต็อกย้อนหลัง",
+            "text": "รายงาน",
+        })
+    if can_feat("reports.category") and has_any_wh:
+        stock_items.append({
+            "label": "🗂️ สินค้าตามหมวดหมู่",
+            "desc": "สรุปจำนวนสินค้าและสต็อกแยกตามหมวดหมู่",
+            "text": "รายงานสินค้าตามหมวด",
+        })
+    if stock_items:
+        sections.append({"title": "📦 สต็อกและสินค้า", "items": stock_items})
+
+    # 2. Sales, Attendance & Customers
+    sales_items: list[dict[str, Any]] = []
+    if can_feat("attendance.checkin"):
+        sales_items.append({
+            "label": "🕘 ลงเวลา / เช็คอิน",
+            "desc": "เช็คอินเข้า-ออกงานและหน้างานพร้อม GPS และรูปถ่าย",
+            "text": "ลงเวลา",
+            "style": "primary",
+            "color": "#0284C7",
+        })
+    if can_feat("promptpay.use"):
+        sales_items.append({
+            "label": "📱 สร้าง QR พร้อมเพย์",
+            "desc": "สร้างคิวอาร์โค้ดพร้อมเพย์ล็อกยอดให้ลูกค้าสแกนจ่าย",
+            "text": "พร้อมเพย์",
+        })
+    if can_feat("quote.use"):
+        sales_items.append({
+            "label": "📄 ดู/สร้างใบเสนอราคา",
+            "desc": "เปิดดูรายการหรือสร้างใบเสนอราคาส่งให้ลูกค้า",
+            "text": "ใบเสนอราคา",
+        })
+    if can_feat("ar.view") or can_feat("ar.manage"):
+        sales_items.append({
+            "label": "💰 ดูรายงานลูกหนี้",
+            "desc": "ดูยอดค้างชำระและใบแจ้งหนี้ของลูกค้าโครงการ",
+            "text": "รายงานลูกหนี้คงเหลือ",
+        })
+    if sales_items:
+        sections.append({"title": "💼 งานขายและลูกค้า", "items": sales_items})
+
+    # 3. Logistics, Returns, Stocktake & PO
+    ops_items: list[dict[str, Any]] = []
+    if can_feat("logistics.view") or can_feat("logistics.manage"):
+        ops_items.append({
+            "label": "🚚 ดูรายการจัดส่ง",
+            "desc": "ติดตามสถานะแพ็กของและจัดส่งพัสดุให้ลูกค้า",
+            "text": "แพ็ก",
+        })
+    if can_feat("rma.view") or can_feat("rma.create") or can_feat("rma.manage"):
+        ops_items.append({
+            "label": "↩️ ดูเคสรับคืนสินค้า",
+            "desc": "ดูหรือแจ้งรับคืนสินค้าและสินค้าชำรุด",
+            "text": "รับคืน",
+        })
+    if can_feat("stocktake.view") or can_feat("stocktake.count"):
+        ops_items.append({
+            "label": "🧮 ดู/นับสต็อกตรวจยอด",
+            "desc": "ดูรอบตรวจนับสต็อกหรือบันทึกยอดนับจริง",
+            "text": "นับสต็อก",
+        })
+    if can_feat("po.view") or can_feat("po.receive") or can_feat("po.manage"):
+        ops_items.append({
+            "label": "🛒 ดูใบสั่งซื้อ (PO)",
+            "desc": "ดูรายการสั่งซื้อจากซัพพลายเออร์และของรอรับเข้า",
+            "text": "ของกำลังเข้า",
+        })
+    if ops_items:
+        sections.append({"title": "🚚 จัดส่ง รับคืน และคลัง", "items": ops_items})
+
+    # 4. Documents & Personal Expenses
+    doc_items: list[dict[str, Any]] = []
+    if can_feat("ocr.manage"):
+        doc_items.append({
+            "label": "🧾 สแกนใบเสร็จ/บัญชี",
+            "desc": "ถ่ายรูปใบเสร็จ สลิป หรือ PO เพื่ออ่านและบันทึกบัญชี",
+            "text": "สแกนเอกสาร",
+        })
+    if can_feat("expenses.use"):
+        doc_items.append({
+            "label": "💳 เบิกค่าใช้จ่าย",
+            "desc": "ส่งรูปใบเสร็จขอเบิกค่าใช้จ่ายและดูยอดเบิกของฉัน",
+            "text": "เมนูพิเศษ",
+        })
+    if doc_items:
+        sections.append({"title": "🧾 เอกสารและค่าใช้จ่าย", "items": doc_items})
+
+    # 5. Admin-only
+    admin_items: list[dict[str, Any]] = []
+    if can_feat("admin.approvals"):
+        admin_items.append({
+            "label": "✅ อนุมัติรายการรอ",
+            "desc": "ตรวจและอนุมัติเบิกค่าใช้จ่าย ใบเสนอราคา PO นับสต็อก",
+            "text": "รออนุมัติ",
+        })
+    if can_feat("attendance.view_all"):
+        admin_items.append({
+            "label": "📍 รายงานลงเวลาทีม",
+            "desc": "สรุปเวลาเข้า-ออกงานและเช็คอินของพนักงานทั้งหมด",
+            "text": "รายงานลงเวลา",
+        })
+    if can_feat("admin.permissions"):
+        admin_items.append({
+            "label": "🔐 ตั้งกลุ่มและสิทธิ์",
+            "desc": "กำหนดว่าแต่ละกลุ่มหรือผู้ใช้เห็นและทำอะไรได้บ้าง",
+            "text": "ตั้งสิทธิ์",
+        })
+    if admin_items:
+        sections.append({"title": "🛡️ ผู้ดูแลระบบ", "items": admin_items})
+
+    # 6. Help & Account (always available)
+    sections.append({
+        "title": "ℹ️ ช่วยเหลือและบัญชี",
+        "items": [
+            {
+                "label": "📖 คู่มือวิธีใช้งาน",
+                "desc": "ดูตัวอย่างคำสั่งที่ใช้ได้ตามสิทธิ์ของคุณ",
+                "text": "คู่มือ",
+            },
+            {
+                "label": "🔑 ดูสิทธิ์ของฉัน",
+                "desc": "ตรวจดูเมนูและคลังสินค้าที่บัญชีนี้ได้รับอนุญาต",
+                "text": "สิทธิ์ของฉัน",
+            },
+        ],
+    })
+
+    return [flex.menu_card(
+        user,
+        warehouse_scope=scope,
+        sections=sections,
+        group_label=permissions.user_group_label(user),
+        tips=tips,
+    )]
 
 
 # ------------------------------------------------------------------ LINE: delete photo button + confirmation
@@ -6930,7 +7008,7 @@ async def summary_messages(raw: str, user: dict[str, Any], line_user_id: str | N
     data = await build_daily_summary(None, warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
     url = _web_url(s, "/admin/stock")
     await _log(raw, user, line_user_id, None, "summary_view")
-    return [flex.daily_summary_card(data, url if user["role"] == "admin" else None)]
+    return [flex.daily_summary_card(data, url if permissions.can(user, "stock.web") else None)]
 
 
 # ---------------------------- export helpers
@@ -8006,7 +8084,9 @@ async def ocr_list_messages(text: str, user: dict[str, Any], line_user_id: str |
 
 async def guide_messages(text: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
     await _log(text, user, line_user_id, None, "guide_view")
-    return [flex.guide_carousel(_web_url(s, "/admin/guide"), flex.ROLE_LABELS.get(user.get("role")))]
+    await permissions.ensure_loaded()
+    allowed_feats = {f["key"] for f in permissions.FEATURES if permissions.can(user, f["key"])}
+    return [flex.guide_carousel(_web_url(s, "/admin/guide"), permissions.user_group_label(user), allowed_features=allowed_feats)]
 
 
 async def _ocr_warehouse_choices(user: dict[str, Any], action: str) -> list[dict[str, Any]]:
@@ -8515,15 +8595,16 @@ async def stocktake_list_messages(raw: str, user: dict[str, Any], line_user_id: 
     await _log(raw, user, line_user_id, None, "stocktake_list_view")
     caps = st_caps(user)
     lines = ["📋 นับสต็อก / ตรวจนับ",
-             f"รอบที่กำลังนับ {counts.get('draft', 0)} · รออนุมัติ {counts.get('submitted', 0)}",
-             "",
-             "วิธีใช้:",
-             "1) เปิดนับ <WH-01>  เพื่อเปิดรอบนับของคลัง",
-             "2) นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  เพื่อบันทึกยอดนับ (แจ้ง ตรง/ขาด/เกิน)",
-             "3) ส่งอนุมัติ <ST-...>  แล้วผู้ดูแลระบบอนุมัติบนเว็บ",
-             "การนับไม่ปรับสต็อก จนกว่าผู้ดูแลระบบจะกดอนุมัติ"]
-    if not caps["canCount"]:
-        lines.append("(บัญชีนี้ดูได้อย่างเดียว)")
+             f"รอบที่กำลังนับ {counts.get('draft', 0)} · รออนุมัติ {counts.get('submitted', 0)}"]
+    if caps["canCount"]:
+        lines += [
+            "",
+            "วิธีใช้:",
+            "1) เปิดนับ <WH-01>  เพื่อเปิดรอบนับของคลัง",
+            "2) นับ <ST-... หรือ WH-01> <SKU> <จำนวน>  เพื่อบันทึกยอดนับ (แจ้ง ตรง/ขาด/เกิน)",
+            "3) ส่งอนุมัติ <ST-...>  แล้วผู้ดูแลระบบอนุมัติบนเว็บ",
+            "การนับไม่ปรับสต็อก จนกว่าผู้ดูแลระบบจะกดอนุมัติ",
+        ]
     url = _web_url(s, "/admin/stocktake")
     if url:
         lines.append("🌐 " + url)
@@ -10115,7 +10196,9 @@ async def quote_line_messages(text: str, user: dict[str, Any], line_user_id: str
         counts[r["status"]] = counts.get(r["status"], 0) + 1
     await _log(text, user, line_user_id, None, "quote_view")
     is_admin = user.get("role") == "admin" and bool(user.get("is_active", True))
-    return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"), is_admin=is_admin)]
+    await permissions.ensure_loaded()
+    return [flex.quote_summary_card(rows, counts, _web_url(s, "/admin/quote"), is_admin=is_admin,
+                                    can_change_logo=permissions.can(user, "admin.logo"))]
 
 
 
@@ -10198,7 +10281,12 @@ async def expense_menu_messages(text: str, user: dict[str, Any], line_user_id: s
     start_th = db.format_thai_date(s.expense_start_date)
     web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
     await _log(text, user, line_user_id, None, "expense_menu_view")
-    return [flex.special_expense_menu_card(user, start_th, _web_url(s, web_path))]
+    await permissions.ensure_loaded()
+    return [flex.special_expense_menu_card(
+        user, start_th, _web_url(s, web_path),
+        can_approve=permissions.can(user, "expenses.approve"),
+        can_approvals=permissions.can(user, "admin.approvals"),
+    )]
 
 
 async def expense_start_messages(text: str, user: dict[str, Any], line_user_id: str | None,

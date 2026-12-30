@@ -116,7 +116,7 @@
         <h1 id="pageTitle">🧾 จัดการเบิกค่าใช้จ่ายส่วนตัว</h1>
         <span class="start-pill" id="startDateBadge">📅 เริ่มเก็บยอดตั้งแต่ 24 ธ.ค. 2569</span>
         <span class="muted" id="userBadge"></span>
-        <button type="button" class="btn primary sm" id="addBtn">➕ เพิ่มรายการเบิก</button>
+        <button type="button" class="btn primary sm" id="addBtn" data-perm="expenses.use">➕ เพิ่มรายการเบิก</button>
         <button type="button" class="btn sm" id="exportCsvBtn">📥 CSV</button>
         <button type="button" class="btn sm" id="exportXlsxBtn">📊 XLSX</button>
         <button type="button" class="btn sm" id="refreshBtn">🔄 รีเฟรช</button>
@@ -199,7 +199,7 @@
       <section class="panel">
         <div class="tabs" id="summaryTabs">
           <button type="button" class="tab active" data-tab="cat">🗂️ สรุปตามหมวดหมู่</button>
-          <button type="button" class="tab" data-tab="user" id="tabUserBtn">👥 สรุปรายคน</button>
+          <button type="button" class="tab" data-tab="user" id="tabUserBtn" data-perm="expenses.approve">👥 สรุปรายคน</button>
           <button type="button" class="tab" data-tab="day">📅 สรุปรายวัน</button>
           <button type="button" class="tab" data-tab="month">🗓️ สรุปรายเดือน</button>
           <button type="button" class="tab" data-tab="year">📊 สรุปรายปี</button>
@@ -722,5 +722,6 @@
       boot();
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

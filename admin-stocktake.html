@@ -166,7 +166,7 @@
         </div>
         <label style="font-weight:500"><input type="checkbox" id="nPreload" style="width:auto;margin-right:6px" checked />โหลดสินค้าที่มีสต็อกในคลังนี้ทั้งหมด</label>
         <div id="nError" class="banner" role="alert" hidden style="margin-top:10px"></div>
-        <div class="actions"><button type="button" class="btn primary" id="nStart">เริ่มนับ</button></div>
+        <div class="actions"><button type="button" class="btn primary" id="nStart" data-perm="stocktake.count">เริ่มนับ</button></div>
       </div>
 
       <div class="panel" id="sessionPanel" hidden>
@@ -177,7 +177,7 @@
         <p id="sMeta" class="hint"></p>
         <div id="addRow" class="toolbar" style="margin-top:10px">
           <div style="flex:2 1 180px"><label for="aCode">สแกนบาร์โค้ด / พิมพ์ SKU แล้วกด Enter</label><input id="aCode" maxlength="128" placeholder="บาร์โค้ด หรือ SKU" autocomplete="off" /></div>
-          <div style="flex:0 0 auto"><button type="button" class="btn blue" id="aAdd">➕ เพิ่มรายการ</button></div>
+          <div style="flex:0 0 auto"><button type="button" class="btn blue" id="aAdd" data-perm="stocktake.count">➕ เพิ่มรายการ</button></div>
         </div>
         <div id="sError" class="banner" role="alert" hidden></div>
         <div id="itemsBox"></div>
@@ -475,5 +475,6 @@
 
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

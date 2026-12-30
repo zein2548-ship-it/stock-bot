@@ -118,6 +118,7 @@ def product_stock_card(
     extra_buttons: list[tuple[str, Any]] | None = None,
     manage_buttons: list[tuple[str, Any]] | None = None,
     incoming_note: str | None = None,
+    restricted_warehouses: bool = False,
 ) -> dict[str, Any]:
     """stock_menu_buttons: list of (label, signed postback data) for รับเข้า / ตัดสต็อก / ปรับยอด."""
     unit = product.get("unit") or "ชิ้น"
@@ -173,7 +174,7 @@ def product_stock_card(
             "layout": "horizontal",
             "margin": "md",
             "contents": [
-                _txt("รวมพร้อมขายทุกคลัง", size="sm", color=DARK, flex=4, weight="bold"),
+                _txt("รวมพร้อมขาย (คลังที่มีสิทธิ์)" if restricted_warehouses else "รวมพร้อมขายทุกคลัง", size="sm", color=DARK, flex=4, weight="bold"),
                 _txt(f"{_fmt_qty(total_available)} {unit}", size="sm", color=total_color, flex=4,
                      align="end", weight="bold"),
             ],
@@ -395,47 +396,55 @@ def suggestions_card(query: str, products: list[dict[str, Any]]) -> dict[str, An
     return _flex(f"พบสินค้าที่ใกล้เคียงกับ \"{query}\" {len(bubbles)} รายการ", carousel)
 
 
-def help_message(role: str | None = None) -> dict[str, Any]:
-    lines = [
-        "📦 วิธีใช้บอทเช็กสต็อก",
-        "",
-        "🔎 เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า",
-        "   เช่น  SKU-101   หรือ   น้ำดื่ม",
-        "🔐 เข้าสู่ระบบ: พิมพ์  ล็อกอิน",
-        "🚪 ออกจากระบบ: พิมพ์  ออกจากระบบ",
-    ]
-    if role in ("admin", "warehouse", "sales"):
+def help_message(role: str | None = None, allowed_features: set[str] | None = None) -> dict[str, Any]:
+    def _has(feat: str, fallback_roles: tuple[str, ...]) -> bool:
+        if allowed_features is not None:
+            return feat in allowed_features
+        return (role in fallback_roles) if role else (feat == "stock.view")
+
+    lines = ["📖 วิธีใช้งานระบบสต็อก (เฉพาะคำสั่งที่คุณมีสิทธิ์ใช้)"]
+    if _has("stock.view", ("admin", "warehouse", "sales", "viewer")):
         lines += [
             "",
-            "✂️ ตัดสต็อก" + (" (เฉพาะคลังที่ได้รับมอบหมาย)" if role in ("warehouse", "sales") else "") + ": ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]",
-            "   เช่น  ตัด SKU-101 คลัง2 5",
-            "   หรือ  ตัดสต็อก SKU-101 WH-02 5 SO-1234",
+            "🔎 เช็กสต็อกสินค้า: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า",
+            "   เช่น  SKU-101  หรือ  น้ำดื่ม",
         ]
-    if role in ("admin", "warehouse"):
+    if _has("stock.deduct", ("admin", "warehouse", "sales")):
+        lines += [
+            "",
+            "➖ ตัดสต็อก (เบิกของออก): ตัด <SKU> <คลัง> <จำนวน> [เลขอ้างอิง]",
+            "   เช่น  ตัด SKU-101 คลัง2 5 SO-1234",
+        ]
+    if _has("stock.receive", ("admin", "warehouse")):
         lines += [
             "",
             "📥 รับเข้าสต็อก: รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร> [หมายเหตุ]",
             "   เช่น  รับเข้า SKU-101 คลัง2 10 PO-001",
-            "   (เลขที่เอกสารจำเป็นต้องระบุ)",
-            "   ระบบจะส่งการ์ดให้กดยืนยันก่อนบันทึกจริง",
         ]
-    if role in ("admin", "warehouse", "sales"):
+    if _has("stock.transfer", ("admin", "warehouse")):
         lines += [
             "",
-            "🆕 สร้างสินค้าใหม่: สร้างสินค้า <SKU> <ชื่อสินค้า> [| ราคา:.. | หน่วย:.. | แบรนด์:.. | หมวด:.. | บาร์โค้ด:.. | สต็อกต่ำ:.. | คำค้น:..]",
+            "🔄 โอนย้ายระหว่างคลัง: โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>",
+        ]
+    if _has("products.edit", ("admin", "warehouse", "sales")):
+        lines += [
+            "",
+            "🆕 สร้างสินค้าใหม่: สร้างสินค้า <SKU> <ชื่อสินค้า>",
             "   เช่น  สร้างสินค้า SKU-001 ชื่อสินค้า",
-            "   หรือ  เพิ่มสินค้า TTM-WC-001 สุขภัณฑ์ | ราคา:18,900 | หมวด:สุขภัณฑ์",
-            "",
-            "📸 เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา (ส่งได้หลายรูป)",
-            "   เช่น  เพิ่มรูป SKU-001",
-            "   พิมพ์  เสร็จ  หรือ  ยกเลิก  เพื่อจบการเพิ่มรูป",
+            "📸 เพิ่มรูปสินค้า: พิมพ์  เพิ่มรูป <SKU>  แล้วส่งรูปตามมา (พิมพ์ เสร็จ เมื่อครบ)",
         ]
-    if role == "admin":
+    if _has("stock.adjust", ("admin",)):
         lines += [
             "",
-            "🧮 ปรับยอดคงเหลือ (ผู้ดูแลระบบ): ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร> [หมายเหตุ]",
+            "🧮 ปรับยอดคงเหลือ: ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร> [หมายเหตุ]",
             "   เช่น  ปรับยอด SKU-101 คลัง2 95 CC-2569-01",
         ]
+    lines += [
+        "",
+        "☰ ดูเมนูทั้งหมดของคุณ: พิมพ์  เมนู",
+        "🔑 ดูสิทธิ์ของบัญชีฉัน: พิมพ์  สิทธิ์ของฉัน",
+        "🔐 เข้าสู่ระบบ: พิมพ์  ล็อกอิน  ·  🚪 ออกจากระบบ: พิมพ์  ออกจากระบบ",
+    ]
     return text_message("\n".join(lines))
 
 
@@ -848,16 +857,66 @@ def menu_card(
     user: dict[str, Any],
     *,
     warehouse_scope: str,
-    can_lines: list[str],
-    cannot_lines: list[str],
-    buttons: list[tuple[str, str]],
+    can_lines: list[str] | None = None,
+    cannot_lines: list[str] | None = None,
+    buttons: list[tuple[str, str]] | None = None,
     uri_buttons: list[tuple[str, str]] | None = None,
+    sections: list[dict[str, Any]] | None = None,
+    group_label: str | None = None,
+    tips: list[str] | None = None,
 ) -> dict[str, Any]:
     role = user.get("role") or "viewer"
-    role_label = {"admin": "admin", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูอย่างเดียว"}.get(role, role)
+    role_label = group_label or {"admin": "ผู้ดูแลระบบ", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูข้อมูล"}.get(role, role)
     name = user.get("full_name") or user.get("username") or "-"
-    body: list[dict[str, Any]] = [
-        _txt("☰ เมนูคำสั่งและสิทธิ์", weight="bold", size="lg", color=BRAND),
+
+    if sections is not None:
+        body: list[dict[str, Any]] = [
+            _txt("☰ เมนูคำสั่งของคุณ", weight="bold", size="lg", color=BRAND),
+            {
+                "type": "box", "layout": "horizontal", "margin": "sm", "contents": [
+                    _txt(f"👤 {_short_text(name, 36)}", size="sm", flex=3),
+                    _txt(_short_text(role_label, 24), size="xs", weight="bold", align="end", color=BRAND, flex=2),
+                ],
+            },
+            _txt(f"🏬 คลังที่ใช้งานได้: {warehouse_scope}", size="xs", color=MUTED, wrap=True, margin="xs"),
+        ]
+        for tip in tips or []:
+            body.append(_txt(tip, size="xs", color=DARK, wrap=True, margin="sm"))
+        non_empty = [sec for sec in sections if sec.get("items")]
+        for sec in non_empty:
+            body.append({"type": "separator", "margin": "md"})
+            body.append(_txt(sec["title"], weight="bold", size="sm", color=DARK, margin="md"))
+            for item in sec["items"]:
+                label = str(item["label"])[:40]
+                desc = str(item.get("desc") or "").strip()
+                style = item.get("style") or "secondary"
+                if item.get("uri"):
+                    uri = str(item["uri"])
+                    if not uri.startswith("https://"):
+                        continue
+                    btn: dict[str, Any] = {
+                        "type": "button", "style": style, "height": "sm", "margin": "sm",
+                        "action": {"type": "uri", "label": label, "uri": uri},
+                    }
+                else:
+                    btn = {
+                        "type": "button", "style": style, "height": "sm", "margin": "sm",
+                        "action": {"type": "message", "label": label, "text": str(item["text"])},
+                    }
+                if style == "primary":
+                    btn["color"] = item.get("color") or BRAND
+                body.append(btn)
+                if desc:
+                    body.append(_txt(desc, size="xxs", color=MUTED, wrap=True, margin="xs"))
+        bubble: dict[str, Any] = {
+            "type": "bubble", "size": "mega",
+            "body": {"type": "box", "layout": "vertical", "contents": body},
+        }
+        return _flex(f"เมนูคำสั่งและสิทธิ์ของ {name}", bubble)
+
+    # Legacy fallback if called directly with can_lines / buttons
+    body = [
+        _txt("☰ เมนูคำสั่งของคุณ", weight="bold", size="lg", color=BRAND),
         {
             "type": "box", "layout": "horizontal", "margin": "sm", "contents": [
                 _txt(f"👤 {_short_text(name, 40)}", size="sm", flex=3),
@@ -865,24 +924,22 @@ def menu_card(
             ],
         },
         _txt(f"คลัง: {warehouse_scope}", size="xs", color=MUTED, wrap=True),
-        {"type": "separator", "margin": "md"},
-        _txt("✅ สิ่งที่บัญชีนี้ทำได้", weight="bold", size="sm", margin="md"),
     ]
-    body += [_txt("• " + line, size="xs", margin="xs") for line in can_lines]
-    body.append({"type": "separator", "margin": "md"})
-    body.append(_txt("❌ สิ่งที่บัญชีนี้ทำไม่ได้", weight="bold", size="sm", margin="md"))
-    body += [_txt("• " + line, size="xs", margin="xs") for line in cannot_lines]
-    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
-                              "body": {"type": "box", "layout": "vertical", "contents": body}}
+    if can_lines:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("✅ สิ่งที่บัญชีนี้ทำได้", weight="bold", size="sm", margin="md"))
+        body += [_txt("• " + line, size="xs", margin="xs") for line in can_lines]
+    bubble = {"type": "bubble", "size": "mega",
+              "body": {"type": "box", "layout": "vertical", "contents": body}}
     footer: list[dict[str, Any]] = []
     for label, uri in uri_buttons or []:
         if uri and str(uri).startswith("https://"):
             footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
-                           "action": {"type": "uri", "label": label[:20], "uri": str(uri)}})
+                           "action": {"type": "uri", "label": label[:40], "uri": str(uri)}})
     footer += [
         {"type": "button", "style": "secondary", "height": "sm",
-         "action": {"type": "message", "label": label[:20], "text": text}}
-        for label, text in buttons
+         "action": {"type": "message", "label": label[:40], "text": text}}
+        for label, text in (buttons or [])
     ]
     if footer:
         bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
@@ -1773,98 +1830,142 @@ def ocr_scan_list_card(scans: list[dict[str, Any]], web_url: str | None = None) 
 
 
 GUIDE_SECTIONS: list[dict[str, Any]] = [
-    {"title": "1️⃣ เช็กสต็อก / รับเข้า / ตัดออก", "lines": [
-        "🔎 เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า",
-        "📥 รับเข้า: รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>",
-        "✂️ ตัดสต็อก: ตัด <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>",
-        "🔄 โอนคลัง: โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>",
-        "🧮 ปรับยอด (admin): ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>",
-        "⚠️ ของใกล้หมด: พิมพ์  ของใกล้หมด",
-        "📋 รายงาน / สรุปวันนี้: พิมพ์  รายงาน  หรือ  สรุปวันนี้",
-        "💡 ทุกการรับเข้า/ตัด/ปรับยอด จะมีการ์ดให้กดยืนยันก่อนบันทึก",
-    ], "buttons": [("🔎 ตัวอย่างเช็กสต็อก", None), ("⚠️ ของใกล้หมด", "ของใกล้หมด")]},
-    {"title": "2️⃣ สินค้า / รูป / จองโครงการ", "lines": [
-        "🆕 สร้างสินค้า: สร้างสินค้า <SKU> <ชื่อสินค้า>",
-        "✏️ แก้ไขสินค้า: แก้สินค้า <SKU>",
-        "🖼️ เพิ่มรูป: เพิ่มรูป <SKU> แล้วส่งรูปตามมา (พิมพ์  เสร็จ  เมื่อเสร็จ)",
-        "🗑️ ลบรูป: ลบรูป <SKU>  (มีการถามยืนยันก่อนลบ)",
-        "📷 สแกนบาร์โค้ด/QR: เปิดหน้า  /liff/scan  จากเมนู",
-        "📌 จองโครงการ: จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]",
-        "🔓 ปลดจอง: ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT> · ดูรายการ: รายการจอง",
-        "📤 แชร์สเปกให้ลูกค้า: สเปก <SKU>  หรือ  แชร์ <SKU>",
-        "📦 รายงานสินค้าตามหมวด: พิมพ์  รายงานสินค้าตามหมวด  ·  รายงานสินค้า <ชื่อหมวด>  ·  รายงานสินค้า สต็อกต่ำ",
-    ], "buttons": [("📌 รายการจอง", "รายการจอง")]},
-    {"title": "3️⃣ แพ็กและติดตามจัดส่ง", "lines": [
-        "🚚 ดูรายการ: พิมพ์  แพ็ก  หรือ  รายการส่ง",
-        "➕ สร้างงานส่ง: สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]",
-        "📍 ดูสถานะ: สถานะส่ง <เลขเอกสาร หรือ SHP-...>",
-        "📸 แนบรูปแพ็ก: แนบรูปแพ็ก <เลขเอกสาร> แล้วส่งรูป",
-        "📬 แนบรูปส่งของ: แนบรูปส่ง <เลขเอกสาร> แล้วส่งรูป",
-        "🔗 ลูกค้าติดตามพัสดุได้จากลิงก์ /track/... (ไม่เห็นข้อมูลภายใน)",
-        "🌐 หน้าเว็บ: /admin/logistics",
-    ], "buttons": [("🚚 รายการแพ็ก", "แพ็ก")]},
-    {"title": "5️⃣ รับคืน/ของชำรุด & นับสต็อก", "lines": [
-        "↩️ ดูเคสคืน: พิมพ์  รับคืน  หรือ  ของชำรุด",
-        "➕ เปิดเคส: สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]",
-        "📸 แนบรูป: แนบรูปคืน <RMA-...> แล้วส่งรูป",
-        "⚠️ ของคืนถูกแยกไว้ ไม่เข้าสต็อกขายได้ จนกว่าจะปิดเคสแบบ คืนเข้าสต็อก",
-        "📋 นับสต็อก: พิมพ์  นับสต็อก · เปิดรอบ: เปิดนับ <WH-01>",
-        "🔢 บันทึกยอดนับ: นับ <ST-... หรือ WH-01> <SKU> <จำนวน> (แจ้ง ตรง/ขาด/เกิน)",
-        "✅ ส่งอนุมัติ <ST-...> แล้วผู้ดูแลระบบอนุมัติบนเว็บ /admin/stocktake",
-        "🛒 ใบสั่งซื้อ PO: พิมพ์  ของกำลังเข้า / po  · สร้างใหม่:  สร้าง PO  · รับของ:  รับpo <PO-...> [SKU] [จำนวน]",
-        "💰 ต้นทุน/กำไร เห็นเฉพาะผู้มีสิทธิ์ ดูต้นทุน/กำไร · หน้าเว็บ /admin/po",
-    ], "buttons": [("↩️ รับคืน", "รับคืน"), ("🛒 ของกำลังเข้า", "ของกำลังเข้า")]},
-    {"title": "4️⃣ สแกนใบเสร็จ/สลิป/PO & บัญชี", "lines": [
-        "🧾 เริ่มสแกน: พิมพ์  สแกนเอกสาร  (หรือ สแกนสลิป / สแกนใบเสร็จ / ocr) แล้วส่งรูปเอกสาร",
-        "🔍 ระบบอ่านข้อมูลด้วย AI แล้วส่งการ์ดสรุปให้ตรวจสอบ (ยังไม่บันทึกอะไรทั้งสิ้น)",
-        "✅ ตรวจเลขที่เอกสาร วันที่ ยอดรวม VAT และ SKU ที่จับคู่ ก่อนกดยืนยัน",
-        "💰 บันทึกรายรับ-รายจ่าย · 📥 รับเข้าสต็อก · ✂️ ตัดสต็อก · 🚚 สร้างงานจัดส่ง · ❌ ยกเลิก",
-        "✏️ แก้ไขข้อมูลก่อนยืนยันได้ที่หน้าเว็บ /admin/ocr",
-        "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  · บันทึกตรง:  บันทึกรายรับ <ยอด> <รายละเอียด>  /  บันทึกรายจ่าย <ยอด> <รายละเอียด>",
-        "🔑 ถ้ายังไม่ได้ใส่ GEMINI_API_KEY / OPENAI_API_KEY ให้กรอกเองที่ /admin/ocr",
-    ], "buttons": [("🧾 สแกนเอกสาร", "สแกนเอกสาร"), ("📊 สรุปบัญชี", "สรุปบัญชี")]},
-    {"title": "6️⃣ ลูกค้าโครงการ / ลูกหนี้ & นำเข้าข้อมูล", "lines": [
-        "💼 บิลค้างชำระ: พิมพ์  บิลค้างชำระ  หรือ  ลูกหนี้  หรือ  ar  (admin และฝ่ายขาย)",
-        "📊 รายงานลูกหนี้คงเหลือ: พิมพ์  รายงานลูกหนี้  ·  ลูกหนี้คงเหลือ  ·  รายงานลูกหนี้ เกินกำหนด  (อายุหนี้ 1–30/31–60/61–90/>90 วัน)",
-        "🧾 ทำในแชต (admin):  สร้างลูกค้า <ชื่อ>  ·  สร้างใบแจ้งหนี้  ·  รับชำระ <รหัสบิล> <ยอด>  (หรือ /admin/ar)",
-        "📥 นำเข้าสินค้า CSV/Excel: /admin/products → นำเข้า CSV/Excel → ตรวจสอบก่อน → ยืนยัน (admin)",
-        "💾 สำรองข้อมูลทั้งหมด (.zip): /admin/audit → สำรองข้อมูลทั้งหมด (admin, ไม่มีรหัสผ่าน/คีย์ลับ)",
-    ], "buttons": [("💼 บิลค้างชำระ", "บิลค้างชำระ"), ("📊 รายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ")]},
-    {"title": "7️⃣ ใบเสนอราคา (มีรูปสินค้า)", "lines": [
-        "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  หรือ  เสนอราคา  หรือ  quote  (admin และฝ่ายขาย)",
-        "➕ สร้างในแชต LINE: พิมพ์  สร้างใบเสนอราคา  (หรือ  ออกใบเสนอราคา / new quote) แล้วทำตามขั้นตอน: ลูกค้า → เพิ่มสินค้า → ออกใบเสนอราคา",
-        "🖼️ เปลี่ยนโลโก้บริษัท: พิมพ์  เปลี่ยนโลโก้  (หรือ  อัปโหลดโลโก้ / logo) แล้วส่งรูปโลโก้ตามมา (admin เท่านั้น)",
-        "แก้ไข/พิมพ์/บันทึก PDF: หน้าเว็บ /admin/quote — เลือกลูกค้าโครงการจาก /admin/ar หรือพิมพ์เอง",
-        "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
-        "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
-        "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... · ศูนย์อนุมัติแอดมิน: พิมพ์  รออนุมัติ",
-        "📱 QR พร้อมเพย์ล็อกยอด (admin และฝ่ายขาย): กด  📱 พร้อมเพย์  ใน  เมนู  แล้วพิมพ์ยอดเงิน หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]  · ยกเลิก:  ยกเลิก  · ตั้งค่า (admin):  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>",
-        "🔐 สิทธิ์การใช้งาน: admin พิมพ์  ตั้งสิทธิ์  หรือ  สิทธิ์ <ชื่อผู้ใช้>  แล้วเปิด /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน เพื่อกำหนดสิทธิ์ตามกลุ่มหรือรายคน · ทุกคนพิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของตัวเอง",
-        "• 🕘 ลงเวลา/เช็คอิน GPS (กทม./ต่างจังหวัด): พิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา  (จับ GPS จริง + ถ่ายรูป 1–3 รูป, แอดมินดูรายงาน:  รายงานลงเวลา  หรือ /admin/attendance)",
-    ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา"), ("🕘 ลงเวลา / เช็คอิน", "ลงเวลา")]},
+    {"title": "📦 เช็กสต็อก / รับเข้า / ตัดออก", "lines": [
+        (("stock.view",), "🔎 เช็กสต็อก: พิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้า"),
+        (("stock.receive",), "📥 รับเข้าสต็อก: รับเข้า <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>"),
+        (("stock.deduct",), "➖ ตัดสต็อก: ตัด <SKU> <คลัง> <จำนวน> <เลขที่เอกสาร>"),
+        (("stock.transfer",), "🔄 โอนย้ายคลัง: โอน <SKU> จาก <คลังต้นทาง> ไป <คลังปลายทาง> <จำนวน> <เลขที่เอกสาร>"),
+        (("stock.adjust",), "🧮 ปรับยอดคงเหลือ: ปรับยอด <SKU> <คลัง> <ยอดใหม่> <เลขที่เอกสาร>"),
+        (("stock.low",), "⚠️ ดูสินค้าใกล้หมด: พิมพ์  ของใกล้หมด"),
+        (("reports.movement",), "📋 ดูประวัติเข้า-ออก: พิมพ์  รายงาน  หรือ  รายงาน <SKU>"),
+        (("stock.summary",), "📊 สรุปสต็อกประจำวัน: พิมพ์  สรุปวันนี้"),
+        (("stock.receive", "stock.deduct", "stock.adjust"), "💡 ทุกการรับเข้า/ตัด/ปรับยอด จะมีการ์ดให้กดยืนยันก่อนบันทึก"),
+    ], "buttons": [
+        (("stock.low",), "⚠️ ดูสินค้าใกล้หมด", "ของใกล้หมด"),
+        (("reports.movement",), "📋 ดูประวัติเข้า-ออก", "รายงาน"),
+    ]},
+    {"title": "🏷️ สินค้า / รูปภาพ / จองสต็อก", "lines": [
+        (("products.edit",), "🆕 สร้างสินค้าใหม่: สร้างสินค้า <SKU> <ชื่อสินค้า>"),
+        (("products.edit",), "✏️ แก้ไขสินค้า: แก้สินค้า <SKU>"),
+        (("products.edit",), "🖼️ เพิ่มรูปสินค้า: เพิ่มรูป <SKU> แล้วส่งรูปตามมา (พิมพ์  เสร็จ  เมื่อครบ)"),
+        (("products.edit",), "🗑️ ลบรูปสินค้า: ลบรูป <SKU>  (มีการถามยืนยันก่อนลบ)"),
+        (("products.delete",), "🗑️ ลบสินค้า / ปลดรหัส SKU: ลบสินค้า <SKU>"),
+        (("stock.view",), "📷 สแกนบาร์โค้ด/QR: กดปุ่มสแกนบาร์โค้ดจากหน้า เมนู"),
+        (("stock.reserve",), "📌 จองสต็อกโครงการ: จอง <SKU> <จำนวน> <คลัง> <PO/QT> [ชื่อโครงการ]"),
+        (("stock.reserve",), "🔓 ปลดจองสต็อก: ปลดจอง <SKU> <จำนวน> <คลัง> <PO/QT>"),
+        (("stock.reservations",), "📌 ดูรายการจอง: พิมพ์  รายการจอง"),
+        (("products.spec",), "📤 แชร์สเปกให้ลูกค้า: สเปก <SKU>  หรือ  แชร์ <SKU>"),
+        (("reports.category",), "🗂️ ดูสินค้าตามหมวด: พิมพ์  รายงานสินค้าตามหมวด  ·  รายงานสินค้า <ชื่อหมวด>"),
+    ], "buttons": [
+        (("stock.reservations",), "📌 ดูรายการจองสต็อก", "รายการจอง"),
+        (("reports.category",), "🗂️ ดูสินค้าตามหมวดหมู่", "รายงานสินค้าตามหมวด"),
+    ]},
+    {"title": "🚚 แพ็กและติดตามจัดส่ง", "lines": [
+        (("logistics.view", "logistics.manage"), "🚚 ดูรายการแพ็ก/จัดส่ง: พิมพ์  แพ็ก  หรือ  รายการส่ง"),
+        (("logistics.view", "logistics.manage"), "📍 ดูสถานะจัดส่ง: สถานะส่ง <เลขเอกสาร หรือ SHP-...>"),
+        (("logistics.manage",), "➕ สร้างงานจัดส่ง: สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]"),
+        (("logistics.manage",), "📸 แนบรูปแพ็ก: แนบรูปแพ็ก <เลขเอกสาร> แล้วส่งรูป"),
+        (("logistics.manage",), "📬 แนบรูปส่งของ: แนบรูปส่ง <เลขเอกสาร> แล้วส่งรูป"),
+        (("logistics.view", "logistics.manage"), "🌐 หน้าเว็บจัดการจัดส่ง: /admin/logistics"),
+    ], "buttons": [
+        (("logistics.view", "logistics.manage"), "🚚 ดูรายการแพ็ก / จัดส่ง", "แพ็ก"),
+    ]},
+    {"title": "↩️ รับคืน / นับสต็อก / ใบสั่งซื้อ", "lines": [
+        (("rma.view", "rma.create", "rma.manage"), "↩️ ดูเคสรับคืน: พิมพ์  รับคืน  หรือ  ของชำรุด"),
+        (("rma.create",), "➕ เปิดเคสรับคืน: สร้างคืน <เอกสาร> <SKU> <จำนวน> [เหตุผล]"),
+        (("rma.create",), "📸 แนบรูปสินค้าคืน: แนบรูปคืน <RMA-...> แล้วส่งรูป"),
+        (("rma.manage",), "🏭 คลังพักรับคืน: พิมพ์  คลังพักสินค้า  เพื่อตรวจและจัดการของคืน"),
+        (("stocktake.view", "stocktake.count"), "🧮 ดูรอบนับสต็อก: พิมพ์  นับสต็อก"),
+        (("stocktake.count",), "🔢 บันทึกยอดนับ: เปิดนับ <WH-01> · นับ <ST-...> <SKU> <จำนวน> · ส่งอนุมัติ <ST-...>"),
+        (("po.view", "po.receive", "po.manage"), "🛒 ดูใบสั่งซื้อ / ของกำลังเข้า: พิมพ์  ของกำลังเข้า  หรือ  po"),
+        (("po.manage",), "➕ สร้างใบสั่งซื้อใหม่: พิมพ์  สร้าง PO  (หรือ /admin/po)"),
+        (("po.receive",), "📥 รับสินค้าตาม PO: รับpo <PO-...> [SKU] [จำนวน]"),
+    ], "buttons": [
+        (("rma.view", "rma.create", "rma.manage"), "↩️ ดูเคสรับคืน / ของชำรุด", "รับคืน"),
+        (("po.view", "po.receive", "po.manage"), "🛒 ดูใบสั่งซื้อ / ของกำลังเข้า", "ของกำลังเข้า"),
+    ]},
+    {"title": "🧾 สแกนเอกสาร / บัญชี / เบิกค่าใช้จ่าย", "lines": [
+        (("ocr.manage",), "🧾 สแกนใบเสร็จ/สลิป/PO: พิมพ์  สแกนเอกสาร  แล้วส่งรูป"),
+        (("ocr.manage",), "📊 สรุปบัญชี: พิมพ์  สรุปบัญชี  · บันทึกตรง: บันทึกรายรับ / บันทึกรายจ่าย <ยอด> <รายละเอียด>"),
+        (("ocr.manage",), "🌐 หน้าเว็บเอกสาร/บัญชี: /admin/ocr"),
+        (("expenses.use",), "💳 เบิกค่าใช้จ่ายส่วนตัว: พิมพ์  เมนูพิเศษ  หรือ  เบิกค่าใช้จ่าย  แล้วส่งรูปใบเสร็จ"),
+        (("expenses.use",), "📊 ดูยอดเบิกของฉัน: สรุปเบิกวันนี้ · สรุปเบิกเดือนนี้ · รายการเบิก"),
+    ], "buttons": [
+        (("ocr.manage",), "🧾 สแกนใบเสร็จ / บันทึกบัญชี", "สแกนเอกสาร"),
+        (("expenses.use",), "💳 เบิกค่าใช้จ่ายส่วนตัว", "เมนูพิเศษ"),
+    ]},
+    {"title": "💼 ลูกค้าโครงการ / ลูกหนี้ & นำเข้าข้อมูล", "lines": [
+        (("ar.view", "ar.manage"), "💰 ดูลูกหนี้ค้างชำระ: พิมพ์  บิลค้างชำระ  หรือ  รายงานลูกหนี้คงเหลือ"),
+        (("ar.manage",), "🧾 จัดการลูกค้า/บิล: สร้างลูกค้า <ชื่อ> · สร้างใบแจ้งหนี้ · รับชำระ <รหัสบิล> <ยอด>"),
+        (("products.import",), "📥 นำเข้าสินค้า CSV/Excel: /admin/products → นำเข้า CSV/Excel"),
+        (("admin.audit",), "💾 ประวัติใช้งาน & สำรองข้อมูล: /admin/audit"),
+    ], "buttons": [
+        (("ar.view", "ar.manage"), "💰 ดูรายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ"),
+    ]},
+    {"title": "📄 ใบเสนอราคา / พร้อมเพย์ / ลงเวลา", "lines": [
+        (("quote.use",), "📄 ใบเสนอราคา: พิมพ์  ใบเสนอราคา  · สร้างใหม่: พิมพ์  สร้างใบเสนอราคา"),
+        (("promptpay.use",), "📱 สร้าง QR รับเงินพร้อมเพย์: กดปุ่มใน เมนู หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]"),
+        (("attendance.checkin",), "🕘 ลงเวลา / เช็คอิน GPS: พิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา"),
+        (("attendance.view_all",), "📍 รายงานลงเวลาพนักงาน: พิมพ์  รายงานลงเวลา  (หรือ /admin/attendance)"),
+        (("admin.approvals",), "✅ ศูนย์อนุมัติ (อนุมัติรายการรออนุมัติ): พิมพ์  รออนุมัติ"),
+        (("admin.logo",), "🖼️ เปลี่ยนโลโก้ใบเสนอราคา: พิมพ์  เปลี่ยนโลโก้  แล้วส่งรูป"),
+        (("admin.promptpay",), "⚙️ ตั้งบัญชีพร้อมเพย์: พิมพ์  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>"),
+        (("admin.permissions",), "🔐 ตั้งค่ากลุ่มและสิทธิ์: พิมพ์  ตั้งสิทธิ์  หรือเปิด /admin/users"),
+    ], "buttons": [
+        (("quote.use",), "📄 ดู/สร้างใบเสนอราคา", "ใบเสนอราคา"),
+        (("attendance.checkin",), "🕘 ลงเวลา / เช็คอิน", "ลงเวลา"),
+    ]},
 ]
 
 
-def guide_carousel(web_guide_url: str | None = None, role_label: str | None = None) -> dict[str, Any]:
+def guide_carousel(
+    web_guide_url: str | None = None,
+    role_label: str | None = None,
+    allowed_features: set[str] | None = None,
+) -> dict[str, Any]:
+    def _ok(feats: tuple[str, ...] | None) -> bool:
+        if allowed_features is None or not feats:
+            return True
+        return any(f in allowed_features for f in feats)
+
     bubbles = []
     for sec in GUIDE_SECTIONS:
-        body = [_txt("📖 คู่มือวิธีใช้", size="xs", color=MUTED),
+        vis_lines = [line for feats, line in sec["lines"] if _ok(feats)]
+        if not vis_lines:
+            continue
+        sub = f"📖 คู่มือวิธีใช้งาน · {role_label}" if role_label else "📖 คู่มือวิธีใช้งาน"
+        body = [_txt(sub, size="xs", color=MUTED),
                 _txt(sec["title"], weight="bold", size="md", color=BRAND, margin="xs"),
                 {"type": "separator", "margin": "md"}]
-        body += [_txt(line, size="xs", margin="sm") for line in sec["lines"]]
+        body += [_txt(line, size="xs", margin="sm") for line in vis_lines]
         footer = []
-        for label, text in sec.get("buttons") or []:
-            b = _ocr_btn(label, text=text) if text else None
-            if b:
-                footer.append(b)
+        for feats, label, text in sec.get("buttons") or []:
+            if text and _ok(feats):
+                b = _ocr_btn(label, text=text)
+                if b:
+                    footer.append(b)
         g = _ocr_btn("📖 คู่มือฉบับเต็มบนเว็บ", uri=web_guide_url, style="primary", color=BRAND)
         if g:
             footer.append(g)
-        footer.append(_ocr_btn("☰ เมนูสิทธิ์ของฉัน", text="เมนู"))
+        footer.append(_ocr_btn("☰ กลับหน้าเมนู", text="เมนู"))
         bubbles.append({"type": "bubble", "size": "kilo",
                         "body": {"type": "box", "layout": "vertical", "contents": body},
                         "footer": {"type": "box", "layout": "vertical", "spacing": "sm",
                                    "contents": [f for f in footer if f]}})
+    if not bubbles:
+        body = [
+            _txt("📖 คู่มือวิธีใช้งาน", size="xs", color=MUTED),
+            _txt("ℹ️ คำสั่งพื้นฐาน", weight="bold", size="md", color=BRAND, margin="xs"),
+            {"type": "separator", "margin": "md"},
+            _txt("☰ ดูเมนูของคุณ: พิมพ์  เมนู", size="xs", margin="sm"),
+            _txt("🔑 ดูสิทธิ์ของบัญชีฉัน: พิมพ์  สิทธิ์ของฉัน", size="xs", margin="sm"),
+            _txt("🔓 ออกจากระบบ: พิมพ์  ออกจากระบบ", size="xs", margin="sm"),
+        ]
+        bubbles.append({"type": "bubble", "size": "kilo",
+                        "body": {"type": "box", "layout": "vertical", "contents": body},
+                        "footer": {"type": "box", "layout": "vertical", "spacing": "sm",
+                                   "contents": [_ocr_btn("☰ กลับหน้าเมนู", text="เมนู"),
+                                                _ocr_btn("🔑 ดูสิทธิ์ของบัญชีฉัน", text="สิทธิ์ของฉัน")]}})
     return _flex("📖 คู่มือวิธีใช้ระบบสต็อก (เลื่อนดูทีละหัวข้อ)", {"type": "carousel", "contents": bubbles})
 
 
@@ -2511,7 +2612,7 @@ def product_category_report_card(
 
 # ------------------------------------------------------------------ UO-24: quotation summary card
 def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_url: str | None,
-                       is_admin: bool = False) -> dict[str, Any]:
+                       is_admin: bool = False, can_change_logo: bool | None = None) -> dict[str, Any]:
     total = sum(int(v or 0) for v in counts.values())
     body: list[dict[str, Any]] = [
         _txt("📄 ใบเสนอราคา", weight="bold", size="lg", color=BRAND),
@@ -2547,18 +2648,19 @@ def quote_summary_card(rows: list[dict[str, Any]], counts: dict[str, int], web_u
         body.append(_txt("ยังไม่มีใบเสนอราคา — กด ➕ สร้างใบเสนอราคา ด้านล่างเพื่อสร้างฉบับแรกได้เลย", size="xs", color=MUTED, margin="md"))
     bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
                               "body": {"type": "box", "layout": "vertical", "contents": body}}
+    allow_logo = is_admin if can_change_logo is None else bool(can_change_logo)
     footer: list[dict[str, Any]] = [
         {"type": "button", "style": "primary", "color": BRAND, "height": "sm",
-         "action": {"type": "message", "label": "➕ สร้างใบเสนอราคา", "text": "สร้างใบเสนอราคา"}},
+         "action": {"type": "message", "label": "➕ สร้างใบเสนอราคาใหม่", "text": "สร้างใบเสนอราคา"}},
     ]
     if web_url and web_url.startswith("https://"):
         footer.append({"type": "button", "style": "secondary", "height": "sm",
                        "action": {"type": "uri", "label": "📄 เปิดหน้าใบเสนอราคา", "uri": web_url}})
-    if is_admin:
+    if allow_logo:
         footer.append({"type": "button", "style": "secondary", "height": "sm",
-                       "action": {"type": "message", "label": "🖼️ เปลี่ยนโลโก้", "text": "เปลี่ยนโลโก้"}})
+                       "action": {"type": "message", "label": "🖼️ เปลี่ยนโลโก้ใบเสนอราคา", "text": "เปลี่ยนโลโก้"}})
     footer.append({"type": "button", "style": "secondary", "height": "sm",
-                   "action": {"type": "message", "label": "☰ เมนู", "text": "เมนู"}})
+                   "action": {"type": "message", "label": "☰ กลับหน้าเมนู", "text": "เมนู"}})
     bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     return _flex(f"📄 ใบเสนอราคา {total} ฉบับ", bubble)
 
@@ -2646,12 +2748,16 @@ EXPENSE_STATUS_COLOR = {
 
 
 def special_expense_menu_card(user: dict[str, Any], start_date_th: str,
-                              web_url: str | None = None) -> dict[str, Any]:
+                              web_url: str | None = None, *,
+                              can_approve: bool | None = None,
+                              can_approvals: bool | None = None) -> dict[str, Any]:
     """Dedicated Special Menu (เมนูพิเศษ) for personal expenses — strictly separate from company accounting."""
     name = str(user.get("full_name") or user.get("username") or "ผู้ใช้")
     is_admin = user.get("role") == "admin"
+    allow_approve = is_admin if can_approve is None else bool(can_approve)
+    allow_approvals = is_admin if can_approvals is None else bool(can_approvals)
     body: list[dict[str, Any]] = [
-        _txt("⭐ เมนูพิเศษ · ค่าใช้จ่ายส่วนตัว", weight="bold", size="lg", color=BRAND),
+        _txt("💳 เบิกค่าใช้จ่ายส่วนตัว", weight="bold", size="lg", color=BRAND),
         _txt(f"บัญชี: {name} · แยกจากบัญชีบริษัทและสต็อก", size="xs", color=MUTED, margin="xs"),
         _txt(f"📅 เริ่มเก็บยอดตั้งแต่ {start_date_th}", size="xs", color="#0284C7", weight="bold", margin="xs"),
         {"type": "separator", "margin": "md"},
@@ -2660,27 +2766,28 @@ def special_expense_menu_card(user: dict[str, Any], start_date_th: str,
     ]
     footer: list[dict[str, Any]] = [
         {"type": "button", "style": "primary", "color": BRAND, "height": "sm",
-         "action": {"type": "message", "label": "🧾 สแกนใบเสร็จ / เบิก", "text": "เบิกค่าใช้จ่าย"}},
+         "action": {"type": "message", "label": "📸 ถ่ายรูปใบเสร็จขอเบิก", "text": "เบิกค่าใช้จ่าย"}},
         {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
             {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
-             "action": {"type": "message", "label": "📅 สรุปรายวัน", "text": "สรุปเบิกวันนี้"}},
+             "action": {"type": "message", "label": "📅 ยอดเบิกวันนี้", "text": "สรุปเบิกวันนี้"}},
             {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
-             "action": {"type": "message", "label": "🗓️ สรุปรายเดือน", "text": "สรุปเบิกเดือนนี้"}},
+             "action": {"type": "message", "label": "🗓️ ยอดเบิกเดือนนี้", "text": "สรุปเบิกเดือนนี้"}},
         ]},
         {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
             {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
-             "action": {"type": "message", "label": "📊 สรุปรายปี", "text": "สรุปเบิกปีนี้"}},
+             "action": {"type": "message", "label": "📊 ยอดเบิกปีนี้", "text": "สรุปเบิกปีนี้"}},
             {"type": "button", "style": "secondary", "height": "sm", "flex": 1,
-             "action": {"type": "message", "label": "🗂️ แยกตามหมวด", "text": "สรุปเบิกแยกหมวดเดือนนี้"}},
+             "action": {"type": "message", "label": "🗂️ สรุปแยกหมวดหมู่", "text": "สรุปเบิกแยกหมวดเดือนนี้"}},
         ]},
         {"type": "button", "style": "secondary", "height": "sm",
-         "action": {"type": "message", "label": "📋 รายการของฉัน", "text": "รายการเบิก"}},
+         "action": {"type": "message", "label": "📋 ดูรายการเบิกของฉัน", "text": "รายการเบิก"}},
     ]
-    if is_admin:
+    if allow_approve:
         footer.append({"type": "button", "style": "secondary", "height": "sm",
-                       "action": {"type": "message", "label": "👥 สรุปรายคน (แอดมิน)", "text": "สรุปเบิกรายคนเดือนนี้"}})
+                       "action": {"type": "message", "label": "👥 ดูสรุปเบิกรายคน", "text": "สรุปเบิกรายคนเดือนนี้"}})
+    if allow_approvals:
         footer.append({"type": "button", "style": "primary", "color": "#0F766E", "height": "sm",
-                       "action": {"type": "message", "label": "📋 รออนุมัติ (แอดมิน)", "text": "รออนุมัติ"}})
+                       "action": {"type": "message", "label": "✅ ตรวจรายการรออนุมัติ", "text": "รออนุมัติ"}})
     if web_url and web_url.startswith("https://"):
         lbl = "🌐 จัดการเบิก (เว็บแอดมิน)" if is_admin else "🌐 ดู/ส่งออกรายการของฉัน"
         footer.append({"type": "button", "style": "link", "height": "sm",

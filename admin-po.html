@@ -165,7 +165,7 @@
       <div id="permNotice" class="banner info" hidden></div>
       <div class="tabs" role="tablist">
         <button type="button" class="tab active" id="tabPo" data-tab="po">🛒 ใบสั่งซื้อ (PO)</button>
-        <button type="button" class="tab" id="tabSup" data-tab="sup">🏢 ซัพพลายเออร์</button>
+        <button type="button" class="tab" id="tabSup" data-perm="po.manage" data-tab="sup">🏢 ซัพพลายเออร์</button>
       </div>
 
       <div id="poTab">
@@ -190,10 +190,10 @@
           <label for="fNote">หมายเหตุ</label><input id="fNote" maxlength="500" />
           <h2 style="margin-top:14px">รายการสินค้า</h2>
           <div id="lines"></div>
-          <div class="actions"><button type="button" class="btn blue" id="addLineBtn">＋ เพิ่มรายการ</button></div>
+          <div class="actions"><button type="button" class="btn blue" id="addLineBtn" data-perm="po.manage">＋ เพิ่มรายการ</button></div>
           <div id="cError" class="banner" role="alert" hidden style="margin-top:10px"></div>
           <div class="actions">
-            <button type="button" class="btn primary" id="saveBtn">บันทึกร่าง</button>
+            <button type="button" class="btn primary" id="saveBtn" data-perm="po.manage">บันทึกร่าง</button>
             <button type="button" class="btn ghost" id="cancelEditBtn" hidden>ยกเลิกการแก้ไข</button>
           </div>
         </div>
@@ -232,7 +232,7 @@
           <label for="sNote">หมายเหตุ</label><input id="sNote" maxlength="500" />
           <div id="sError" class="banner" role="alert" hidden style="margin-top:10px"></div>
           <div class="actions">
-            <button type="button" class="btn primary" id="sSave">บันทึกซัพพลายเออร์</button>
+            <button type="button" class="btn primary" id="sSave" data-perm="po.manage">บันทึกซัพพลายเออร์</button>
             <button type="button" class="btn ghost" id="sCancel" hidden>ยกเลิกการแก้ไข</button>
           </div>
         </div>
@@ -638,5 +638,6 @@
       boot();
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

@@ -244,8 +244,8 @@
     </nav>
     <main class="page">
       <div class="prod-tabs" role="tablist" aria-label="มุมมองหน้าสินค้า">
-        <button id="tabBtnCatalog" type="button" class="prod-tab active" role="tab" aria-selected="true" data-tab="catalog">🏷️ จัดการสินค้า</button>
-        <button id="tabBtnReport" type="button" class="prod-tab" role="tab" aria-selected="false" data-tab="report">📊 รายงานตามหมวดหมู่</button>
+        <button id="tabBtnCatalog" data-perm-any="products.edit,products.delete" type="button" class="prod-tab active" role="tab" aria-selected="true" data-tab="catalog">🏷️ จัดการสินค้า</button>
+        <button id="tabBtnReport" data-perm="reports.category" type="button" class="prod-tab" role="tab" aria-selected="false" data-tab="report">📊 รายงานตามหมวดหมู่</button>
       </div>
       <div id="panelCatalog">
       <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
@@ -261,8 +261,8 @@
       <div class="toolbar">
         <input id="searchBox" type="search" placeholder="ค้นหา SKU / ชื่อ / บาร์โค้ด / แบรนด์" aria-label="ค้นหาสินค้า" />
         <select id="catFilter" aria-label="กรองตามหมวดหมู่"><option value="">ทุกหมวดหมู่</option></select>
-        <button id="addBtn" type="button" class="btn primary add-desktop">+ เพิ่มสินค้าใหม่</button>
-        <button id="importBtn" type="button" class="btn" hidden>📥 นำเข้า CSV/Excel</button>
+        <button id="addBtn" data-perm="products.edit" type="button" class="btn primary add-desktop">+ เพิ่มสินค้าใหม่</button>
+        <button id="importBtn" data-perm="products.import" type="button" class="btn" hidden>📥 นำเข้า CSV/Excel</button>
       </div>
 
       <div class="table-wrap">
@@ -308,7 +308,7 @@
         <div id="repEmpty" class="empty" hidden>ไม่พบสินค้าตามเงื่อนไขที่เลือก</div>
       </div>
     </main>
-    <button id="fabAdd" type="button" class="btn primary fab">+ เพิ่มสินค้าใหม่</button>
+    <button id="fabAdd" data-perm="products.edit" type="button" class="btn primary fab">+ เพิ่มสินค้าใหม่</button>
   </section>
 
   <!-- ======================= UO-23: BULK IMPORT ======================= -->
@@ -1639,5 +1639,6 @@
       }
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

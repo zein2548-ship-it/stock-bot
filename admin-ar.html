@@ -137,7 +137,7 @@
       <div class="topbar-inner">
         <h1>💼 ลูกค้าโครงการ / ลูกหนี้ (AR)</h1>
         <span id="whoAmI" class="who"></span>
-        <button id="ppSetBtn" type="button" class="btn small" hidden>📱 ตั้งค่าพร้อมเพย์</button>
+        <button id="ppSetBtn" data-perm="admin.promptpay" type="button" class="btn small" hidden>📱 ตั้งค่าพร้อมเพย์</button>
         <button id="refreshBtn" type="button" class="btn ghost small">↻ รีเฟรช</button>
         <button id="logoutBtn" type="button" class="btn small">ออกจากระบบ</button>
       </div>
@@ -201,7 +201,7 @@
               <div><label for="iNote">หมายเหตุ</label><input id="iNote" maxlength="500" /></div>
             </div>
             <div id="creditInfo" class="banner info" hidden style="margin-top:10px"></div>
-            <div class="actions"><button id="iSave" type="button" class="btn primary">บันทึกบิล</button></div>
+            <div class="actions"><button id="iSave" data-perm="ar.manage" type="button" class="btn primary">บันทึกบิล</button></div>
           </div>
           <div class="toolbar">
             <div><label for="fBucket">อายุหนี้</label>
@@ -242,7 +242,7 @@
             <label for="cAddress">ที่อยู่</label><textarea id="cAddress" rows="2" maxlength="500"></textarea>
             <label for="cNote">หมายเหตุ</label><input id="cNote" maxlength="500" />
             <div class="actions">
-              <button id="cSave" type="button" class="btn primary">บันทึกลูกค้า</button>
+              <button id="cSave" data-perm="ar.manage" type="button" class="btn primary">บันทึกลูกค้า</button>
               <button id="cCancel" type="button" class="btn" hidden>ยกเลิกแก้ไข</button>
             </div>
           </div>
@@ -840,5 +840,6 @@
       boot();
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>

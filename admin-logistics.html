@@ -157,7 +157,7 @@
       <div id="pills" class="pills" role="tablist"></div>
       <div class="toolbar">
         <input id="searchBox" type="search" placeholder="ค้นหา รหัสจัดส่ง / เลขเอกสาร / ลูกค้า / โครงการ / ทะเบียน-เลขพัสดุ" aria-label="ค้นหารายการจัดส่ง" />
-        <button id="newBtn" type="button" class="btn primary">➕ สร้างรายการจัดส่ง</button>
+        <button id="newBtn" data-perm="logistics.manage" type="button" class="btn primary">➕ สร้างรายการจัดส่ง</button>
         <button id="exportCsvBtn" type="button" class="btn">📥 ส่งออก CSV</button>
         <button id="exportXlsxBtn" type="button" class="btn">📥 Excel</button>
       </div>
@@ -191,7 +191,7 @@
       <label for="cNote">หมายเหตุ (ภายใน)</label><textarea id="cNote" maxlength="1000"></textarea>
       <div class="modal-actions">
         <button type="button" class="btn" data-close="createDialog">ยกเลิก</button>
-        <button id="createSaveBtn" type="submit" class="btn primary">สร้างรายการ (รอแพ็ก)</button>
+        <button id="createSaveBtn" data-perm="logistics.manage" type="submit" class="btn primary">สร้างรายการ (รอแพ็ก)</button>
       </div>
     </form>
   </dialog>
@@ -217,14 +217,14 @@
       <label for="eNote">หมายเหตุ (ภายใน — ไม่แสดงให้ลูกค้า)</label><textarea id="eNote" maxlength="1000"></textarea>
       <label class="switch"><input id="eShowPod" type="checkbox" /> แสดงรูปส่งของ (POD) ให้ลูกค้าเห็นในหน้าติดตาม</label>
       <div class="modal-actions">
-        <button type="button" class="btn primary" id="editSaveBtn">💾 บันทึก</button>
+        <button type="button" class="btn primary" id="editSaveBtn" data-perm="logistics.manage">💾 บันทึก</button>
       </div>
 
       <div class="section-title">🔗 ลิงก์ติดตามสำหรับลูกค้า</div>
       <div class="linkbox">
         <input id="trackLink" readonly aria-label="ลิงก์ติดตาม" />
         <button type="button" class="btn small blue" id="copyLinkBtn">คัดลอก</button>
-        <button type="button" class="btn small danger" id="rotateBtn">เปลี่ยนลิงก์</button>
+        <button type="button" class="btn small danger" id="rotateBtn" data-perm="logistics.manage">เปลี่ยนลิงก์</button>
       </div>
       <p class="hint">เมื่อเปลี่ยนลิงก์ ลิงก์เดิมที่ส่งให้ลูกค้าจะใช้ไม่ได้ทันที</p>
 
@@ -640,5 +640,6 @@
       })();
     })();
   </script>
+  <script src="/static/admin-nav.js"></script>
 </body>
 </html>
