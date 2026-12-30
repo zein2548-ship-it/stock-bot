@@ -161,6 +161,9 @@ def parse_message(text: str | None) -> Command:
     _u34 = _parse_uo34(cleaned, low)
     if _u34 is not None:
         return _u34
+    _u39 = _parse_uo39_attendance(cleaned, low)
+    if _u39 is not None:
+        return _u39
 
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
@@ -1127,4 +1130,35 @@ def _parse_uo34(cleaned: str, low: str) -> Command | None:
         if tail and _PP_NUMERIC_START_RE.match(tail):
             return Command("promptpay_qr", query=tail[:200])
 
+    return None
+
+
+# ================================================================== UO-39: Field-Sales Attendance & GPS Check-in
+_ATT_MENU_EXACT = {
+    "ลงเวลา", "🕘 ลงเวลา / เช็คอิน", "🕘ลงเวลา/เช็คอิน", "ลงเวลา / เช็คอิน", "ลงเวลา/เช็คอิน",
+    "เช็คอิน", "เช็กอิน", "checkin", "check-in", "check in", "attendance",
+}
+_ATT_CLOCK_IN_EXACT = {"เข้างาน", "ลงเวลาเข้า", "ลงเวลาเข้างาน", "เช็คอินเข้างาน", "clock in", "clockin"}
+_ATT_VISIT_EXACT = {"เช็คอินลูกค้า", "เช็คอินหน้างาน", "เช็กอินลูกค้า", "เช็กอินหน้างาน"}
+_ATT_CLOCK_OUT_EXACT = {"เช็คเอาท์", "เช็กเอาท์", "ออกงาน", "ลงเวลาออก", "ลงเวลาออกงาน", "checkout", "check-out", "check out", "clock out"}
+_ATT_HISTORY_EXACT = {"ประวัติลงเวลา", "ประวัติเช็คอิน", "ประวัติเช็กอิน", "ดูประวัติลงเวลา", "📜 ประวัติลงเวลา"}
+_ATT_REPORT_PREFIXES = ("รายงานลงเวลา", "รายงานเช็คอิน", "รายงานเช็กอิน", "สรุปลงเวลา")
+
+
+def _parse_uo39_attendance(cleaned: str, low: str) -> Command | None:
+    if cleaned in _ATT_MENU_EXACT or low in _ATT_MENU_EXACT:
+        return Command("attendance_menu", query="")
+    if cleaned in _ATT_CLOCK_IN_EXACT or low in _ATT_CLOCK_IN_EXACT:
+        return Command("attendance_menu", query="clock_in")
+    if cleaned in _ATT_VISIT_EXACT or low in _ATT_VISIT_EXACT:
+        return Command("attendance_menu", query="visit")
+    if cleaned in _ATT_CLOCK_OUT_EXACT or low in _ATT_CLOCK_OUT_EXACT:
+        return Command("attendance_menu", query="clock_out")
+    if cleaned in _ATT_HISTORY_EXACT or low in _ATT_HISTORY_EXACT:
+        return Command("attendance_history")
+    for pref in _ATT_REPORT_PREFIXES:
+        if low == pref:
+            return Command("attendance_report", query="")
+        if low.startswith(pref + " "):
+            return Command("attendance_report", query=cleaned[len(pref):].strip()[:120])
     return None

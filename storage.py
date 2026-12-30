@@ -290,3 +290,42 @@ async def upload_company_logo(settings: Any, data: bytes) -> str:
             raise StorageError("อัปโหลดโลโก้ไม่สำเร็จ: ไฟล์ใหญ่เกินกว่าที่ Supabase Storage อนุญาต")
         raise StorageError(f"อัปโหลดโลโก้ไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
     return public_url_prefix(settings) + enc_path
+
+
+# ------------------------------------------------------------------ UO-39: attendance check-in photos
+def attendance_storage_path(user_id: int, ext: str, dt: Any = None) -> str:
+    """Object path inside the bucket: attendance/YYYY/MM/u<user_id>-<ts>-<rand8>.<ext>"""
+    from datetime import datetime, timedelta, timezone
+
+    ext = ext.lower().lstrip(".")
+    if ext not in ("jpg", "png", "webp"):
+        raise ValueError("unsupported extension")
+    if dt is None:
+        dt = datetime.now(timezone(timedelta(hours=7)))
+    ym = dt.strftime("%Y/%m")
+    return f"attendance/{ym}/u{int(user_id)}-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
+
+
+async def upload_attendance_image(settings: Any, user_id: int, data: bytes, dt: Any = None) -> tuple[str, str]:
+    """Upload a field-attendance photo to Supabase Storage under attendance/YYYY/MM/. Returns (public_url, path)."""
+    detected = detect_image_type(data)
+    if not detected:
+        raise StorageError("ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+    mime, ext = detected
+    path = attendance_storage_path(user_id, ext, dt=dt)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดรูปเช็คอินไปยัง Supabase Storage ไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage attendance upload failed: status=%s", resp.status_code)
+        raise StorageError(f"อัปโหลดรูปเช็คอินไปยัง Supabase Storage ไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path, path

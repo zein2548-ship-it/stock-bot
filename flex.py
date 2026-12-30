@@ -1840,7 +1840,8 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... · ศูนย์อนุมัติแอดมิน: พิมพ์  รออนุมัติ",
         "📱 QR พร้อมเพย์ล็อกยอด (admin และฝ่ายขาย): กด  📱 พร้อมเพย์  ใน  เมนู  แล้วพิมพ์ยอดเงิน หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]  · ยกเลิก:  ยกเลิก  · ตั้งค่า (admin):  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>",
         "🔐 สิทธิ์การใช้งาน: admin พิมพ์  ตั้งสิทธิ์  หรือ  สิทธิ์ <ชื่อผู้ใช้>  แล้วเปิด /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน เพื่อกำหนดสิทธิ์ตามกลุ่มหรือรายคน · ทุกคนพิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของตัวเอง",
-    ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา")]},
+        "• 🕘 ลงเวลา/เช็คอิน GPS (กทม./ต่างจังหวัด): พิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา  (จับ GPS จริง + ถ่ายรูป 1–3 รูป, แอดมินดูรายงาน:  รายงานลงเวลา  หรือ /admin/attendance)",
+    ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา"), ("🕘 ลงเวลา / เช็คอิน", "ลงเวลา")]},
 ]
 
 
@@ -3587,4 +3588,262 @@ def promptpay_setup_card(
     }
     if footer:
         bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(title, bubble)
+
+
+# ================================================================== UO-39: Field-Sales Attendance Flex Cards
+def _att_uri_btn(label: str, uri: str, *, style: str = "primary", color: str | None = None) -> dict[str, Any]:
+    btn: dict[str, Any] = {
+        "type": "button",
+        "style": style,
+        "height": "sm",
+        "action": {"type": "uri", "label": _short_text(label, 20), "uri": uri},
+    }
+    if color and style == "primary":
+        btn["color"] = color
+    return btn
+
+
+def _att_msg_btn(label: str, text: str, *, style: str = "secondary") -> dict[str, Any]:
+    return {
+        "type": "button",
+        "style": style,
+        "height": "sm",
+        "action": {"type": "message", "label": _short_text(label, 20), "text": text},
+    }
+
+
+def _att_url_with_type(base_url: str, checkin_type: str) -> str:
+    sep = "&" if "?" in base_url else "?"
+    return f"{base_url}{sep}type={checkin_type}"
+
+
+def attendance_menu_card(
+    user: dict[str, Any],
+    checkin_url: str | None,
+    today_records: list[dict[str, Any]],
+    *,
+    default_type: str = "",
+) -> dict[str, Any]:
+    """Card with direct buttons for เข้างาน / เช็คอินลูกค้า / ออกงาน using live GPS LIFF page."""
+    from app import attendance as _att
+
+    name = str(user.get("full_name") or user.get("username") or "พนักงาน")
+    body: list[dict[str, Any]] = [
+        _txt("🕘 ลงเวลา / เช็คอินนอกสถานที่", size="md", weight="bold", color="#0F766E"),
+        _txt(f"ผู้ใช้งาน: {name}", size="xs", color=MUTED, margin="xs"),
+        _txt(
+            "🔒 จับพิกัด GPS จริงจากมือถือ + แนบรูปถ่าย 1–3 รูป\nไม่สามารถย้ายหมุดหรือเลือกสถานที่เองได้",
+            size="xs", color="#374151", margin="sm", wrap=True,
+        ),
+    ]
+    if today_records:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"วันนี้เช็คอินแล้ว {len(today_records)} ครั้ง:", size="xs", weight="bold", color="#0F766E", margin="sm"))
+        for r in today_records[:4]:
+            hhmm = _att.format_hhmm(r.get("server_ts"))
+            tlabel = r.get("checkin_type_label") or r.get("checkin_type") or ""
+            area = r.get("area_label") or ""
+            cust = f" · {r['customer_name']}" if r.get("customer_name") else ""
+            body.append(_txt(f"• {hhmm} น. {tlabel} ({area}){cust}", size="xs", color="#111827", margin="xs", wrap=True))
+    else:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("วันนี้ยังไม่มีประวัติลงเวลา", size="xs", color=MUTED, margin="sm"))
+
+    footer: list[dict[str, Any]] = []
+    if checkin_url and checkin_url.lower().startswith("https://"):
+        if default_type == "clock_out":
+            footer.append(_att_uri_btn("🔴 ลงเวลาออกงาน", _att_url_with_type(checkin_url, "clock_out"), style="primary", color="#DC2626"))
+            footer.append(_att_uri_btn("📍 เช็คอินลูกค้า", _att_url_with_type(checkin_url, "visit"), style="secondary"))
+            footer.append(_att_uri_btn("🟢 ลงเวลาเข้างาน", _att_url_with_type(checkin_url, "clock_in"), style="secondary"))
+        elif default_type == "visit":
+            footer.append(_att_uri_btn("📍 เช็คอินลูกค้า", _att_url_with_type(checkin_url, "visit"), style="primary", color="#0284C7"))
+            footer.append(_att_uri_btn("🟢 ลงเวลาเข้างาน", _att_url_with_type(checkin_url, "clock_in"), style="secondary"))
+            footer.append(_att_uri_btn("🔴 ลงเวลาออกงาน", _att_url_with_type(checkin_url, "clock_out"), style="secondary"))
+        else:
+            footer.append(_att_uri_btn("🟢 ลงเวลาเข้างาน", _att_url_with_type(checkin_url, "clock_in"), style="primary", color="#059669"))
+            footer.append(_att_uri_btn("📍 เช็คอินลูกค้า", _att_url_with_type(checkin_url, "visit"), style="primary", color="#0284C7"))
+            footer.append(_att_uri_btn("🔴 ลงเวลาออกงาน", _att_url_with_type(checkin_url, "clock_out"), style="primary", color="#DC2626"))
+    else:
+        body.append(_txt("⚠️ ระบบยังไม่ได้ตั้งค่า LIFF / URL เว็บ กรุณาแจ้งผู้ดูแลระบบ", size="xs", color="#DC2626", margin="sm", wrap=True))
+    footer.append(_att_msg_btn("📜 ประวัติลงเวลา", "ประวัติลงเวลา", style="secondary"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex("ลงเวลา / เช็คอิน GPS", bubble)
+
+
+def attendance_location_rejected_card(checkin_url: str | None) -> dict[str, Any]:
+    """Reply when a user sends a LINE location share instead of using the live GPS check-in button."""
+    body: list[dict[str, Any]] = [
+        _txt("⛔ ไม่รับการแชร์โลเคชันในแชต LINE", size="md", weight="bold", color="#DC2626"),
+        _txt(
+            "ระบบลงเวลาไม่อนุญาตให้ส่งหมุดตำแหน่งผ่านแชต LINE เพราะสามารถเลือกหรือย้ายหมุดเองได้\n\n"
+            "กรุณากดปุ่มด้านล่างเพื่อเปิดหน้าเช็คอินด้วย GPS จริงจากมือถือ พร้อมถ่ายรูป 1–3 รูปครับ",
+            size="sm", color="#111827", margin="sm", wrap=True,
+        ),
+    ]
+    footer: list[dict[str, Any]] = []
+    if checkin_url and checkin_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🕘 เปิดหน้าเช็คอิน GPS", checkin_url, style="primary", color="#0F766E"))
+    footer.append(_att_msg_btn("🕘 เมนูลงเวลา", "ลงเวลา", style="secondary"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex("กรุณาเช็คอินผ่านปุ่ม GPS จริง", bubble)
+
+
+def attendance_confirmation_card(rec: dict[str, Any], *, is_admin_alert: bool = False) -> dict[str, Any]:
+    """Flex confirmation card sent to user (and optionally admins) after GPS check-in."""
+    from app import attendance as _att
+
+    ctype = str(rec.get("checkin_type") or "")
+    tlabel = str(rec.get("checkin_type_label") or _att.CHECKIN_TYPES.get(ctype, ctype))
+    header_color = {"clock_in": "#059669", "visit": "#0284C7", "clock_out": "#DC2626"}.get(ctype, "#0F766E")
+    title = f"🔔 แจ้งเตือนเช็คอิน · {tlabel}" if is_admin_alert else f"✅ บันทึก{tlabel}สำเร็จ"
+    photos = rec.get("photos") or []
+    first_photo = str(photos[0].get("url") or "") if photos else ""
+    has_hero = first_photo.lower().startswith("https://") and len(first_photo) <= 1000
+
+    body: list[dict[str, Any]] = [
+        _txt(title, size="md", weight="bold", color=header_color),
+        _txt(f"รหัส: {rec.get('att_id') or '-'} · {_att.format_thai_dt(rec.get('server_ts'))}", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "sm"},
+        _txt(f"👤 {rec.get('full_name') or rec.get('username') or '-'}", size="sm", weight="bold", margin="sm", wrap=True),
+        _txt(f"📍 พื้นที่: {rec.get('area_label') or '-'} · {rec.get('province') or '-'}", size="xs", color="#0F766E", weight="bold", margin="xs", wrap=True),
+        _txt(f"🗺️ {_short_text(rec.get('address') or '-', 160)}", size="xs", color="#374151", margin="xs", wrap=True),
+        _txt(f"🎯 พิกัด: {rec.get('lat')}, {rec.get('lng')} (±{rec.get('accuracy_m')} ม.) · รูป {len(photos)} ภาพ", size="xxs", color=MUTED, margin="xs", wrap=True),
+    ]
+    if rec.get("customer_name"):
+        body.append(_txt(f"🏪 ลูกค้า/สถานที่: {_short_text(rec['customer_name'], 100)}", size="xs", color="#111827", margin="xs", wrap=True))
+    if rec.get("note"):
+        body.append(_txt(f"📝 หมายเหตุ: {_short_text(rec['note'], 140)}", size="xs", color="#374151", margin="xs", wrap=True))
+
+    flags = rec.get("flags") or []
+    if flags:
+        fl_txt = ", ".join(_att.FLAG_LABELS.get(f, f) for f in flags)
+        body.append(_txt(f"⚠️ ธงตรวจสอบ: {fl_txt}", size="xs", color="#DC2626", weight="bold", margin="sm", wrap=True))
+
+    footer: list[dict[str, Any]] = []
+    maps_url = str(rec.get("maps_url") or "")
+    if maps_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🗺️ เปิดดูใน Google Maps", maps_url, style="primary", color=header_color))
+    if not is_admin_alert:
+        footer.append(_att_msg_btn("📜 ประวัติลงเวลา", "ประวัติลงเวลา", style="secondary"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if has_hero:
+        bubble["hero"] = {
+            "type": "image",
+            "url": first_photo,
+            "size": "full",
+            "aspectRatio": "16:10",
+            "aspectMode": "cover",
+        }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(f"{title} ({rec.get('full_name') or ''})", bubble)
+
+
+def attendance_history_card(
+    user: dict[str, Any],
+    records: list[dict[str, Any]],
+    daily_summary: list[dict[str, Any]],
+    checkin_url: str | None,
+) -> dict[str, Any]:
+    """User's own recent attendance history & daily hours."""
+    from app import attendance as _att
+
+    name = str(user.get("full_name") or user.get("username") or "พนักงาน")
+    body: list[dict[str, Any]] = [
+        _txt("📜 ประวัติลงเวลาของฉัน", size="md", weight="bold", color="#0F766E"),
+        _txt(f"ผู้ใช้งาน: {name}", size="xs", color=MUTED, margin="xs"),
+    ]
+    if daily_summary:
+        body.append({"type": "separator", "margin": "sm"})
+        body.append(_txt("สรุปรายวันล่าสุด:", size="xs", weight="bold", color="#0F766E", margin="sm"))
+        for d in daily_summary[:5]:
+            body.append(_txt(
+                f"• {d['date_bkk']}: เข้า {d['first_in_hhmm']} · ออก {d['last_out_hhmm']} · {d['hours_label']} (เยี่ยม {d['visit_count']})",
+                size="xs", color="#111827", margin="xs", wrap=True,
+            ))
+    if records:
+        body.append({"type": "separator", "margin": "sm"})
+        body.append(_txt("เช็คอินล่าสุด:", size="xs", weight="bold", color=MUTED, margin="sm"))
+        for r in records[:5]:
+            dt_s = _att.format_thai_dt(r.get("server_ts"))
+            tlabel = r.get("checkin_type_label") or r.get("checkin_type") or ""
+            area = r.get("area_label") or ""
+            body.append(_txt(f"• {dt_s} · {tlabel} ({area})", size="xxs", color="#374151", margin="xs", wrap=True))
+    else:
+        body.append({"type": "separator", "margin": "sm"})
+        body.append(_txt("ยังไม่มีประวัติลงเวลา", size="sm", color=MUTED, margin="sm"))
+
+    footer: list[dict[str, Any]] = []
+    if checkin_url and checkin_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🕘 ลงเวลา / เช็คอิน", checkin_url, style="primary", color="#0F766E"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex("ประวัติลงเวลาของฉัน", bubble)
+
+
+def attendance_report_card(
+    title: str,
+    daily_summary: list[dict[str, Any]],
+    records: list[dict[str, Any]],
+    web_url: str | None,
+) -> dict[str, Any]:
+    """Admin attendance report card in LINE."""
+    bkk_cnt = sum(1 for r in records if r.get("area") == "bkk_metro")
+    upc_cnt = sum(1 for r in records if r.get("area") == "upcountry")
+    flag_cnt = sum(1 for r in records if (r.get("flags") or []))
+
+    body: list[dict[str, Any]] = [
+        _txt(f"📊 {title}", size="md", weight="bold", color="#0F766E"),
+        _txt(
+            f"รวม {len(records)} ครั้ง · กทม./ปริมณฑล {bkk_cnt} · ต่างจังหวัด {upc_cnt}"
+            + (f" · ⚠️ ต้องสงสัย {flag_cnt}" if flag_cnt else ""),
+            size="xs", color="#374151", margin="xs", wrap=True,
+        ),
+        {"type": "separator", "margin": "sm"},
+    ]
+    if daily_summary:
+        for d in daily_summary[:10]:
+            fl = f" ⚠️{d['flag_count']}" if d.get("flag_count") else ""
+            body.append(_txt(
+                f"• {d['full_name']} ({d['date_bkk']}): เข้า {d['first_in_hhmm']} ออก {d['last_out_hhmm']} "
+                f"({d['hours_label']}) · เยี่ยม {d['visit_count']} · {d['area_summary']}{fl}",
+                size="xs", color="#111827", margin="xs", wrap=True,
+            ))
+        if len(daily_summary) > 10:
+            body.append(_txt(f"... และอีก {len(daily_summary) - 10} รายการ (ดูทั้งหมดบนหน้าเว็บ)", size="xxs", color=MUTED, margin="sm"))
+    else:
+        body.append(_txt("ไม่พบรายการลงเวลาในช่วงที่เลือก", size="sm", color=MUTED, margin="sm"))
+
+    footer: list[dict[str, Any]] = []
+    if web_url and web_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🌐 เปิดรายงานเต็มบนเว็บ", web_url, style="primary", color="#0F766E"))
+    footer.append(_att_msg_btn("📅 รายงานเดือนนี้", "รายงานลงเวลา เดือนนี้", style="secondary"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
     return _flex(title, bubble)

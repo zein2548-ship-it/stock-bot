@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, imports, ocr, permissions, promptpay, quotes, storage
+from app import attendance, db, exports, flex, imports, ocr, permissions, promptpay, quotes, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1337,6 +1337,237 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def liff_scan_page_under_login(request: Request) -> HTMLResponse:
         # LIFF additional-path form: endpoint URL is /liff/login, so liff.line.me/<id>/scan lands here
         return _scan_html(request)
+
+    # ---------------------------------------------------------- UO-39: Field-sales GPS attendance
+    def _attendance_html(request: Request) -> HTMLResponse:
+        s: Settings = request.app.state.settings
+        html = (STATIC_DIR / "liff-attendance.html").read_text(encoding="utf-8")
+        injected = json.dumps(s.liff_id or "").replace("</", "<\\/")
+        html = html.replace('"__LIFF_ID__"', injected)
+        return HTMLResponse(html, headers=LIFF_ATTENDANCE_PAGE_HEADERS)
+
+    @app.get("/liff/attendance", response_class=HTMLResponse)
+    async def liff_attendance_page(request: Request) -> HTMLResponse:
+        return _attendance_html(request)
+
+    @app.get("/liff/login/attendance", response_class=HTMLResponse)
+    async def liff_attendance_page_under_login(request: Request) -> HTMLResponse:
+        # LIFF additional-path form: endpoint URL is /liff/login, so liff.line.me/<id>/attendance lands here
+        return _attendance_html(request)
+
+    @app.get("/admin/attendance", response_class=HTMLResponse)
+    async def admin_attendance_page() -> HTMLResponse:
+        return HTMLResponse((STATIC_DIR / "admin-attendance.html").read_text(encoding="utf-8"), headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/api/attendance/me")
+    async def attendance_me(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        can_checkin = permissions.can(user, "attendance.checkin")
+        s: Settings = request.app.state.settings
+        token, exp = attendance.create_checkin_token(s.action_signing_secret, int(user["id"])) if can_checkin else ("", 0)
+        today_iso = attendance.now_bkk().date().isoformat()
+        today_recs = await attendance.list_checkins(
+            user_id=int(user["id"]), date_from=today_iso, date_to=today_iso, include_voided=False, limit=50
+        )
+        return JSONResponse({
+            "ok": True,
+            "authMode": mode,
+            "user": {
+                "id": int(user["id"]),
+                "username": user["username"],
+                "fullName": user.get("full_name") or user["username"],
+                "role": user["role"],
+                "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            },
+            "canCheckin": can_checkin,
+            "checkinToken": token,
+            "tokenExpiresAt": exp,
+            "maxAccuracyM": attendance.MAX_ACCURACY_M,
+            "minPhotos": attendance.MIN_PHOTOS,
+            "maxPhotos": attendance.MAX_PHOTOS,
+            "todayRecords": today_recs,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/attendance/checkin")
+    async def attendance_checkin_submit(
+        payload: AttendanceCheckinRequest,
+        request: Request,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        user, _mode = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "attendance.checkin"):
+            raise _admin_error(403, "บัญชีของคุณไม่มีสิทธิ์ลงเวลา / เช็คอิน (ผู้ดูแลระบบปิดสิทธิ์ไว้)")
+        s: Settings = request.app.state.settings
+        try:
+            rec = await attendance.record_checkin(
+                user=user,
+                settings=s,
+                token=payload.token,
+                checkin_type=payload.checkin_type,
+                lat=payload.lat,
+                lng=payload.lng,
+                accuracy_m=payload.accuracy_m,
+                photos_b64=payload.photos,
+                client_ts=payload.client_ts,
+                customer_name=payload.customer_name,
+                note=payload.note,
+                ip=request.client.host if request.client else None,
+                ua=request.headers.get("user-agent"),
+            )
+        except attendance.AttendanceError as exc:
+            raise _admin_error(exc.status_code, exc.message) from exc
+        except storage.StorageError as exc:
+            raise _admin_error(502, exc.message) from exc
+
+        # Push LINE confirmation to user + notification to admins (never fails the check-in)
+        line: LineClient | None = getattr(request.app.state, "line", None) or _LINE_CLIENT.get("client")
+        if line is not None and hasattr(line, "push_message"):
+            user_lid = str(user.get("line_user_id") or "").strip()
+            if user_lid:
+                try:
+                    await line.push_message(user_lid, [flex.attendance_confirmation_card(rec, is_admin_alert=False)])
+                except Exception:
+                    log.exception("attendance user push failed")
+            try:
+                admin_lids = await attendance.list_admin_line_ids(exclude_user_id=int(user["id"]))
+                if admin_lids:
+                    alert_msg = flex.attendance_confirmation_card(rec, is_admin_alert=True)
+                    for alid in admin_lids:
+                        try:
+                            await line.push_message(alid, [alert_msg])
+                        except Exception:
+                            log.debug("attendance admin push failed for %s", alid)
+            except Exception:
+                log.exception("attendance admin notify failed")
+
+        next_token, next_exp = attendance.create_checkin_token(s.action_signing_secret, int(user["id"]))
+        return JSONResponse({
+            "ok": True,
+            "record": rec,
+            "nextCheckinToken": next_token,
+            "tokenExpiresAt": next_exp,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/attendance/my-history")
+    async def attendance_my_history(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        user, _mode = await require_scan_user(request, authorization)
+        recs = await attendance.list_checkins(
+            user_id=int(user["id"]),
+            date_from=(date_from or "").strip() or None,
+            date_to=(date_to or "").strip() or None,
+            include_voided=False,
+            limit=200,
+        )
+        return JSONResponse({
+            "ok": True,
+            "records": recs,
+            "dailySummary": attendance.build_daily_summary(recs),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/attendance")
+    async def admin_attendance_list(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+        area: str | None = None,
+        checkin_type: str | None = None,
+        flagged_only: bool = False,
+        include_voided: bool = False,
+    ) -> JSONResponse:
+        await require_admin(request)
+        recs = await attendance.list_checkins(
+            date_from=(date_from or "").strip() or None,
+            date_to=(date_to or "").strip() or None,
+            user_id=user_id,
+            area=(area or "").strip() or None,
+            checkin_type=(checkin_type or "").strip() or None,
+            flagged_only=flagged_only,
+            include_voided=include_voided,
+            limit=1000,
+        )
+        daily = attendance.build_daily_summary(recs)
+        active_recs = [r for r in recs if not r.get("voided")]
+        users_all = await db.fetch_all("SELECT id, username, full_name, role FROM users ORDER BY id ASC")
+        stats = {
+            "total": len(active_recs),
+            "bkkMetro": sum(1 for r in active_recs if r.get("area") == "bkk_metro"),
+            "upcountry": sum(1 for r in active_recs if r.get("area") == "upcountry"),
+            "flagged": sum(1 for r in active_recs if (r.get("flags") or [])),
+            "uniqueUsers": len({int(r["user_id"]) for r in active_recs}),
+            "voided": sum(1 for r in recs if r.get("voided")),
+        }
+        return JSONResponse({
+            "ok": True,
+            "records": recs,
+            "dailySummary": daily,
+            "stats": stats,
+            "users": [
+                {"id": int(u["id"]), "username": u["username"], "fullName": u.get("full_name") or u["username"], "role": u["role"]}
+                for u in users_all
+            ],
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/attendance/{att_id}/void")
+    async def admin_attendance_void(att_id: str, payload: AttendanceVoidRequest, request: Request) -> JSONResponse:
+        admin = await require_admin(request)
+        try:
+            updated = await attendance.void_checkin(att_id.strip(), admin, payload.reason)
+        except attendance.AttendanceError as exc:
+            raise _admin_error(exc.status_code, exc.message) from exc
+        return JSONResponse({"ok": True, "record": updated}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/attendance")
+    async def admin_attendance_export(
+        request: Request,
+        format: str = "csv",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+        area: str | None = None,
+        checkin_type: str | None = None,
+        flagged_only: bool = False,
+        include_voided: bool = False,
+    ) -> Response:
+        await require_admin(request)
+        recs = await attendance.list_checkins(
+            date_from=(date_from or "").strip() or None,
+            date_to=(date_to or "").strip() or None,
+            user_id=user_id,
+            area=(area or "").strip() or None,
+            checkin_type=(checkin_type or "").strip() or None,
+            flagged_only=flagged_only,
+            include_voided=include_voided,
+            limit=2000,
+        )
+        headers, rows = attendance.export_headers_and_rows(recs)
+        stamp = attendance.now_bkk().strftime("%Y%m%d")
+        if (format or "").lower() == "xlsx":
+            body = exports.to_xlsx("Attendance", headers, rows)
+            return Response(
+                content=body,
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={
+                    "Content-Disposition": f'attachment; filename="attendance-{stamp}.xlsx"',
+                    "Cache-Control": "no-store",
+                },
+            )
+        body = exports.to_csv(headers, rows)
+        return Response(
+            content=body,
+            media_type="text/csv; charset=utf-8",
+            headers={
+                "Content-Disposition": f'attachment; filename="attendance-{stamp}.csv"',
+                "Cache-Control": "no-store",
+            },
+        )
 
     @app.get("/api/liff/config")
     async def liff_public_config(request: Request) -> JSONResponse:
@@ -3282,6 +3513,9 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
     if etype == "message" and (event.get("message") or {}).get("type") == "image":
         return await handle_image(event, line_user_id, s, line)
 
+    if etype == "message" and (event.get("message") or {}).get("type") == "location":
+        return await handle_location(event, line_user_id, s)
+
     if etype == "postback":
         return await handle_postback(event, line_user_id, s)
 
@@ -3456,6 +3690,12 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await promptpay_setup_line_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "promptpay_qr":
         return await promptpay_qr_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "attendance_menu":
+        return await attendance_menu_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "attendance_history":
+        return await attendance_history_line_messages(text, user, line_user_id, s)
+    if cmd.kind == "attendance_report":
+        return await attendance_report_line_messages(cmd, text, user, line_user_id, s)
 
     if cmd.kind == "quote_logo":
         return await quote_logo_start(text, user, line_user_id, s)
@@ -4412,6 +4652,10 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     if _can_use_promptpay(user):
         buttons.insert(0, ("📱 พร้อมเพย์", "พร้อมเพย์"))
         can.append("QR พร้อมเพย์: กดปุ่ม  📱 พร้อมเพย์  แล้วพิมพ์ยอดเงิน  หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]")
+    await permissions.ensure_loaded()
+    if permissions.can(user, "attendance.checkin"):
+        buttons.insert(0, ("🕘 ลงเวลา / เช็คอิน", "ลงเวลา"))
+        can.append("ลงเวลา / เช็คอิน GPS นอกสถานที่: กดปุ่ม  🕘 ลงเวลา / เช็คอิน  หรือพิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา")
     buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
     if await db.can_manage_ocr(user):
         buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
@@ -6020,6 +6264,129 @@ class ScanTransferRequest(BaseModel):
     ref_no: str | None = Field(default=None, max_length=200)
     note: str | None = Field(default=None, max_length=2000)
     idempotency_key: str | None = Field(default=None, max_length=128)
+
+
+LIFF_ATTENDANCE_PAGE_HEADERS = {
+    "Cache-Control": "no-store",
+    "X-Content-Type-Options": "nosniff",
+    "Referrer-Policy": "no-referrer",
+    "Permissions-Policy": "camera=(self), geolocation=(self)",
+    "Content-Security-Policy": (
+        "default-src 'self'; "
+        "script-src 'self' 'unsafe-inline' https://static.line-scdn.net; "
+        "style-src 'self' 'unsafe-inline'; "
+        "img-src 'self' https: data: blob:; "
+        "frame-src https://maps.google.com https://www.google.com; "
+        "connect-src 'self' https://api.line.me https://*.line.me https://*.line-scdn.net; "
+        "base-uri 'self'; frame-ancestors 'self' https://liff.line.me https://*.line.me"
+    ),
+}
+
+
+class AttendanceCheckinRequest(BaseModel):
+    token: str = Field(min_length=10, max_length=512)
+    checkin_type: str = Field(min_length=1, max_length=32)
+    lat: float
+    lng: float
+    accuracy_m: float
+    photos: list[str] = Field(min_length=1, max_length=3)
+    client_ts: str | None = Field(default=None, max_length=64)
+    customer_name: str | None = Field(default=None, max_length=120)
+    note: str | None = Field(default=None, max_length=300)
+
+
+class AttendanceVoidRequest(BaseModel):
+    reason: str = Field(min_length=1, max_length=300)
+
+
+def _attendance_page_url(s: Settings | None = None) -> str | None:
+    """LIFF URL for attendance check-in. Uses additional path /attendance under /liff/login."""
+    cfg = s or _LINE_CLIENT.get("settings")
+    if cfg is None:
+        try:
+            cfg = get_settings()
+        except Exception:
+            return None
+    if getattr(cfg, "liff_id", ""):
+        return f"https://liff.line.me/{cfg.liff_id}/attendance"
+    base = _web_base(cfg)
+    return f"{base}/liff/attendance" if base else None
+
+
+async def handle_location(event: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    """Reject LINE location share for attendance because pins can be freely chosen."""
+    if not line_user_id:
+        return []
+    user = await db.get_user_by_line_id(line_user_id)
+    if user is None:
+        return [flex.login_prompt_card(s.liff_url, "กรุณาเข้าสู่ระบบก่อนใช้งาน")]
+    await _log("[location_share]", user, line_user_id, None, "att_location_rejected")
+    return [flex.attendance_location_rejected_card(_attendance_page_url(s))]
+
+
+async def attendance_menu_line_messages(
+    cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "attendance.checkin"):
+        await _log(text, user, line_user_id, None, "att_forbidden")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    today_iso = attendance.now_bkk().date().isoformat()
+    today_recs = await attendance.list_checkins(
+        user_id=int(user["id"]), date_from=today_iso, date_to=today_iso, include_voided=False, limit=20
+    )
+    await _log(text, user, line_user_id, None, "att_menu_view")
+    return [flex.attendance_menu_card(user, _attendance_page_url(s), today_recs, default_type=str(cmd.query or ""))]
+
+
+async def attendance_history_line_messages(
+    text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    recs = await attendance.list_checkins(user_id=int(user["id"]), include_voided=False, limit=50)
+    daily = attendance.build_daily_summary(recs)
+    await _log(text, user, line_user_id, None, "att_history_view")
+    return [flex.attendance_history_card(user, recs, daily, _attendance_page_url(s))]
+
+
+async def attendance_report_line_messages(
+    cmd: Any, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "attendance.view_all"):
+        await _log(text, user, line_user_id, None, "att_report_forbidden")
+        return [flex.text_message("⛔ รายงานลงเวลาพนักงานทั้งหมดสำหรับผู้ดูแลระบบเท่านั้น (พิมพ์  ประวัติลงเวลา  เพื่อดูของตัวเอง)")]
+    q = str(cmd.query or "").strip()
+    tokens = q.split() if q else []
+    now = attendance.now_bkk()
+    today_iso = now.date().isoformat()
+    month_start = now.date().replace(day=1).isoformat()
+
+    is_month = False
+    target_username: str | None = None
+    for tok in tokens:
+        low_tok = tok.lower()
+        if low_tok in ("เดือนนี้", "month", "monthly"):
+            is_month = True
+        elif low_tok in ("วันนี้", "today"):
+            is_month = False
+        elif target_username is None:
+            target_username = tok
+
+    date_from = month_start if is_month else today_iso
+    date_to = today_iso
+    period_label = "เดือนนี้" if is_month else f"วันนี้ ({today_iso})"
+    title = f"รายงานลงเวลา · {period_label}" + (f" · {target_username}" if target_username else "")
+
+    recs = await attendance.list_checkins(
+        date_from=date_from,
+        date_to=date_to,
+        username=target_username,
+        include_voided=False,
+        limit=500,
+    )
+    daily = attendance.build_daily_summary(recs)
+    await _log(text, user, line_user_id, None, "att_report_view")
+    return [flex.attendance_report_card(title, daily, recs, _web_url(s, "/admin/attendance"))]
 
 
 def _scan_page_url() -> str | None:
@@ -13051,6 +13418,8 @@ _UO37_CMD_FEATURES = {
     "ar_aging": "ar.view", "ar_outstanding_report": "ar.view",
     "quote_list": "quote.use", "quote_create": "quote.use",
     "promptpay_qr": "promptpay.use",
+    "attendance_menu": "attendance.checkin",
+    "attendance_report": "attendance.view_all",
 }
 
 
@@ -13108,6 +13477,8 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("reports.category",)
     if p.startswith("/api/admin/catalog/import"):
         return ("products.import",)
+    if p.startswith("/api/admin/attendance") or p == "/api/admin/export/attendance":
+        return ("attendance.view_all",)
     if p == "/api/admin/alerts/low-stock":
         return ("stock.low", "products.edit", "products.delete")
     return None

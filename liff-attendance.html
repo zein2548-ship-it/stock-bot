@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>ลงเวลา / เช็คอิน GPS — Stock Bot</title>
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <style>
+    :root {
+      --bg: #f3f6f8; --card: #ffffff; --text: #111827; --muted: #6b7280; --border: #e5e7eb;
+      --brand: #0f766e; --brand-dark: #115e59; --green: #059669; --blue: #0284c7;
+      --red: #dc2626; --amber: #d97706; --radius: 14px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", "Segoe UI", sans-serif;
+      background: var(--bg); color: var(--text); line-height: 1.5;
+      padding-bottom: 32px;
+    }
+    .topbar {
+      background: var(--brand); color: #fff; padding: 14px 16px;
+      position: sticky; top: 0; z-index: 20;
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      box-shadow: 0 2px 8px rgba(0,0,0,.1);
+    }
+    .topbar h1 { margin: 0; font-size: 17px; font-weight: 800; }
+    .topbar .sub { font-size: 12px; opacity: .9; }
+    .wrap { max-width: 460px; margin: 0 auto; padding: 12px; }
+    .card {
+      background: var(--card); border: 1px solid var(--border);
+      border-radius: var(--radius); padding: 14px; margin-bottom: 12px;
+      box-shadow: 0 2px 8px rgba(0,0,0,.03);
+    }
+    .card h2 { margin: 0 0 8px; font-size: 15px; font-weight: 800; color: var(--brand); }
+    .banner {
+      padding: 10px 12px; border-radius: 10px; font-size: 13px; margin-bottom: 10px;
+      background: #fee2e2; color: #991b1b; border: 1px solid #fecaca;
+    }
+    .banner.ok { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+    .banner.warn { background: #fef3c7; color: #92400e; border-color: #fde68a; }
+    .banner.info { background: #e0f2fe; color: #075985; border-color: #bae6fd; }
+    .type-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+    .type-btn {
+      border: 2px solid var(--border); background: #fff; border-radius: 12px;
+      padding: 10px 6px; text-align: center; cursor: pointer; font-family: inherit;
+      font-size: 13px; font-weight: 700; color: var(--text); min-height: 58px;
+      display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 2px;
+    }
+    .type-btn .ico { font-size: 18px; }
+    .type-btn.active[data-type="clock_in"] { border-color: var(--green); background: #ecfdf5; color: #065f46; }
+    .type-btn.active[data-type="visit"] { border-color: var(--blue); background: #f0f9ff; color: #075985; }
+    .type-btn.active[data-type="clock_out"] { border-color: var(--red); background: #fef2f2; color: #991b1b; }
+    .lock-note {
+      display: flex; align-items: flex-start; gap: 6px; font-size: 12px; color: #0f766e;
+      background: #f0fdfa; border: 1px solid #99f6e4; border-radius: 10px; padding: 8px 10px; margin-bottom: 10px;
+    }
+    .gps-row {
+      display: flex; align-items: center; justify-content: space-between; gap: 8px;
+      flex-wrap: wrap; margin-bottom: 8px;
+    }
+    .pill {
+      display: inline-flex; align-items: center; gap: 4px; padding: 3px 9px;
+      border-radius: 999px; font-size: 12px; font-weight: 700;
+    }
+    .pill.ok { background: #dcfce7; color: #166534; }
+    .pill.bad { background: #fee2e2; color: #991b1b; }
+    .pill.wait { background: #fef3c7; color: #92400e; }
+    .map-box {
+      position: relative; width: 100%; height: 210px; border-radius: 12px;
+      overflow: hidden; border: 1px solid var(--border); background: #e5e7eb;
+    }
+    .map-box iframe { width: 100%; height: 100%; border: 0; pointer-events: none; }
+    .map-shield {
+      position: absolute; inset: 0; z-index: 2; background: transparent;
+      display: flex; align-items: flex-end; justify-content: flex-end; padding: 8px;
+    }
+    .map-badge {
+      background: rgba(17,24,39,.78); color: #fff; font-size: 11px; font-weight: 700;
+      padding: 4px 8px; border-radius: 999px;
+    }
+    .map-placeholder {
+      position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+      text-align: center; padding: 16px; color: var(--muted); font-size: 13px;
+    }
+    .coords-line { font-size: 12px; color: var(--muted); margin-top: 6px; display: flex; justify-content: space-between; align-items: center; gap: 6px; flex-wrap: wrap; }
+    .btn {
+      display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+      min-height: 44px; padding: 10px 14px; border-radius: 12px; border: 1px solid var(--border);
+      background: #fff; color: var(--text); font-size: 14px; font-weight: 700;
+      cursor: pointer; font-family: inherit; text-decoration: none;
+    }
+    .btn.sm { min-height: 36px; padding: 6px 10px; font-size: 12px; border-radius: 9px; }
+    .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; width: 100%; }
+    .btn.primary:hover { background: var(--brand-dark); }
+    .btn.cam { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; width: 100%; }
+    .btn:disabled { opacity: .5; cursor: not-allowed; }
+    label { display: block; font-size: 13px; font-weight: 700; margin: 8px 0 4px; color: var(--text); }
+    input[type="text"], textarea {
+      width: 100%; padding: 10px 12px; border: 1px solid var(--border); border-radius: 10px;
+      font-size: 14px; font-family: inherit; background: #fff;
+    }
+    textarea { min-height: 64px; resize: vertical; }
+    .photo-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin-top: 10px; }
+    .photo-item {
+      position: relative; aspect-ratio: 4/3; border-radius: 10px; overflow: hidden;
+      border: 1px solid var(--border); background: #111;
+    }
+    .photo-item img { width: 100%; height: 100%; object-fit: cover; display: block; }
+    .photo-del {
+      position: absolute; top: 4px; right: 4px; width: 26px; height: 26px; border-radius: 999px;
+      border: 0; background: rgba(220,38,38,.92); color: #fff; font-weight: 800; cursor: pointer;
+      display: flex; align-items: center; justify-content: center; font-size: 14px;
+    }
+    .hist-item {
+      padding: 8px 0; border-bottom: 1px solid var(--border); font-size: 13px;
+      display: flex; justify-content: space-between; align-items: flex-start; gap: 8px;
+    }
+    .hist-item:last-child { border-bottom: 0; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .success-box { background: #ecfdf5; border: 2px solid #10b981; border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+    .success-box h3 { margin: 0 0 6px; color: #065f46; font-size: 16px; }
+  </style>
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>🕘 ลงเวลา / เช็คอิน GPS</h1>
+      <div class="sub" id="userLabel">กำลังตรวจสอบผู้ใช้...</div>
+    </div>
+    <button type="button" class="btn sm" id="refreshGpsTopBtn" style="background:rgba(255,255,255,.15);color:#fff;border-color:rgba(255,255,255,.35)">🔄 GPS</button>
+  </header>
+
+  <main class="wrap">
+    <div id="statusBanner" class="banner info" hidden></div>
+
+    <div id="authGate" class="card" hidden>
+      <h2>🔐 กรุณาเข้าสู่ระบบ</h2>
+      <p class="muted" id="authGateMsg">กรุณาเปิดหน้านี้จากแชต LINE OA หรือเข้าสู่ระบบก่อนใช้งาน</p>
+      <a href="/liff/login" class="btn primary">ไปหน้าเข้าสู่ระบบ LINE</a>
+    </div>
+
+    <div id="successCard" class="success-box" hidden>
+      <h3 id="successTitle">✅ บันทึกเช็คอินสำเร็จ</h3>
+      <div id="successDetail" style="font-size:13px;color:#064e3b"></div>
+      <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+        <a id="successMapLink" href="#" target="_blank" rel="noopener" class="btn sm">🗺️ เปิด Google Maps</a>
+        <button type="button" id="newCheckinBtn" class="btn sm" style="background:#059669;color:#fff;border-color:#059669">➕ เช็คอินรายการถัดไป</button>
+      </div>
+    </div>
+
+    <div id="mainForm" hidden>
+      <section class="card">
+        <h2>1. เลือกประเภทการลงเวลา</h2>
+        <div class="type-grid" id="typeGrid">
+          <button type="button" class="type-btn active" data-type="clock_in"><span class="ico">🟢</span><span>เข้างาน</span></button>
+          <button type="button" class="type-btn" data-type="visit"><span class="ico">📍</span><span>เช็คอินลูกค้า</span></button>
+          <button type="button" class="type-btn" data-type="clock_out"><span class="ico">🔴</span><span>ออกงาน</span></button>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>2. พิกัด GPS ปัจจุบัน (ล็อกอัตโนมัติ)</h2>
+        <div class="lock-note">
+          <span>🔒</span>
+          <span>ระบบจับพิกัด GPS จริงจากเครื่องอัตโนมัติ <strong>ห้ามแก้ไขหรือย้ายหมุดเอง</strong> และระบบจะแบ่งพื้นที่ กรุงเทพฯ/ปริมณฑล หรือ ต่างจังหวัด ให้อัตโนมัติ</span>
+        </div>
+        <div class="gps-row">
+          <span id="gpsBadge" class="pill wait">⏳ กำลังจับสัญญาณ GPS...</span>
+          <button type="button" class="btn sm" id="retryGpsBtn">🔄 จับพิกัดใหม่</button>
+        </div>
+        <div class="map-box" id="mapBox">
+          <div class="map-placeholder" id="mapPlaceholder">กำลังขอสิทธิ์ตำแหน่ง GPS จากมือถือ...</div>
+          <iframe id="mapFrame" title="Google Maps Pin (Read-only)" loading="lazy" referrerpolicy="no-referrer-when-downgrade" hidden></iframe>
+          <div class="map-shield" id="mapShield" hidden>
+            <span class="map-badge">🔒 ล็อกหมุด GPS จริง</span>
+          </div>
+        </div>
+        <div class="coords-line">
+          <span id="coordsText">ยังไม่มีพิกัด</span>
+          <a id="openMapLink" href="#" target="_blank" rel="noopener" style="color:var(--brand);font-weight:700;text-decoration:none" hidden>🗺️ ดูใน Google Maps</a>
+        </div>
+      </section>
+
+      <section class="card">
+        <h2>3. ถ่ายรูปหน้างาน (บังคับ 1–3 รูป)</h2>
+        <input type="file" id="photoInput" accept="image/*" capture="environment" hidden />
+        <button type="button" class="btn cam" id="takePhotoBtn">📷 ถ่ายรูปหน้างาน (0/3)</button>
+        <div class="muted" style="margin-top:6px">ภาพจะถูกประทับวัน-เวลาและพิกัด GPS ลงบนรูปอัตโนมัติ</div>
+        <div class="photo-grid" id="photoGrid"></div>
+      </section>
+
+      <section class="card">
+        <h2>4. รายละเอียดเพิ่มเติม (ไม่บังคับ)</h2>
+        <label for="customerInput">ชื่อลูกค้า / ร้านค้า / หน้างาน</label>
+        <input id="customerInput" type="text" maxlength="120" placeholder="เช่น ร้านเจ๊หมวย เซรามิก สาขาโคราช" />
+        <label for="noteInput">หมายเหตุ</label>
+        <textarea id="noteInput" maxlength="300" placeholder="เช่น เข้าเยี่ยมเสนอลายใหม่ / ส่งตัวอย่าง"></textarea>
+      </section>
+
+      <button type="button" class="btn primary" id="submitBtn" disabled>✅ ยืนยันลงเวลา / เช็คอิน</button>
+      <div class="muted" id="submitHint" style="text-align:center;margin-top:6px">รอพิกัด GPS แม่นยำ ≤ 200 ม. และรูปถ่ายอย่างน้อย 1 รูป</div>
+    </div>
+
+    <section class="card" id="todayCard" hidden>
+      <h2>📜 ประวัติลงเวลาวันนี้</h2>
+      <div id="todayList"></div>
+    </section>
+  </main>
+
+  <script>
+    (function () {
+      const LIFF_ID = "__LIFF_ID__";
+      const state = {
+        idToken: null,
+        user: null,
+        checkinToken: "",
+        maxAccuracyM: 200,
+        checkinType: "clock_in",
+        gps: null, // { lat, lng, accuracy, ts }
+        photos: [], // array of JPEG data URLs
+        submitting: false,
+      };
+
+      const $ = (id) => document.getElementById(id);
+
+      function showBanner(msg, kind) {
+        const b = $("statusBanner");
+        if (!msg) { b.hidden = true; return; }
+        b.textContent = msg;
+        b.className = "banner " + (kind || "info");
+        b.hidden = false;
+      }
+
+      function authHeaders() {
+        const h = { "Content-Type": "application/json" };
+        if (state.idToken) h["Authorization"] = "Bearer " + state.idToken;
+        return h;
+      }
+
+      function selectType(t) {
+        if (!["clock_in", "visit", "clock_out"].includes(t)) return;
+        state.checkinType = t;
+        document.querySelectorAll(".type-btn").forEach((el) => {
+          el.classList.toggle("active", el.dataset.type === t);
+        });
+      }
+
+      function updateSubmitState() {
+        const gpsOk = !!(state.gps && state.gps.accuracy > 0 && state.gps.accuracy <= state.maxAccuracyM);
+        const photoOk = state.photos.length >= 1 && state.photos.length <= 3;
+        const ready = gpsOk && photoOk && !!state.checkinToken && !state.submitting;
+        $("submitBtn").disabled = !ready;
+        $("takePhotoBtn").textContent = "📷 ถ่ายรูปหน้างาน (" + state.photos.length + "/3)";
+        $("takePhotoBtn").disabled = state.photos.length >= 3 || state.submitting;
+
+        const missing = [];
+        if (!gpsOk) missing.push("รอพิกัด GPS แม่นยำ ≤ " + state.maxAccuracyM + " ม.");
+        if (!photoOk) missing.push("แนบรูปถ่ายอย่างน้อย 1 รูป");
+        $("submitHint").textContent = state.submitting
+          ? "กำลังอัปโหลดรูปและบันทึกข้อมูล..."
+          : (missing.length ? "ต้องครบก่อนส่ง: " + missing.join(" + ") : "พร้อมบันทึกเช็คอินแล้ว");
+      }
+
+      function renderPhotos() {
+        const grid = $("photoGrid");
+        grid.innerHTML = "";
+        state.photos.forEach((dataUrl, idx) => {
+          const item = document.createElement("div");
+          item.className = "photo-item";
+          const img = document.createElement("img");
+          img.src = dataUrl;
+          img.alt = "รูปหน้างาน " + (idx + 1);
+          const del = document.createElement("button");
+          del.type = "button";
+          del.className = "photo-del";
+          del.textContent = "×";
+          del.setAttribute("aria-label", "ลบรูป");
+          del.addEventListener("click", () => {
+            state.photos.splice(idx, 1);
+            renderPhotos();
+            updateSubmitState();
+          });
+          item.appendChild(img);
+          item.appendChild(del);
+          grid.appendChild(item);
+        });
+      }
+
+      function renderToday(records) {
+        const card = $("todayCard");
+        const list = $("todayList");
+        list.innerHTML = "";
+        if (!records || !records.length) {
+          card.hidden = true;
+          return;
+        }
+        card.hidden = false;
+        records.forEach((r) => {
+          const row = document.createElement("div");
+          row.className = "hist-item";
+          const left = document.createElement("div");
+          const dt = (r.server_ts || "").slice(11, 16);
+          left.innerHTML = "<strong>" + (r.checkin_type_label || r.checkin_type) + "</strong> · " + dt + " น."
+            + "<div class=\"muted\">" + (r.area_label || "") + " · " + (r.province || "") + (r.customer_name ? " · " + r.customer_name : "") + "</div>";
+          const right = document.createElement("a");
+          right.href = r.maps_url || "#";
+          right.target = "_blank";
+          right.rel = "noopener";
+          right.className = "btn sm";
+          right.textContent = "🗺️ แผนที่";
+          row.appendChild(left);
+          row.appendChild(right);
+          list.appendChild(row);
+        });
+      }
+
+      function requestGps() {
+        const badge = $("gpsBadge");
+        const ph = $("mapPlaceholder");
+        if (!navigator.geolocation) {
+          badge.className = "pill bad";
+          badge.textContent = "❌ เบราว์เซอร์ไม่รองรับ GPS";
+          ph.textContent = "อุปกรณ์นี้ไม่รองรับการจับพิกัด GPS";
+          updateSubmitState();
+          return;
+        }
+        badge.className = "pill wait";
+        badge.textContent = "⏳ กำลังจับสัญญาณ GPS จริง...";
+        navigator.geolocation.getCurrentPosition(
+          (pos) => {
+            const lat = pos.coords.latitude;
+            const lng = pos.coords.longitude;
+            const acc = pos.coords.accuracy || 9999;
+            state.gps = { lat, lng, accuracy: acc, ts: new Date().toISOString() };
+            const accRound = Math.round(acc);
+            if (acc <= state.maxAccuracyM) {
+              badge.className = "pill ok";
+              badge.textContent = "✅ ล็อก GPS แล้ว (±" + accRound + " ม.)";
+              showBanner("", "info");
+            } else {
+              badge.className = "pill bad";
+              badge.textContent = "⚠️ GPS ไม่แม่นยำพอ (±" + accRound + " ม. > " + state.maxAccuracyM + " ม.)";
+              showBanner("สัญญาณ GPS คลาดเคลื่อนเกิน " + state.maxAccuracyM + " ม. กรุณาเปิด GPS แบบแม่นยำสูง (High Accuracy) และออกไปยังที่โล่งแล้วกด 'จับพิกัดใหม่'", "warn");
+            }
+            const embedUrl = "https://maps.google.com/maps?q=" + lat.toFixed(6) + "," + lng.toFixed(6) + "&z=16&output=embed";
+            const extUrl = "https://www.google.com/maps?q=" + lat.toFixed(6) + "," + lng.toFixed(6);
+            $("mapFrame").src = embedUrl;
+            $("mapFrame").hidden = false;
+            $("mapShield").hidden = false;
+            ph.hidden = true;
+            $("coordsText").textContent = "พิกัด: " + lat.toFixed(6) + ", " + lng.toFixed(6) + " (±" + accRound + " ม.)";
+            $("openMapLink").href = extUrl;
+            $("openMapLink").hidden = false;
+            updateSubmitState();
+          },
+          (err) => {
+            state.gps = null;
+            badge.className = "pill bad";
+            let msg = "ไม่สามารถจับพิกัด GPS ได้ กรุณาอนุญาตการเข้าถึงตำแหน่ง (Location) แล้วกดจับพิกัดใหม่";
+            if (err && err.code === 1) msg = "กรุณากดอนุญาตสิทธิ์ตำแหน่ง (Location Permission) บนมือถือเพื่อเช็คอิน";
+            else if (err && err.code === 3) msg = "จับสัญญาณ GPS ช้าเกินกำหนด กรุณาออกไปยังที่โล่งแล้วลองใหม่";
+            badge.textContent = "❌ จับ GPS ไม่สำเร็จ";
+            ph.hidden = false;
+            ph.textContent = msg;
+            showBanner(msg, "error");
+            updateSubmitState();
+          },
+          { enableHighAccuracy: true, maximumAge: 0, timeout: 20000 }
+        );
+      }
+
+      async function compressAndWatermark(file) {
+        return new Promise((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onerror = () => reject(new Error("อ่านไฟล์รูปไม่สำเร็จ"));
+          reader.onload = () => {
+            const img = new Image();
+            img.onerror = () => reject(new Error("ไฟล์รูปภาพไม่ถูกต้อง"));
+            img.onload = () => {
+              const maxDim = 1600;
+              let w = img.naturalWidth || img.width;
+              let h = img.naturalHeight || img.height;
+              if (w > maxDim || h > maxDim) {
+                if (w >= h) { h = Math.round(h * maxDim / w); w = maxDim; }
+                else { w = Math.round(w * maxDim / h); h = maxDim; }
+              }
+              const canvas = document.createElement("canvas");
+              canvas.width = w;
+              canvas.height = h;
+              const ctx = canvas.getContext("2d");
+              ctx.drawImage(img, 0, 0, w, h);
+
+              // Burn semi-transparent watermark bar with timestamp, GPS, user
+              const nowStr = new Date().toLocaleString("th-TH", { timeZone: "Asia/Bangkok", hour12: false });
+              const gpsStr = state.gps
+                ? (state.gps.lat.toFixed(6) + ", " + state.gps.lng.toFixed(6) + " (±" + Math.round(state.gps.accuracy) + "m)")
+                : "GPS pending";
+              const userStr = state.user ? (state.user.fullName || state.user.username) : "";
+              const line1 = nowStr + " · " + userStr;
+              const line2 = "GPS: " + gpsStr;
+
+              const fontSize = Math.max(14, Math.round(w * 0.022));
+              const pad = Math.round(fontSize * 0.6);
+              const barH = fontSize * 2 + pad * 2.4;
+              ctx.fillStyle = "rgba(0, 0, 0, 0.58)";
+              ctx.fillRect(0, h - barH, w, barH);
+              ctx.fillStyle = "#ffffff";
+              ctx.font = "bold " + fontSize + "px sans-serif";
+              ctx.fillText(line1, pad, h - barH + pad + fontSize);
+              ctx.font = Math.round(fontSize * 0.9) + "px sans-serif";
+              ctx.fillText(line2, pad, h - pad);
+
+              resolve(canvas.toDataURL("image/jpeg", 0.82));
+            };
+            img.src = reader.result;
+          };
+          reader.readAsDataURL(file);
+        });
+      }
+
+      async function submitCheckin() {
+        if (state.submitting) return;
+        state.submitting = true;
+        updateSubmitState();
+        showBanner("กำลังอัปโหลดรูปและบันทึกพิกัด GPS...", "info");
+        try {
+          const resp = await fetch("/api/attendance/checkin", {
+            method: "POST",
+            headers: authHeaders(),
+            credentials: "same-origin",
+            body: JSON.stringify({
+              token: state.checkinToken,
+              checkin_type: state.checkinType,
+              lat: state.gps.lat,
+              lng: state.gps.lng,
+              accuracy_m: state.gps.accuracy,
+              photos: state.photos,
+              client_ts: new Date().toISOString(),
+              customer_name: $("customerInput").value.trim() || null,
+              note: $("noteInput").value.trim() || null,
+            }),
+          });
+          const data = await resp.json().catch(() => ({}));
+          if (!resp.ok || !data.ok) {
+            throw new Error(data.detail || "บันทึกเช็คอินไม่สำเร็จ");
+          }
+          const rec = data.record;
+          state.checkinToken = data.nextCheckinToken || "";
+          state.photos = [];
+          renderPhotos();
+          $("customerInput").value = "";
+          $("noteInput").value = "";
+          showBanner("", "info");
+
+          $("successTitle").textContent = "✅ บันทึก" + (rec.checkin_type_label || "เช็คอิน") + "สำเร็จ (" + rec.att_id + ")";
+          $("successDetail").innerHTML =
+            "<div><strong>พื้นที่:</strong> " + (rec.area_label || "-") + " · " + (rec.province || "-") + "</div>"
+            + "<div><strong>ที่อยู่:</strong> " + (rec.address || "-") + "</div>"
+            + "<div><strong>เวลา (เซิร์ฟเวอร์):</strong> " + (rec.server_ts || "").replace("T", " ").slice(0, 19) + "</div>"
+            + (rec.flags && rec.flags.length ? "<div style=\"color:#b91c1c;margin-top:4px\">⚠️ แจ้งตรวจสอบ: " + rec.flags.join(", ") + "</div>" : "");
+          $("successMapLink").href = rec.maps_url || "#";
+          $("successCard").hidden = false;
+          $("mainForm").hidden = true;
+          // Refresh today's list
+          await refreshMe(false);
+        } catch (err) {
+          showBanner(err.message || "เกิดข้อผิดพลาดในการบันทึก", "error");
+        } finally {
+          state.submitting = false;
+          updateSubmitState();
+        }
+      }
+
+      async function refreshMe(openForm) {
+        const resp = await fetch("/api/attendance/me", {
+          headers: state.idToken ? { Authorization: "Bearer " + state.idToken } : {},
+          credentials: "same-origin",
+        });
+        if (resp.status === 401) {
+          $("userLabel").textContent = "ยังไม่ได้เข้าสู่ระบบ";
+          $("authGate").hidden = false;
+          $("mainForm").hidden = true;
+          return false;
+        }
+        const data = await resp.json();
+        state.user = data.user;
+        state.checkinToken = data.checkinToken || "";
+        state.maxAccuracyM = data.maxAccuracyM || 200;
+        $("userLabel").textContent = (data.user.fullName || data.user.username) + " (" + data.user.roleLabel + ")";
+        renderToday(data.todayRecords || []);
+        if (!data.canCheckin) {
+          showBanner("⛔ บัญชีของคุณไม่มีสิทธิ์ลงเวลา / เช็คอิน (ผู้ดูแลระบบปิดสิทธิ์ไว้)", "error");
+          $("mainForm").hidden = true;
+          return false;
+        }
+        if (openForm) {
+          $("authGate").hidden = true;
+          $("mainForm").hidden = false;
+        }
+        updateSubmitState();
+        return true;
+      }
+
+      async function init() {
+        const params = new URLSearchParams(window.location.search);
+        const qType = params.get("type");
+        if (qType) selectType(qType);
+
+        document.querySelectorAll(".type-btn").forEach((el) => {
+          el.addEventListener("click", () => selectType(el.dataset.type));
+        });
+        $("retryGpsBtn").addEventListener("click", requestGps);
+        $("refreshGpsTopBtn").addEventListener("click", requestGps);
+        $("takePhotoBtn").addEventListener("click", () => $("photoInput").click());
+        $("photoInput").addEventListener("change", async (e) => {
+          const files = Array.from(e.target.files || []);
+          e.target.value = "";
+          for (const f of files) {
+            if (state.photos.length >= 3) break;
+            try {
+              const dataUrl = await compressAndWatermark(f);
+              state.photos.push(dataUrl);
+            } catch (err) {
+              showBanner(err.message || "ไม่สามารถประมวลผลรูปภาพได้", "error");
+            }
+          }
+          renderPhotos();
+          updateSubmitState();
+        });
+        $("submitBtn").addEventListener("click", submitCheckin);
+        $("newCheckinBtn").addEventListener("click", () => {
+          $("successCard").hidden = true;
+          $("mainForm").hidden = false;
+          requestGps();
+          updateSubmitState();
+        });
+
+        // Init LIFF if available
+        if (LIFF_ID && typeof liff !== "undefined") {
+          try {
+            await liff.init({ liffId: LIFF_ID });
+            if (liff.isLoggedIn()) {
+              state.idToken = liff.getIDToken();
+            } else if (liff.isInClient()) {
+              liff.login({ redirectUri: window.location.href });
+              return;
+            }
+          } catch (e) {
+            console.warn("LIFF init fallback:", e);
+          }
+        }
+
+        const ok = await refreshMe(true);
+        if (ok) requestGps();
+      }
+
+      init();
+    })();
+  </script>
+</body>
+</html>

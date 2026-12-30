@@ -74,6 +74,7 @@ FEATURES: list[dict[str, Any]] = [
     _f("ar.manage", "สร้างลูกค้า / ใบแจ้งหนี้ / รับชำระ", "ลูกหนี้", (A,)),
     _f("quote.use", "ใบเสนอราคา (ดู / สร้าง / แก้ไข)", "ใบเสนอราคา", (A, S)),
     _f("promptpay.use", "สร้าง QR พร้อมเพย์", "ใบเสนอราคา", (A, S)),
+    _f("attendance.checkin", "ลงเวลา / เช็คอิน GPS นอกสถานที่", "ลงเวลาทำงาน", (A, W, S), hint="เช็คอินเข้า-ออกงานและหน้างานพร้อม GPS + รูปถ่าย"),
     _f("admin.approvals", "ศูนย์อนุมัติ (รออนุมัติ)", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("stocktake.approve", "อนุมัติรอบนับสต็อก", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("expenses.approve", "อนุมัติ / จ่ายคืนค่าใช้จ่าย", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
@@ -83,6 +84,7 @@ FEATURES: list[dict[str, Any]] = [
     _f("admin.logo", "เปลี่ยนโลโก้ใบเสนอราคา", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("admin.warehouses", "จัดการคลังสินค้า", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("admin.audit", "บันทึกการใช้งาน / สำรองข้อมูล", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
+    _f("attendance.view_all", "ดูรายงานลงเวลาพนักงานทั้งหมด", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
 ]
 FEATURE_BY_KEY = {f["key"]: f for f in FEATURES}
 LEGACY_FEATURES = {f["legacy"]: f["key"] for f in FEATURES if f["legacy"]}

@@ -1,0 +1,400 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>รายงานลงเวลา / เช็คอิน GPS — Stock Bot</title>
+  <style>
+    :root {
+      --bg: #f4f6f8; --card: #fff; --text: #1f2937; --muted: #6b7280; --border: #e5e7eb;
+      --green: #06c755; --green-dark: #05a847; --red: #dc2626; --amber: #d97706; --blue: #0284c7; --teal: #0f766e;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", "Segoe UI", sans-serif;
+           background: var(--bg); color: var(--text); line-height: 1.5; }
+    .topbar { background: #fff; border-bottom: 1px solid var(--border); position: sticky; top: 0; z-index: 10; }
+    .topbar-inner { max-width: 1280px; margin: 0 auto; padding: 12px 16px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+    .topbar h1 { font-size: 18px; margin: 0; flex: 1 1 auto; }
+    .adminnav { background: #fff; border-bottom: 1px solid var(--border); }
+    .adminnav-inner { max-width: 1280px; margin: 0 auto; padding: 0 8px; display: flex; gap: 4px; overflow-x: auto; -webkit-overflow-scrolling: touch; }
+    .adminnav a { display: inline-block; padding: 11px 12px; font-size: 14px; font-weight: 700; color: var(--muted);
+                  text-decoration: none; border-bottom: 3px solid transparent; white-space: nowrap; }
+    .adminnav a.active { color: var(--green-dark); border-bottom-color: var(--green); }
+    .page { max-width: 1280px; margin: 0 auto; padding: 16px; }
+    .card-center { max-width: 420px; margin: 48px auto; background: #fff; border: 1px solid var(--border);
+                   border-radius: var(--radius); padding: 24px; box-shadow: 0 4px 16px rgba(0,0,0,.04); }
+    .panel { background: #fff; border: 1px solid var(--border); border-radius: var(--radius); padding: 16px; margin-bottom: 16px; }
+    .banner { padding: 10px 14px; border-radius: 8px; margin-bottom: 12px; font-size: 14px; background: #fee2e2; color: #991b1b; border: 1px solid #fecaca; }
+    .banner.ok { background: #dcfce7; color: #166534; border-color: #bbf7d0; }
+    .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 8px 14px; border-radius: 8px;
+           border: 1px solid var(--border); background: #fff; color: var(--text); font-size: 14px; font-weight: 600; cursor: pointer; text-decoration: none; }
+    .btn:hover { background: #f9fafb; }
+    .btn.primary { background: var(--green); border-color: var(--green); color: #fff; }
+    .btn.danger { background: var(--red); border-color: var(--red); color: #fff; }
+    .btn.sm { padding: 5px 10px; font-size: 12px; }
+    label { display: block; font-size: 13px; font-weight: 600; margin: 8px 0 4px; color: var(--text); }
+    input, select { width: 100%; padding: 8px 10px; border: 1px solid var(--border); border-radius: 8px; font-size: 14px; font-family: inherit; }
+    .kpis { display: grid; grid-template-columns: repeat(4, 1fr); gap: 12px; margin-bottom: 16px; }
+    .kpi { background: #fff; border: 1px solid var(--border); border-radius: var(--radius); padding: 14px; }
+    .kpi .lbl { font-size: 12px; color: var(--muted); font-weight: 600; }
+    .kpi .val { font-size: 22px; font-weight: 800; margin-top: 4px; }
+    .kpi.teal .val { color: var(--teal); }
+    .kpi.blue .val { color: var(--blue); }
+    .kpi.red .val { color: var(--red); }
+    .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; align-items: end; }
+    .quick-ranges { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 10px; }
+    .quick-ranges .btn.active { background: #dcfce7; border-color: var(--green); color: var(--green-dark); }
+    .tabs { display: flex; gap: 6px; flex-wrap: wrap; margin-bottom: 12px; border-bottom: 1px solid var(--border); padding-bottom: 8px; }
+    .tab { padding: 7px 14px; border-radius: 8px; border: 1px solid var(--border); background: #fff; font-size: 13px; font-weight: 700; cursor: pointer; color: var(--muted); }
+    .tab.active { background: var(--teal); border-color: var(--teal); color: #fff; }
+    .table-wrap { overflow-x: auto; }
+    table { width: 100%; border-collapse: collapse; font-size: 13px; }
+    th, td { text-align: left; padding: 9px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { background: #f9fafb; font-weight: 700; color: var(--muted); white-space: nowrap; }
+    .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; white-space: nowrap; }
+    .b-in { background: #dcfce7; color: #166534; }
+    .b-visit { background: #e0f2fe; color: #075985; }
+    .b-out { background: #fee2e2; color: #991b1b; }
+    .b-bkk { background: #f0fdfa; color: #0f766e; border: 1px solid #99f6e4; }
+    .b-upc { background: #fef3c7; color: #92400e; border: 1px solid #fde68a; }
+    .b-flag { background: #fee2e2; color: #991b1b; }
+    .b-void { background: #f3f4f6; color: #6b7280; text-decoration: line-through; }
+    .thumbs { display: flex; gap: 4px; flex-wrap: wrap; }
+    .thumbs img { width: 48px; height: 48px; object-fit: cover; border-radius: 6px; border: 1px solid var(--border); cursor: pointer; }
+    .check-inline { display: inline-flex; align-items: center; gap: 6px; font-size: 13px; color: var(--muted); margin-top: 8px; cursor: pointer; }
+    .check-inline input { width: auto; }
+    .muted { color: var(--muted); font-size: 12px; }
+    .lightbox { position: fixed; inset: 0; background: rgba(0,0,0,.82); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 60; cursor: pointer; }
+    .lightbox[hidden] { display: none; }
+    .lightbox img { max-width: 95vw; max-height: 90vh; border-radius: 10px; }
+    @media (max-width: 820px) { .kpis { grid-template-columns: repeat(2, 1fr); } }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="card-center" hidden>
+    <h1 style="margin-top:0;font-size:20px">🕘 รายงานลงเวลา / เช็คอิน GPS</h1>
+    <p class="muted">เข้าสู่ระบบผู้ดูแลระบบ (admin) เพื่อดูรายงานลงเวลาพนักงานทั้งหมด</p>
+    <div id="loginError" class="banner" role="alert" hidden></div>
+    <form id="loginForm" novalidate>
+      <label for="loginUsername">ชื่อผู้ใช้</label>
+      <input id="loginUsername" type="text" autocomplete="username" autocapitalize="none" required />
+      <label for="loginPassword">รหัสผ่าน</label>
+      <input id="loginPassword" type="password" autocomplete="current-password" required />
+      <div style="margin-top:14px">
+        <button type="submit" class="btn primary" style="width:100%">เข้าสู่ระบบ</button>
+      </div>
+    </form>
+  </section>
+
+  <div id="appView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🕘 รายงานลงเวลา &amp; เช็คอิน GPS พนักงานขาย</h1>
+        <a href="/liff/attendance" class="btn sm" target="_blank" rel="noopener">📍 หน้าเช็คอิน</a>
+        <button type="button" class="btn sm" id="exportCsvBtn">📥 CSV</button>
+        <button type="button" class="btn sm" id="exportXlsxBtn">📊 XLSX</button>
+        <button type="button" class="btn sm" id="refreshBtn">🔄 รีเฟรช</button>
+        <button type="button" class="btn sm" id="logoutBtn">ออกจากระบบ</button>
+      </div>
+    </header>
+    <nav class="adminnav">
+      <div class="adminnav-inner">
+        <a href="/admin/stock">📦 สต็อก</a>
+        <a href="/admin/products">🏷️ สินค้า</a>
+        <a href="/admin/users">👥 ผู้ใช้</a>
+        <a href="/admin/attendance" class="active">🕘 ลงเวลา</a>
+        <a href="/admin/logistics">🚚 จัดส่ง</a>
+        <a href="/admin/ocr">🧾 เอกสาร/บัญชี</a>
+        <a href="/admin/expenses">💳 เบิกค่าใช้จ่าย</a>
+        <a href="/admin/rma">♻️ รับคืน</a>
+        <a href="/admin/stocktake">📋 นับสต็อก</a>
+        <a href="/admin/po">🛒 สั่งซื้อ</a>
+        <a href="/admin/ar">💰 ลูกหนี้</a>
+        <a href="/admin/quote">📄 ใบเสนอราคา</a>
+        <a href="/admin/audit">📜 ประวัติ</a>
+        <a href="/admin/guide">📖 คู่มือ</a>
+      </div>
+    </nav>
+
+    <main class="page">
+      <div id="pageBanner" class="banner" hidden></div>
+
+      <section class="kpis">
+        <div class="kpi teal"><div class="lbl">เช็คอินทั้งหมด</div><div class="val" id="kpiTotal">0</div></div>
+        <div class="kpi"><div class="lbl">กรุงเทพฯ/ปริมณฑล</div><div class="val" id="kpiBkk">0</div></div>
+        <div class="kpi blue"><div class="lbl">ต่างจังหวัด</div><div class="val" id="kpiUpc">0</div></div>
+        <div class="kpi red"><div class="lbl">⚠️ รายการต้องสงสัย</div><div class="val" id="kpiFlag">0</div></div>
+      </section>
+
+      <section class="panel">
+        <div class="quick-ranges" id="quickRanges">
+          <button type="button" class="btn sm active" data-range="today">📅 วันนี้</button>
+          <button type="button" class="btn sm" data-range="7d">🗓️ 7 วันล่าสุด</button>
+          <button type="button" class="btn sm" data-range="month">📆 เดือนนี้</button>
+          <button type="button" class="btn sm" data-range="all">🌐 ทั้งหมด</button>
+        </div>
+        <div class="filters">
+          <div><label for="fDateFrom">ตั้งแต่วันที่</label><input id="fDateFrom" type="date" /></div>
+          <div><label for="fDateTo">ถึงวันที่</label><input id="fDateTo" type="date" /></div>
+          <div><label for="fUser">พนักงาน</label><select id="fUser"><option value="">ทั้งหมด</option></select></div>
+          <div>
+            <label for="fArea">พื้นที่ทำงาน</label>
+            <select id="fArea">
+              <option value="">ทั้งหมด</option>
+              <option value="bkk_metro">กรุงเทพฯ/ปริมณฑล</option>
+              <option value="upcountry">ต่างจังหวัด</option>
+            </select>
+          </div>
+          <div>
+            <label for="fType">ประเภท</label>
+            <select id="fType">
+              <option value="">ทั้งหมด</option>
+              <option value="clock_in">เข้างาน</option>
+              <option value="visit">เช็คอินลูกค้า/หน้างาน</option>
+              <option value="clock_out">ออกงาน</option>
+            </select>
+          </div>
+          <div><button type="button" class="btn primary" id="applyFilterBtn" style="width:100%">🔍 ค้นหา</button></div>
+        </div>
+        <div style="display:flex;gap:16px;flex-wrap:wrap">
+          <label class="check-inline"><input type="checkbox" id="fFlaggedOnly" /> แสดงเฉพาะรายการต้องสงสัย</label>
+          <label class="check-inline"><input type="checkbox" id="fIncludeVoided" /> รวมรายการที่ยกเลิกแล้ว</label>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="tabs">
+          <button type="button" class="tab active" data-tab="daily">📊 สรุปรายวัน (เข้า-ออก / ชั่วโมงทำงาน)</button>
+          <button type="button" class="tab" data-tab="records">📍 รายการเช็คอินทั้งหมด</button>
+        </div>
+
+        <div id="tabDaily" class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>วันที่</th><th>พนักงาน</th><th>เข้างานแรก</th><th>ออกงานล่าสุด</th>
+                <th>ชั่วโมงทำงาน</th><th>เยี่ยมลูกค้า</th><th>พื้นที่ทำงาน</th><th>ธงตรวจสอบ</th>
+              </tr>
+            </thead>
+            <tbody id="dailyBody"></tbody>
+          </table>
+        </div>
+
+        <div id="tabRecords" class="table-wrap" hidden>
+          <table>
+            <thead>
+              <tr>
+                <th>รหัส / เวลา</th><th>พนักงาน</th><th>ประเภท</th><th>พื้นที่ / จังหวัด / ที่อยู่</th>
+                <th>พิกัด GPS</th><th>รูปถ่าย</th><th>ลูกค้า / หมายเหตุ</th><th>ธง / จัดการ</th>
+              </tr>
+            </thead>
+            <tbody id="recordsBody"></tbody>
+          </table>
+        </div>
+      </section>
+    </main>
+  </div>
+
+  <div id="lightbox" class="lightbox" hidden><img id="lightboxImg" src="" alt="รูปเช็คอิน" /></div>
+
+  <script>
+    (function () {
+      const $ = (id) => document.getElementById(id);
+      let usersLoaded = false;
+
+      function todayBkk() {
+        const d = new Date(Date.now() + 7 * 3600 * 1000);
+        return d.toISOString().slice(0, 10);
+      }
+
+      function shiftDays(iso, delta) {
+        const d = new Date(iso + "T00:00:00Z");
+        d.setUTCDate(d.getUTCDate() + delta);
+        return d.toISOString().slice(0, 10);
+      }
+
+      function setRange(r) {
+        const t = todayBkk();
+        document.querySelectorAll("#quickRanges .btn").forEach((b) => b.classList.toggle("active", b.dataset.range === r));
+        if (r === "today") { $("fDateFrom").value = t; $("fDateTo").value = t; }
+        else if (r === "7d") { $("fDateFrom").value = shiftDays(t, -6); $("fDateTo").value = t; }
+        else if (r === "month") { $("fDateFrom").value = t.slice(0, 8) + "01"; $("fDateTo").value = t; }
+        else { $("fDateFrom").value = ""; $("fDateTo").value = ""; }
+      }
+
+      function buildParams() {
+        const p = new URLSearchParams();
+        if ($("fDateFrom").value) p.set("date_from", $("fDateFrom").value);
+        if ($("fDateTo").value) p.set("date_to", $("fDateTo").value);
+        if ($("fUser").value) p.set("user_id", $("fUser").value);
+        if ($("fArea").value) p.set("area", $("fArea").value);
+        if ($("fType").value) p.set("checkin_type", $("fType").value);
+        if ($("fFlaggedOnly").checked) p.set("flagged_only", "true");
+        if ($("fIncludeVoided").checked) p.set("include_voided", "true");
+        return p;
+      }
+
+      function esc(s) {
+        return String(s || "").replace(/[&<>"']/g, (c) => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+      }
+
+      function showBanner(msg, ok) {
+        const b = $("pageBanner");
+        if (!msg) { b.hidden = true; return; }
+        b.textContent = msg;
+        b.className = "banner" + (ok ? " ok" : "");
+        b.hidden = false;
+      }
+
+      async function loadData() {
+        const resp = await fetch("/api/admin/attendance?" + buildParams().toString(), { credentials: "same-origin" });
+        if (resp.status === 401 || resp.status === 403) {
+          $("loginView").hidden = false;
+          $("appView").hidden = true;
+          return;
+        }
+        const data = await resp.json();
+        $("loginView").hidden = true;
+        $("appView").hidden = false;
+
+        if (!usersLoaded && data.users) {
+          const sel = $("fUser");
+          data.users.forEach((u) => {
+            const opt = document.createElement("option");
+            opt.value = u.id;
+            opt.textContent = (u.fullName || u.username) + " (" + u.username + ")";
+            sel.appendChild(opt);
+          });
+          usersLoaded = true;
+        }
+
+        const st = data.stats || {};
+        $("kpiTotal").textContent = st.total || 0;
+        $("kpiBkk").textContent = st.bkkMetro || 0;
+        $("kpiUpc").textContent = st.upcountry || 0;
+        $("kpiFlag").textContent = st.flagged || 0;
+
+        // Render daily summary
+        const db = $("dailyBody");
+        db.innerHTML = "";
+        if (!data.dailySummary || !data.dailySummary.length) {
+          db.innerHTML = '<tr><td colspan="8" class="muted" style="text-align:center;padding:20px">ไม่พบข้อมูลลงเวลาในช่วงที่เลือก</td></tr>';
+        } else {
+          data.dailySummary.forEach((d) => {
+            const tr = document.createElement("tr");
+            tr.innerHTML =
+              "<td>" + esc(d.date_bkk) + "</td>"
+              + "<td><strong>" + esc(d.full_name) + "</strong><div class=\"muted\">" + esc(d.username) + "</div></td>"
+              + "<td>" + esc(d.first_in_hhmm) + "</td>"
+              + "<td>" + esc(d.last_out_hhmm) + "</td>"
+              + "<td><strong>" + esc(d.hours_label) + "</strong></td>"
+              + "<td>" + (d.visit_count || 0) + "</td>"
+              + "<td>" + esc(d.area_summary) + "</td>"
+              + "<td>" + (d.flag_count ? '<span class="badge b-flag">⚠️ ' + d.flag_count + "</span>" : '<span class="muted">-</span>') + "</td>";
+            db.appendChild(tr);
+          });
+        }
+
+        // Render records
+        const rb = $("recordsBody");
+        rb.innerHTML = "";
+        if (!data.records || !data.records.length) {
+          rb.innerHTML = '<tr><td colspan="8" class="muted" style="text-align:center;padding:20px">ไม่พบรายการเช็คอิน</td></tr>';
+        } else {
+          data.records.forEach((r) => {
+            const tr = document.createElement("tr");
+            if (r.voided) tr.style.opacity = "0.6";
+            const tCls = r.checkin_type === "clock_in" ? "b-in" : (r.checkin_type === "clock_out" ? "b-out" : "b-visit");
+            const aCls = r.area === "bkk_metro" ? "b-bkk" : "b-upc";
+            const photosHtml = (r.photos || []).map((p) =>
+              '<img src="' + esc(p.url) + '" alt="รูปเช็คอิน" data-full="' + esc(p.url) + '" />'
+            ).join("");
+            const flagsHtml = (r.flag_details || []).map((fd) =>
+              '<div class="badge b-flag" style="white-space:normal;margin-bottom:3px">⚠️ ' + esc(fd) + "</div>"
+            ).join("");
+            const voidHtml = r.voided
+              ? '<div class="badge b-void">ยกเลิกแล้ว</div><div class="muted">เหตุผล: ' + esc(r.void_info && r.void_info.reason) + "</div>"
+              : '<button type="button" class="btn sm" data-void="' + esc(r.att_id) + '">🚫 ยกเลิก</button>';
+            tr.innerHTML =
+              "<td><strong>" + esc(r.att_id) + '</strong><div class="muted">' + esc((r.server_ts || "").replace("T", " ").slice(0, 19)) + "</div></td>"
+              + "<td><strong>" + esc(r.full_name) + '</strong><div class="muted">' + esc(r.username) + "</div></td>"
+              + '<td><span class="badge ' + tCls + '">' + esc(r.checkin_type_label) + "</span></td>"
+              + '<td><span class="badge ' + aCls + '">' + esc(r.area_label) + "</span> <strong>" + esc(r.province) + '</strong><div class="muted">' + esc(r.address) + "</div></td>"
+              + '<td><div>' + r.lat + ", " + r.lng + '</div><div class="muted">±' + r.accuracy_m + ' ม.</div><a href="' + esc(r.maps_url) + '" target="_blank" rel="noopener" class="btn sm" style="margin-top:4px">🗺️ แผนที่</a></td>'
+              + '<td><div class="thumbs">' + photosHtml + "</div></td>"
+              + "<td>" + (r.customer_name ? "<strong>" + esc(r.customer_name) + "</strong>" : "") + '<div class="muted">' + esc(r.note || "") + "</div></td>"
+              + "<td>" + flagsHtml + '<div style="margin-top:4px">' + voidHtml + "</div></td>";
+            rb.appendChild(tr);
+          });
+
+          rb.querySelectorAll("img[data-full]").forEach((img) => {
+            img.addEventListener("click", () => {
+              $("lightboxImg").src = img.dataset.full;
+              $("lightbox").hidden = false;
+            });
+          });
+          rb.querySelectorAll("button[data-void]").forEach((btn) => {
+            btn.addEventListener("click", async () => {
+              const reason = window.prompt("ระบุเหตุผลในการยกเลิกรายการ " + btn.dataset.void + " (ข้อมูลเดิมจะยังคงเก็บไว้ในประวัติ):");
+              if (!reason || !reason.trim()) return;
+              const vr = await fetch("/api/admin/attendance/" + encodeURIComponent(btn.dataset.void) + "/void", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                credentials: "same-origin",
+                body: JSON.stringify({ reason: reason.trim() }),
+              });
+              const vd = await vr.json().catch(() => ({}));
+              if (!vr.ok) { showBanner(vd.detail || "ยกเลิกไม่สำเร็จ", false); return; }
+              showBanner("ยกเลิกรายการ " + btn.dataset.void + " เรียบร้อยแล้ว", true);
+              loadData();
+            });
+          });
+        }
+      }
+
+      $("lightbox").addEventListener("click", () => { $("lightbox").hidden = true; });
+      document.querySelectorAll("#quickRanges .btn").forEach((b) => {
+        b.addEventListener("click", () => { setRange(b.dataset.range); loadData(); });
+      });
+      document.querySelectorAll(".tab").forEach((t) => {
+        t.addEventListener("click", () => {
+          document.querySelectorAll(".tab").forEach((x) => x.classList.toggle("active", x === t));
+          $("tabDaily").hidden = t.dataset.tab !== "daily";
+          $("tabRecords").hidden = t.dataset.tab !== "records";
+        });
+      });
+      $("applyFilterBtn").addEventListener("click", loadData);
+      $("refreshBtn").addEventListener("click", loadData);
+      $("exportCsvBtn").addEventListener("click", () => {
+        const p = buildParams(); p.set("format", "csv");
+        window.location.href = "/api/admin/export/attendance?" + p.toString();
+      });
+      $("exportXlsxBtn").addEventListener("click", () => {
+        const p = buildParams(); p.set("format", "xlsx");
+        window.location.href = "/api/admin/export/attendance?" + p.toString();
+      });
+      $("logoutBtn").addEventListener("click", async () => {
+        await fetch("/api/admin/logout", { method: "POST", credentials: "same-origin" });
+        window.location.reload();
+      });
+      $("loginForm").addEventListener("submit", async (e) => {
+        e.preventDefault();
+        $("loginError").hidden = true;
+        const r = await fetch("/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          credentials: "same-origin",
+          body: JSON.stringify({ username: $("loginUsername").value.trim(), password: $("loginPassword").value }),
+        });
+        const d = await r.json().catch(() => ({}));
+        if (!r.ok) { $("loginError").textContent = d.detail || "เข้าสู่ระบบไม่สำเร็จ"; $("loginError").hidden = false; return; }
+        loadData();
+      });
+
+      setRange("today");
+      loadData();
+    })();
+  </script>
+</body>
+</html>
