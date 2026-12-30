@@ -324,7 +324,10 @@ async def deduct_stock(
                 if not u:
                     return _fail("ไม่พบบัญชีผู้ใช้หรือบัญชีถูกระงับ")
                 role = u["role"]
-                if role not in ("admin", "warehouse", "sales"):
+                from app import permissions as _perm
+
+                await _perm.ensure_loaded(conn=conn)
+                if not _perm.can({"id": int(user_id), "role": role, "is_active": True}, "stock.deduct"):
                     return _fail("บัญชีนี้ไม่มีสิทธิ์ตัดสต็อก")
 
                 cur = await conn.execute(
@@ -351,7 +354,8 @@ async def deduct_stock(
                         (user_id, warehouse_id),
                     )
                     perm = await cur.fetchone()
-                    if not perm or not perm["can_deduct"]:
+                    extra = role not in ("admin", "warehouse", "sales")
+                    if not perm or not (extra or perm["can_deduct"]):
                         return _fail(f"คุณไม่มีสิทธิ์ตัดสต็อกคลัง {warehouse_code}")
 
                 cur = await conn.execute(
@@ -726,10 +730,14 @@ async def _resolve_stock_target(
     if not u:
         return _stock_fail("ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"), None
     role = u["role"]
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded(conn=conn)
+    _pu = {"id": int(user_id), "role": role, "is_active": True}
     if movement_type == "ADJUST":
-        if role != "admin":
+        if not _perm.can(_pu, "stock.adjust"):
             return _stock_fail("การปรับยอดทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"), None
-    elif role not in ("admin", "warehouse"):
+    elif not _perm.can(_pu, "stock.receive"):
         return _stock_fail("บัญชีนี้ไม่มีสิทธิ์รับเข้าสต็อก"), None
 
     cur = await conn.execute(
@@ -747,13 +755,19 @@ async def _resolve_stock_target(
     if not wh:
         return _stock_fail(f"ไม่พบรหัสคลัง {warehouse_code}"), None
 
+    if movement_type == "ADJUST" and role != "admin":
+        cur = await conn.execute(
+            "SELECT 1 FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s", (user_id, wh["id"]))
+        if not await cur.fetchone():
+            return _stock_fail(f"คุณไม่มีสิทธิ์ปรับยอดใน{wh['name']} ({wh['code']})"), None
     if movement_type == "IN" and role != "admin":
         cur = await conn.execute(
             "SELECT can_receive FROM user_warehouses WHERE user_id = %s AND warehouse_id = %s",
             (user_id, wh["id"]),
         )
         perm = await cur.fetchone()
-        if not perm or not perm["can_receive"]:
+        extra = role not in ("admin", "warehouse")
+        if not perm or not (extra or perm["can_receive"]):
             return _stock_fail(f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{wh['name']} ({wh['code']})"), None
     return None, {"product": product, "warehouse": wh}
 
@@ -1744,6 +1758,13 @@ async def get_product_permissions(user_id: int, role: str | None) -> dict[str, b
     """Live effective product permissions for a user (admin always full)."""
     import json
 
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded()
+    _u = {"id": int(user_id), "role": role, "is_active": True}
+    return {"can_edit_products": _perm.can(_u, "products.edit"),
+            "can_delete_products": _perm.can(_u, "products.delete")}
+
     if role == "admin":
         return {"can_edit_products": True, "can_delete_products": True}
     row = await fetch_one(
@@ -2076,7 +2097,10 @@ async def _transfer_permission(conn: Any, user_id: int, src_id: int, dst_id: int
     u = await cur.fetchone()
     if not u:
         return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
-    if u["role"] not in TRANSFER_ROLES:
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded(conn=conn)
+    if not _perm.can({"id": int(user_id), "role": u["role"], "is_active": True}, "stock.transfer"):
         return "บัญชีนี้ไม่มีสิทธิ์โอนย้ายสินค้าระหว่างคลัง (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
     if u["role"] != "admin":
         cur = await conn.execute(
@@ -2531,6 +2555,7 @@ AUDIT_LOG_TYPES = (
     "user_perm_cost", "supplier_event", "po_event", "product_cost_event",  # UO-22
     "customer_event", "ar_invoice_event", "ar_payment_event", "bulk_import_event", "backup_export_event",  # UO-23
     "quote_event", "quote_profile",  # UO-24
+    "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
 )
 
 
@@ -2702,9 +2727,12 @@ async def _reserve_permission(conn: Any, user_id: int, warehouse_id: int, wh_lab
     if not u:
         return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
     role = u["role"]
-    if role not in RESERVE_ROLES:
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded(conn=conn)
+    if not _perm.can({"id": int(user_id), "role": role, "is_active": True}, "stock.reserve"):
         return RESERVE_FORBIDDEN_MSG
-    if role in ("warehouse", "sales"):
+    if role != "admin":
         cur = await conn.execute(
             "SELECT can_deduct, can_receive, can_transfer FROM user_warehouses "
             "WHERE user_id = %s AND warehouse_id = %s", (user_id, warehouse_id))
@@ -2728,9 +2756,12 @@ async def reserve_permission_error(user_id: int, warehouse_code: str | None = No
         u = await cur.fetchone()
         if not u:
             return "ไม่พบบัญชีผู้ใช้หรือบัญชีถูกปิดใช้งาน"
-        if u["role"] not in RESERVE_ROLES:
+        from app import permissions as _perm
+
+        await _perm.ensure_loaded(conn=conn)
+        if not _perm.can({"id": int(user_id), "role": u["role"], "is_active": True}, "stock.reserve"):
             return RESERVE_FORBIDDEN_MSG
-        if u["role"] in ("warehouse", "sales"):
+        if u["role"] != "admin":
             cur = await conn.execute("SELECT 1 FROM user_warehouses WHERE user_id = %s AND "
                                      "(can_deduct OR can_transfer OR can_receive) LIMIT 1", (user_id,))
             if not await cur.fetchone():
@@ -2742,8 +2773,6 @@ async def reservable_warehouse_codes(user_id: int, role: str) -> list[str] | Non
     """None = all warehouses; otherwise the list of assigned warehouse codes."""
     if role == "admin":
         return None
-    if role not in ("warehouse", "sales"):
-        return []
     rows = await fetch_all(
         "SELECT w.code FROM user_warehouses uw JOIN warehouses w ON w.id = uw.warehouse_id "
         "WHERE uw.user_id = %s AND (uw.can_deduct OR uw.can_transfer OR uw.can_receive)", (int(user_id),))
@@ -3331,7 +3360,10 @@ async def get_logistics_permission(user_id: int, role: str | None) -> dict[str, 
 async def can_manage_logistics(user: dict[str, Any] | None) -> bool:
     if not user or not user.get("is_active", True):
         return False
-    return (await get_logistics_permission(int(user["id"]), user.get("role")))["can_manage_logistics"]
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded()
+    return _perm.can(user, "logistics.manage")
 
 
 async def list_logistics_permission_overrides() -> dict[int, bool]:
@@ -3833,7 +3865,10 @@ async def get_ocr_permission(user_id: int, role: str | None) -> dict[str, bool]:
 async def can_manage_ocr(user: dict[str, Any] | None) -> bool:
     if not user or not user.get("is_active", True):
         return False
-    return (await get_ocr_permission(int(user["id"]), user.get("role")))["can_manage_ocr"]
+    from app import permissions as _perm
+
+    await _perm.ensure_loaded()
+    return _perm.can(user, "ocr.manage")
 
 
 async def list_ocr_permission_overrides() -> dict[int, bool]:
@@ -5273,8 +5308,11 @@ async def can_view_cost(user: dict[str, Any] | None) -> bool:
         return False
     if user.get("role") == "admin":
         return True
+    from app import permissions as _perm
+
     try:
-        return (await get_cost_permission(int(user["id"]), user.get("role")))["can_view_cost"]
+        await _perm.ensure_loaded()
+        return _perm.can(user, "cost.view")
     except Exception:
         return False
 
@@ -6807,6 +6845,7 @@ BACKUP_BUSINESS_TYPES = (
     "rma_event", "stocktake_event", "customer_event", "ar_invoice_event", "ar_payment_event",
     "bulk_import_event", "backup_export_event", "rsv_meta",
     "quote_event", "quote_profile",  # UO-24
+    "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
     "audit_wh_update", "audit_product_update", "audit_photo_add", "audit_photo_del",
 )
 BACKUP_EXCLUDED_FIELDS = [

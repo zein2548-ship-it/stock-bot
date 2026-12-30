@@ -205,6 +205,35 @@
       </div>
       <div id="userCards" class="cards"></div>
       <div id="cardsEmpty" class="empty" hidden>ไม่พบผู้ใช้</div>
+
+      <!-- UO-37: permission settings -->
+      <div class="perm-tabs" id="permTabs" style="display:flex;gap:6px;margin:12px 0;flex-wrap:wrap">
+        <button type="button" class="btn small primary" id="permTabUsers">👥 รายชื่อผู้ใช้</button>
+        <button type="button" class="btn small" id="permTabRoles">🔐 สิทธิ์การใช้งาน: ตามกลุ่ม</button>
+        <button type="button" class="btn small" id="permTabOne">🔐 สิทธิ์การใช้งาน: รายผู้ใช้</button>
+      </div>
+      <section id="permPanel" hidden style="background:#fff;border:1px solid #e3e8e5;border-radius:14px;padding:12px">
+        <div id="permMsg" class="hint" role="status"></div>
+        <div id="permRolesView" hidden>
+          <p class="hint">เปิด/ปิดว่าแต่ละกลุ่มใช้เมนูไหนได้ · ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ · เมนูที่ล็อกแก้ไขไม่ได้ · การกำหนดเฉพาะคนจะชนะค่าของกลุ่ม</p>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-bottom:8px">
+            <button type="button" class="btn small" data-reset-role="sales">คืนค่าเริ่มต้นฝ่ายขาย</button>
+            <button type="button" class="btn small" data-reset-role="warehouse">คืนค่าเริ่มต้นคลัง</button>
+            <button type="button" class="btn small" data-reset-role="viewer">คืนค่าเริ่มต้นผู้ดูข้อมูล</button>
+          </div>
+          <div id="permRolesBox"></div>
+          <button type="button" class="btn primary" id="permRolesSave" style="margin-top:10px">💾 บันทึกสิทธิ์ตามกลุ่ม</button>
+        </div>
+        <div id="permUserView" hidden>
+          <label for="permUserPick">เลือกผู้ใช้</label>
+          <select id="permUserPick" style="width:100%;padding:10px;font-size:16px;margin:6px 0 10px"></select>
+          <div id="permUserBox"></div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
+            <button type="button" class="btn primary" id="permUserSave">💾 บันทึกสิทธิ์รายผู้ใช้</button>
+            <button type="button" class="btn" id="permUserReset">คืนเป็นตามกลุ่มทั้งหมด</button>
+          </div>
+        </div>
+      </section>
     </main>
   </section>
 
@@ -824,6 +853,192 @@
         }
       })();
     })();
+  </script>
+
+  <script>
+  (function () {
+    var CSRF = { "X-Requested-With": "stockbot-admin" };
+    var ROLE_TH = { admin: "admin", sales: "ฝ่ายขาย", warehouse: "คลัง", viewer: "viewer" };
+    var SRC_TH = { admin: "ผู้ดูแลระบบ (สิทธิ์เต็ม)", user: "กำหนดเฉพาะคน", legacy: "กำหนดเฉพาะคน", role: "กลุ่ม", "default": "ค่าเริ่มต้น", locked: "เฉพาะผู้ดูแลระบบ", inactive: "บัญชีถูกปิด" };
+    var features = [], matrix = null, roleDraft = {}, currentUser = null, userDraft = {};
+    function $(id) { return document.getElementById(id); }
+    function msg(t, bad) { var m = $("permMsg"); m.textContent = t || ""; m.style.color = bad ? "#b00020" : "#1b5e20"; }
+    async function api(path, opts) {
+      opts = opts || {};
+      var headers = Object.assign({}, CSRF);
+      var init = { method: opts.method || "GET", headers: headers, credentials: "same-origin", cache: "no-store" };
+      if (opts.body !== undefined) { headers["Content-Type"] = "application/json"; init.body = JSON.stringify(opts.body); }
+      var res = await fetch(path, init);
+      var data = await res.json().catch(function () { return {}; });
+      if (!res.ok) { var e = new Error(typeof data.detail === "string" ? data.detail : ("ผิดพลาด (" + res.status + ")")); e.status = res.status; throw e; }
+      return data;
+    }
+    function el(tag, text, style) { var n = document.createElement(tag); if (text != null) n.textContent = text; if (style) n.style.cssText = style; return n; }
+    var usersMain = null;
+    function show(which) {
+      var panel = $("permPanel");
+      if (!usersMain) {
+        usersMain = [];
+        var main = $("dashView").querySelector("main.page");
+        Array.prototype.forEach.call(main.children, function (c) {
+          if (c.id !== "permTabs" && c.id !== "permPanel") usersMain.push(c);
+        });
+      }
+      var perms = which !== "users";
+      usersMain.forEach(function (c) { c.hidden = perms; });
+      panel.hidden = !perms;
+      $("permRolesView").hidden = which !== "roles";
+      $("permUserView").hidden = which !== "user";
+      [["permTabUsers", "users"], ["permTabRoles", "roles"], ["permTabOne", "user"]].forEach(function (p) {
+        $(p[0]).className = "btn small" + (p[1] === which ? " primary" : "");
+      });
+      msg("");
+      if (which === "roles") loadRoles();
+      if (which === "user") loadUserList();
+    }
+    function sections(list) {
+      var out = [], idx = {};
+      list.forEach(function (f) {
+        if (!(f.section in idx)) { idx[f.section] = out.length; out.push({ name: f.section, items: [] }); }
+        out[idx[f.section]].items.push(f);
+      });
+      return out;
+    }
+    async function loadRoles() {
+      try {
+        var d = await api("/api/admin/permissions/roles");
+        features = d.features; matrix = d.matrix; roleDraft = {};
+        renderRoles();
+      } catch (e) { msg(e.message, true); }
+    }
+    function roleVal(role, key) {
+      if (roleDraft[role] && key in roleDraft[role]) return roleDraft[role][key];
+      return matrix[role][key].allowed;
+    }
+    function renderRoles() {
+      var box = $("permRolesBox"); box.textContent = "";
+      var roles = ["sales", "warehouse", "viewer"];
+      sections(features).forEach(function (sec) {
+        box.appendChild(el("h3", sec.name, "margin:14px 0 6px;font-size:15px"));
+        sec.items.forEach(function (f) {
+          var row = el("div", null, "border-top:1px solid #eee;padding:8px 0");
+          row.appendChild(el("div", f.label + (f.locked ? " 🔒" : ""), "font-weight:600;font-size:14px"));
+          if (f.hint) row.appendChild(el("div", f.hint, "font-size:12px;color:#777"));
+          var line = el("div", null, "display:flex;gap:6px;flex-wrap:wrap;margin-top:6px");
+          var adm = el("span", "admin ✓", "padding:6px 8px;border-radius:8px;background:#e8f5e9;font-size:13px");
+          line.appendChild(adm);
+          roles.forEach(function (r) {
+            var on = roleVal(r, f.key);
+            var b = el("button", ROLE_TH[r] + (f.locked ? " ✕" : (on ? " ✓" : " ✕")),
+              "padding:8px 10px;border-radius:8px;border:1px solid #ccc;font-size:14px;min-width:84px;" +
+              (f.locked ? "background:#f3f3f3;color:#999" : (on ? "background:#dff3e4;border-color:#2e7d32" : "background:#fdecea;border-color:#c62828")));
+            b.type = "button";
+            if (matrix[r][f.key].source === "role" && !(roleDraft[r] && f.key in roleDraft[r])) b.textContent += " *";
+            b.disabled = !!f.locked;
+            b.addEventListener("click", function () {
+              roleDraft[r] = roleDraft[r] || {};
+              roleDraft[r][f.key] = !roleVal(r, f.key);
+              renderRoles();
+            });
+            line.appendChild(b);
+          });
+          row.appendChild(line);
+          box.appendChild(row);
+        });
+      });
+      box.appendChild(el("div", "* = แอดมินปรับจากค่าเริ่มต้น", "font-size:12px;color:#777;margin-top:6px"));
+    }
+    async function saveRoles(reset) {
+      try {
+        var d = await api("/api/admin/permissions/roles", { method: "PUT", body: { roles: reset ? {} : roleDraft, reset: reset || [] } });
+        matrix = d.matrix; roleDraft = {};
+        renderRoles(); msg(reset ? "คืนค่าเริ่มต้นแล้ว" : (d.message || "บันทึกแล้ว"));
+      } catch (e) { msg(e.message, true); }
+    }
+    async function loadUserList() {
+      try {
+        var d = await api("/api/admin/users");
+        var sel = $("permUserPick"); var prev = sel.value; sel.textContent = "";
+        (d.users || []).forEach(function (u) {
+          var o = document.createElement("option");
+          o.value = u.id;
+          o.textContent = u.username + " · " + (u.full_name || "") + " (" + (ROLE_TH[u.role] || u.role) + ")" + (u.is_active === false ? " [ปิด]" : "");
+          sel.appendChild(o);
+        });
+        if (prev) sel.value = prev;
+        if (sel.value) loadUser(sel.value);
+      } catch (e) { msg(e.message, true); }
+    }
+    async function loadUser(id) {
+      try {
+        var d = await api("/api/admin/permissions/users/" + encodeURIComponent(id));
+        currentUser = d; userDraft = {}; features = d.features;
+        renderUser();
+      } catch (e) { msg(e.message, true); }
+    }
+    function renderUser() {
+      var box = $("permUserBox"); box.textContent = "";
+      if (!currentUser) return;
+      var isAdmin = currentUser.user.role === "admin";
+      if (isAdmin) box.appendChild(el("p", "ผู้ดูแลระบบมีสิทธิ์เต็มทุกเมนูเสมอ", "font-weight:600"));
+      var byKey = {}; currentUser.items.forEach(function (it) { byKey[it.key] = it; });
+      sections(features).forEach(function (sec) {
+        box.appendChild(el("h3", sec.name, "margin:14px 0 6px;font-size:15px"));
+        sec.items.forEach(function (f) {
+          var it = byKey[f.key] || {};
+          var row = el("div", null, "border-top:1px solid #eee;padding:8px 0");
+          row.appendChild(el("div", f.label + (f.locked ? " 🔒" : ""), "font-weight:600;font-size:14px"));
+          row.appendChild(el("div", (it.allowed ? "✅ ใช้ได้" : "⛔ ใช้ไม่ได้") + " · ที่มา: " + (SRC_TH[it.source] || it.source),
+            "font-size:13px;color:" + (it.allowed ? "#1b5e20" : "#b00020")));
+          if (isAdmin || f.locked) return box.appendChild(row);
+          var sel = document.createElement("select");
+          sel.style.cssText = "width:100%;padding:8px;font-size:15px;margin-top:4px";
+          [["inherit", "ตามกลุ่ม"], ["allow", "อนุญาต"], ["deny", "ไม่อนุญาต"]].forEach(function (o) {
+            var op = document.createElement("option"); op.value = o[0]; op.textContent = o[1]; sel.appendChild(op);
+          });
+          sel.value = (f.key in userDraft) ? userDraft[f.key] : (it.setting || "inherit");
+          sel.addEventListener("change", function () { userDraft[f.key] = sel.value; });
+          row.appendChild(sel);
+          box.appendChild(row);
+        });
+      });
+    }
+    document.addEventListener("DOMContentLoaded", function () {
+      $("permTabUsers").addEventListener("click", function () { show("users"); });
+      $("permTabRoles").addEventListener("click", function () { show("roles"); });
+      $("permTabOne").addEventListener("click", function () { show("user"); });
+      $("permRolesSave").addEventListener("click", function () { saveRoles(null); });
+      Array.prototype.forEach.call(document.querySelectorAll("[data-reset-role]"), function (b) {
+        b.addEventListener("click", function () {
+          if (confirm("คืนค่าเริ่มต้นของกลุ่ม " + ROLE_TH[b.getAttribute("data-reset-role")] + " ?")) saveRoles([b.getAttribute("data-reset-role")]);
+        });
+      });
+      $("permUserPick").addEventListener("change", function () { loadUser(this.value); });
+      $("permUserSave").addEventListener("click", async function () {
+        if (!currentUser) return;
+        try {
+          var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { features: userDraft } });
+          currentUser = d; userDraft = {}; renderUser(); msg(d.message || "บันทึกแล้ว");
+        } catch (e) { msg(e.message, true); }
+      });
+      $("permUserReset").addEventListener("click", async function () {
+        if (!currentUser || !confirm("คืนสิทธิ์ของผู้ใช้นี้เป็นตามกลุ่มทั้งหมด?")) return;
+        try {
+          var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { reset: true } });
+          currentUser = d; userDraft = {}; renderUser(); msg("คืนเป็นตามกลุ่มแล้ว");
+        } catch (e) { msg(e.message, true); }
+      });
+      var q = new URLSearchParams(location.search).get("tab");
+      if (q === "permissions") {
+        var tries = 0;
+        var t = setInterval(function () {
+          tries++;
+          if (!$("dashView").hidden) { clearInterval(t); show(q === "permissions" && location.hash === "#user" ? "user" : "roles"); }
+          if (tries > 40) clearInterval(t);
+        }, 250);
+      }
+    });
+  })();
   </script>
 </body>
 </html>

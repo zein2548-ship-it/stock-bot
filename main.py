@@ -22,7 +22,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import db, exports, flex, imports, ocr, promptpay, quotes, storage
+from app import db, exports, flex, imports, ocr, permissions, promptpay, quotes, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -107,6 +107,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def learn_public_base(request: Request, call_next):
         if not _RUNTIME_WEB_BASE.get("verified"):
             _remember_request_base(request)
+        return await call_next(request)
+
+    @app.middleware("http")
+    async def uo37_permission_guard(request: Request, call_next):
+        path = request.url.path
+        if path.startswith("/api/") or path.startswith("/admin/"):
+            await permissions.ensure_loaded()
+            feat = _uo37_api_feature(request.method, path)
+            if feat:
+                token = request.cookies.get(ADMIN_COOKIE)
+                user = None
+                if token and len(token) <= 256:
+                    try:
+                        user = await db.get_web_session_user(hash_token(token))
+                    except Exception:
+                        user = None
+                if user is not None and not any(permissions.can(user, f) for f in feat):
+                    return JSONResponse({"detail": "⛔ บัญชีนี้ไม่มีสิทธิ์ใช้เมนูนี้ (ผู้ดูแลระบบปิดสิทธิ์ไว้)"},
+                                        status_code=403, headers={"Cache-Control": "no-store"})
         return await call_next(request)
 
     # ---------------------------------------------------------- basic routes
@@ -221,7 +240,108 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True}
 
 
+
+    # ---------------------------------------------------------- UO-37: admin permission settings
+    async def _uo37_admin(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        if not (user.get("role") == "admin" and user.get("is_active", True)):
+            raise _admin_error(403, "ตั้งค่าสิทธิ์ได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")
+        return user
+
+    @app.get("/api/admin/permissions/features")
+    async def uo37_features(request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        return JSONResponse({"ok": True, "features": permissions.features_public(),
+                             "roles": list(permissions.ROLES), "editableRoles": list(permissions.EDITABLE_ROLES),
+                             "roleLabels": permissions.ROLE_LABELS}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/permissions/roles")
+    async def uo37_roles_get(request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        await permissions.ensure_loaded(force=True)
+        return JSONResponse({"ok": True, "matrix": permissions.role_matrix(),
+                             "features": permissions.features_public()}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/permissions/roles")
+    async def uo37_roles_put(request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        changes = body.get("roles") or {}
+        reset = body.get("reset") or []
+        if isinstance(reset, str):
+            reset = [reset]
+        if not isinstance(changes, dict) or not isinstance(reset, list):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        try:
+            await permissions.save_roles(changes, int(me["id"]), [str(r) for r in reset])
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "matrix": permissions.role_matrix(), "message": "บันทึกสิทธิ์ตามกลุ่มแล้ว"},
+                            headers={"Cache-Control": "no-store"})
+
+    async def _uo37_user_payload(target: dict[str, Any]) -> dict[str, Any]:
+        await permissions.ensure_loaded()
+        items = []
+        for f in permissions.FEATURES:
+            e = permissions.explain(target, f["key"])
+            items.append({"key": f["key"], "allowed": e["allowed"], "source": e["source"],
+                          "setting": "inherit" if target.get("role") == "admin" else permissions.user_setting(int(target["id"]), f["key"])})
+        return {"ok": True, "user": {"id": target["id"], "username": target["username"],
+                                     "full_name": target.get("full_name"), "role": target["role"],
+                                     "is_active": bool(target.get("is_active", True))},
+                "items": items, "features": permissions.features_public()}
+
+    @app.get("/api/admin/permissions/users/{user_id}")
+    async def uo37_user_get(user_id: int, request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        await permissions.ensure_loaded(force=True)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        return JSONResponse(await _uo37_user_payload(target), headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/permissions/users/{user_id}")
+    async def uo37_user_put(user_id: int, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        if target["role"] == "admin":
+            raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดสิทธิ์")
+        try:
+            body = await request.json()
+        except Exception:
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        changes = body.get("features") or {}
+        if not isinstance(changes, dict):
+            raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        try:
+            await permissions.save_user(user_id, changes, int(me["id"]), bool(body.get("reset")))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        target = await db.get_admin_user(user_id)
+        out = await _uo37_user_payload(target)
+        out["message"] = "บันทึกสิทธิ์ของผู้ใช้แล้ว"
+        return JSONResponse(out, headers={"Cache-Control": "no-store"})
+
     # ---------------------------------------------------------- web admin: user management
+    async def require_feature(request: Request, feature: str) -> dict[str, Any]:
+        """UO-37: signed-in user allowed the feature by the admin-editable permission matrix."""
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not any(permissions.can(user, f) for f in feature.split("|")):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ใช้เมนูนี้ (ผู้ดูแลระบบปิดสิทธิ์ไว้)")
+        return user
+
     async def require_admin(request: Request) -> dict[str, Any]:
         token = request.cookies.get(ADMIN_COOKIE)
         if not token or len(token) > 256:
@@ -283,8 +403,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         # so existing login rules for users without product/logistics permission are unchanged).
         _ocr_perm = await db.get_ocr_permission(int(user["id"]), user["role"])
         _login_ocr = bool(_ocr_perm["can_manage_ocr"] and _ocr_perm["ocr_overridden"])
+        await permissions.ensure_loaded()
+        _login_extra = any(permissions.can(user, f) for f in (
+            "stock.web", "ar.view", "ar.manage", "quote.use", "products.import", "po.manage"))
         if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi
-                or _login_ocr):
+                or _login_ocr or _login_extra):
             if user["role"] == "viewer":
                 raise _admin_error(403, "บัญชีนี้เป็นสิทธิ์ผู้ดูข้อมูล (viewer) ไม่สามารถเข้าใช้งานหน้าจัดการได้")
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าใช้งานหน้าจัดการ")
@@ -333,10 +456,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             user = dict(user, **(await db.get_product_permissions(int(user["id"]), user["role"])))
         is_admin = user["role"] == "admin"
         _can_logi = await db.can_manage_logistics(user)
+        await permissions.ensure_loaded()
         return JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
                                   "full_name": user["full_name"], "role": user["role"]},
-             "canManageUsers": is_admin, "canManageStock": is_admin,
+             "canManageUsers": is_admin, "canManageStock": permissions.can(user, "stock.web"),
+             "permissions": {f["key"]: permissions.can(user, f["key"]) for f in permissions.FEATURES},
              "canManageProducts": bool(user.get("can_edit_products")),
              "canEditProducts": bool(user.get("can_edit_products")),
              "canDeleteProducts": bool(user.get("can_delete_products")),
@@ -350,7 +475,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/warehouses")
     async def admin_warehouses(request: Request) -> JSONResponse:
-        await require_admin(request)
+        await require_feature(request, "stock.web|admin.users")
         rows = await db.list_warehouses()
         return JSONResponse(
             {"ok": True, "warehouses": [{"id": w["id"], "code": w["code"], "name": w["name"]} for w in rows]},
@@ -502,7 +627,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/products")
     async def admin_products(request: Request, search: str | None = None, limit: int = 200) -> JSONResponse:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         rows = await db.list_products_for_stock(search, limit)
         return JSONResponse({"ok": True, "products": [
             {"id": p["id"], "sku": p["sku"], "name": p["name"], "unit": p["unit"]} for p in rows
@@ -511,7 +636,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/admin/inventory")
     async def admin_inventory(request: Request, search: str | None = None, warehouse_code: str | None = None,
                               limit: int = 500) -> JSONResponse:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         rows = await db.list_inventory_items(search, warehouse_code, limit)
         inv_items = [_inventory_item(r) for r in rows]
         await _attach_incoming_eta(inv_items)
@@ -520,7 +645,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/stock/receive")
     async def admin_stock_receive(payload: AdminReceiveRequest, request: Request) -> JSONResponse:
-        me = await require_admin(request)
+        me = await require_feature(request, "stock.web")
         _check_admin_csrf(request)
         sku, wh = _validate_sku_wh(payload.sku, payload.warehouse_code)
         qty = _validate_int(payload.qty, "จำนวนรับเข้า", minimum=1)
@@ -533,7 +658,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/stock/adjust")
     async def admin_stock_adjust(payload: AdminAdjustRequest, request: Request) -> JSONResponse:
-        me = await require_admin(request)
+        me = await require_feature(request, "stock.adjust")
+        await require_feature(request, "stock.web")
         _check_admin_csrf(request)
         sku, wh = _validate_sku_wh(payload.sku, payload.warehouse_code)
         new_on_hand = _validate_int(payload.new_on_hand, "ยอดใหม่", minimum=0)
@@ -548,7 +674,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_stock_movements(request: Request, search: str | None = None, warehouse_code: str | None = None,
                                     movement_type: str | None = None, ref_no: str | None = None,
                                     limit: int = 100) -> JSONResponse:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         if movement_type and movement_type.strip() and movement_type.strip().upper() not in db.MOVEMENT_TYPES:
             raise _admin_error(400, "ประเภทความเคลื่อนไหวไม่ถูกต้อง")
         rows = await db.list_stock_movements(search, warehouse_code, movement_type, ref_no, limit)
@@ -940,7 +1066,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/stock/transfer")
     async def admin_stock_transfer(payload: AdminTransferRequest, request: Request) -> JSONResponse:
-        me = await require_admin(request)
+        me = await require_feature(request, "stock.web")
         _check_admin_csrf(request)
         sku = str(payload.sku or "").strip()
         if not sku or len(sku) > 64:
@@ -1041,29 +1167,36 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def _scan_permissions(user: dict[str, Any]) -> dict[str, Any]:
         role = user.get("role")
         perms = await _product_perms(user)
-        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role in ("warehouse", "sales") else {}
+        await permissions.ensure_loaded()
+        p_recv = permissions.can(user, "stock.receive")
+        p_ded = permissions.can(user, "stock.deduct")
+        p_xfer = permissions.can(user, "stock.transfer")
+        flags = await db.scan_user_warehouse_flags(int(user["id"])) if role != "admin" else {}
         warehouses = []
         for w in await db.list_warehouses():
             if role == "admin":
                 f = {"can_receive": True, "can_deduct": True, "can_transfer": True}
             elif role == "warehouse":
                 wf = flags.get(w["code"], {})
-                f = {"can_receive": bool(wf.get("can_receive")), "can_deduct": bool(wf.get("can_deduct")),
-                     "can_transfer": bool(wf.get("can_deduct") or wf.get("can_transfer"))}
+                f = {"can_receive": p_recv and bool(wf.get("can_receive")),
+                     "can_deduct": p_ded and bool(wf.get("can_deduct")),
+                     "can_transfer": p_xfer and bool(wf.get("can_deduct") or wf.get("can_transfer"))}
             elif role == "sales":
                 wf = flags.get(w["code"])
                 if not wf:
                     continue
-                f = {"can_receive": False, "can_deduct": bool(wf.get("can_deduct")), "can_transfer": False}
+                f = {"can_receive": p_recv, "can_deduct": p_ded and bool(wf.get("can_deduct")),
+                     "can_transfer": p_xfer}
             else:
-                f = {"can_receive": False, "can_deduct": False, "can_transfer": False}
+                wf = flags.get(w["code"]) or {}
+                f = {"can_receive": p_recv and bool(wf), "can_deduct": p_ded and bool(wf),
+                     "can_transfer": p_xfer and bool(wf)}
             warehouses.append({"code": w["code"], "name": w["name"], **f})
-        stock_role = role in ("admin", "warehouse")
         return {
-            "canReceive": stock_role and any(w["can_receive"] for w in warehouses),
-            "canDeduct": role in ("admin", "warehouse", "sales") and any(w["can_deduct"] for w in warehouses),
-            "canAdjust": role == "admin",
-            "canTransfer": stock_role and any(w["can_transfer"] for w in warehouses),
+            "canReceive": p_recv and any(w["can_receive"] for w in warehouses),
+            "canDeduct": p_ded and any(w["can_deduct"] for w in warehouses),
+            "canAdjust": permissions.can(user, "stock.adjust"),
+            "canTransfer": p_xfer and any(w["can_transfer"] for w in warehouses),
             "canEditProducts": bool(perms["can_edit_products"]),
             "canDeleteProducts": bool(perms["can_delete_products"]),
             "warehouses": warehouses,
@@ -1275,14 +1408,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/admin/stock/reservations")
     async def admin_reservations(request: Request, sku: str | None = None, warehouse_code: str | None = None,
                                  ref_no: str | None = None) -> JSONResponse:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         rows = await db.list_active_reservations(sku, warehouse_code, ref_no)
         return JSONResponse({"ok": True, "count": len(rows), "reservations": [_reservation_item(r) for r in rows]},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/stock/reserve")
     async def admin_stock_reserve(payload: AdminReserveRequest, request: Request) -> JSONResponse:
-        me = await require_admin(request)
+        me = await require_feature(request, "stock.web")
         _check_admin_csrf(request)
         sku = str(payload.sku or "").strip()
         wh = str(payload.warehouse_code or "").strip()
@@ -1309,7 +1442,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/stock/release")
     async def admin_stock_release(payload: AdminReleaseRequest, request: Request) -> JSONResponse:
-        me = await require_admin(request)
+        me = await require_feature(request, "stock.web")
         _check_admin_csrf(request)
         rid = None
         if payload.reservation_id not in (None, ""):
@@ -1344,7 +1477,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------------------- export
     @app.get("/api/admin/export/inventory")
     async def export_inventory(request: Request, format: str | None = "csv") -> Response:
-        _exp_user = await require_admin(request)
+        _exp_user = await require_feature(request, "stock.web")
         _exp_cost = await db.can_view_cost(_exp_user)
         _exp_costs = await db.latest_costs() if _exp_cost else {}
         rows_db = await db.export_inventory_rows()
@@ -1393,7 +1526,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def export_movements(request: Request, format: str | None = "csv", date_from: str | None = None,
                                date_to: str | None = None, sku: str | None = None,
                                movement_type: str | None = None) -> Response:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         # accept both from/to and date_from/date_to
         qp = request.query_params
         df = _parse_audit_date(date_from or qp.get("from"), end=False)
@@ -1437,7 +1570,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/export/reservations")
     async def export_reservations(request: Request, format: str | None = "csv") -> Response:
-        await require_admin(request)
+        await require_feature(request, "stock.web")
         rows_db = await db.list_active_reservations(limit=5000)
         headers = ["รหัสรายการจอง", "วันที่จอง (เวลาไทย UTC+7)", "SKU", "ชื่อสินค้า", "คลัง", "จำนวนที่ยังจอง", "หน่วย",
                    "เลขที่เอกสาร (PO/QT)", "โครงการ", "ลูกค้า", "หมายเหตุ", "ผู้จอง"]
@@ -1457,7 +1590,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 raise _admin_error(401, "โทเคนรายงานไม่ถูกต้อง")
             return JSONResponse(dict({"ok": True}, **(await build_daily_summary(date))),
                                 headers={"Cache-Control": "no-store"})
-        _rep_user = await require_admin(request)
+        _rep_user = await require_feature(request, "stock.web")
         data = await build_daily_summary(date)
         if await db.can_view_cost(_rep_user):
             ov = await db.cost_overview()
@@ -2808,19 +2941,20 @@ def stock_menu_postback(secret: str, act: str, user_id: int, product_id: int = 0
 
 async def _stock_menu_allowed(action: str, user: dict[str, Any], stock: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Active warehouses (from stock rows) where this user may perform the action, using live DB permissions."""
+    await permissions.ensure_loaded()
     role = user["role"]
-    if action == "adjust":
-        return list(stock) if role == "admin" else []
-    if action == "in":
-        if role not in ("admin", "warehouse"):
-            return []
-    elif role not in ("admin", "warehouse", "sales"):
+    feat = {"adjust": "stock.adjust", "in": "stock.receive"}.get(action, "stock.deduct")
+    if not permissions.can(user, feat):
         return []
     if role == "admin":
         return list(stock)
     perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
+    if action == "adjust":
+        return [r for r in stock if perms.get(r["code"])]
     flag = "can_receive" if action == "in" else "can_deduct"
-    return [r for r in stock if perms.get(r["code"]) and perms[r["code"]].get(flag)]
+    # UO-37: a role that is not allowed by default but was granted the feature may use its assigned warehouses.
+    granted_extra = action == "in" and role not in RECEIVE_ROLES
+    return [r for r in stock if perms.get(r["code"]) and (granted_extra or perms[r["code"]].get(flag))]
 
 
 async def _stock_menu_buttons(product: dict[str, Any], stock: list[dict[str, Any]], user: dict[str, Any],
@@ -2896,9 +3030,9 @@ async def handle_stock_menu_postback(act: str, params: dict[str, list[str]], use
         await _log("[postback] stock menu forbidden", user, line_user_id, pid, "stock_menu_forbidden")
         if action == "adjust":
             return [flex.text_message("การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")]
-        if action == "in" and user["role"] not in ("admin", "warehouse"):
+        if action == "in" and not permissions.can(user, "stock.receive"):
             return [flex.text_message(f"บัญชีของคุณไม่มีสิทธิ์{label} (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)")]
-        if action == "out" and user["role"] not in ("admin", "warehouse", "sales"):
+        if action == "out" and not permissions.can(user, "stock.deduct"):
             return [flex.text_message(f"บัญชีของคุณไม่มีสิทธิ์{label} (สำหรับผู้ดูแลระบบ พนักงานคลัง และฝ่ายขายเท่านั้น)")]
         return [flex.text_message(f"คุณไม่มีสิทธิ์{label}ในคลังใดเลย")]
 
@@ -3085,6 +3219,16 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if user is None:
         await _log(text, None, line_user_id, None, "not_logged_in")
         return [flex.login_prompt_card(s.liff_url)]
+
+    await permissions.ensure_loaded()
+    _perm_reply = await _uo37_permission_command(text, user, line_user_id, s)
+    if _perm_reply is not None:
+        return _perm_reply
+    _gate = _uo37_command_feature(text, cmd)
+    if _gate and permissions.explain(user, _gate)["source"] in ("role", "user") \
+            and not permissions.can(user, _gate):
+        await _log(text, user, line_user_id, None, "perm_denied")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
 
     stock_pending = await db.get_pending_stock(line_user_id, user["id"]) if line_user_id else None
 
@@ -3368,7 +3512,8 @@ async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id
 
 async def handle_deduct_request(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                                 s: Settings) -> list[dict[str, Any]]:
-    if user["role"] not in DEDUCT_ROLES:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "stock.deduct"):
         await _log(raw, user, line_user_id, None, "deduct_forbidden")
         return [flex.text_message("บัญชีของคุณไม่มีสิทธิ์ตัดสต็อก (สำหรับผู้ดูแลระบบ พนักงานคลัง และฝ่ายขายเท่านั้น)")]
     if cmd.error:
@@ -3423,6 +3568,7 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return [flex.login_prompt_card(s.liff_url)]
 
     pact = (params.get("act") or [""])[0]
+    await permissions.ensure_loaded()
     if line_user_id and await _pp_wait_load(user["id"], line_user_id):
         # Switching to another card action ends the pending amount prompt.
         await _pp_wait_clear(user["id"], line_user_id)
@@ -3583,15 +3729,21 @@ STOCK_TOKEN_TOO_LONG_MSG = (
 
 
 async def _line_stock_permission(kind: str, user: dict[str, Any], warehouse: dict[str, Any]) -> str | None:
+    await permissions.ensure_loaded()
     if kind == "adjust":
-        if user["role"] != "admin":
+        if not permissions.can(user, "stock.adjust"):
             return "การปรับยอดคงเหลือทำได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น"
+        if user["role"] != "admin":
+            perms = await db.get_user_warehouse_permissions(user["id"])
+            if not any(p["code"] == warehouse["code"] for p in perms):
+                return f"คุณไม่มีสิทธิ์ปรับยอดใน{warehouse['name']} ({warehouse['code']})"
         return None
-    if user["role"] not in RECEIVE_ROLES:
+    if not permissions.can(user, "stock.receive"):
         return "บัญชีของคุณไม่มีสิทธิ์รับเข้าสต็อก (สำหรับผู้ดูแลระบบและพนักงานคลังเท่านั้น)"
     if user["role"] != "admin":
         perms = await db.get_user_warehouse_permissions(user["id"])
-        if not any(p["code"] == warehouse["code"] and p["can_receive"] for p in perms):
+        extra = user["role"] not in RECEIVE_ROLES
+        if not any(p["code"] == warehouse["code"] and (extra or p["can_receive"]) for p in perms):
             return f"คุณไม่มีสิทธิ์รับเข้าสต็อกใน{warehouse['name']} ({warehouse['code']})"
     return None
 
@@ -3797,7 +3949,12 @@ def report_postback(secret: str, user_id: int, product_id: int, now: int | None 
 async def _report_scope(user: dict[str, Any]) -> tuple[list[int] | None, str, str | None]:
     """Returns (warehouse_ids or None for all, scope label, denial message)."""
     role = user["role"]
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "reports.movement"):
+        return [], "", REPORT_DENIED_MSG
     if role == "admin":
+        return None, "ทุกคลัง", None
+    if role == "viewer":
         return None, "ทุกคลัง", None
     if role in ("warehouse", "sales"):
         whs = await db.list_user_assigned_warehouses(user["id"])
@@ -4139,6 +4296,11 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
     if await db.can_manage_ocr(user):
         buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
     can.append("สแกนบาร์โค้ด/QR ด้วยกล้องมือถือ: กดปุ่ม  📷 สแกนบาร์โค้ด/QR  ด้านล่าง")
+    if role == "admin":
+        buttons.append(("🔐 ตั้งค่าสิทธิ์", "ตั้งสิทธิ์"))
+    buttons.append(("🔑 สิทธิ์ของฉัน", "สิทธิ์ของฉัน"))
+    await permissions.ensure_loaded()
+    buttons = [(lb, tx) for lb, tx in buttons if _uo37_button_allowed(user, tx)]
     scan_url = _scan_page_url()
     uri_buttons = [("📷 สแกนบาร์โค้ด/QR", scan_url)] if scan_url else []
     return [flex.menu_card(user, warehouse_scope=scope, can_lines=can, cannot_lines=cannot, buttons=buttons,
@@ -4711,9 +4873,10 @@ def _append_low_stock(messages: list[dict[str, Any]], alerts: list[dict[str, Any
 
 # ------------------------------------------------------------------ transfer helpers
 async def _transfer_sources(user: dict[str, Any], stock: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
     if user["role"] == "admin":
         return list(stock)
-    if user["role"] != "warehouse":
+    if not permissions.can(user, "stock.transfer"):
         return []
     perms = {p["code"]: p for p in await db.get_user_warehouse_permissions(user["id"])}
     return [r for r in stock if perms.get(r["code"]) and (perms[r["code"]].get("can_deduct")
@@ -4761,7 +4924,7 @@ async def _xfer_src_picker(product: dict[str, Any], user: dict[str, Any], line_u
     sources = await _transfer_sources(user, stock)
     if not sources:
         await db.clear_pending_transfer(user["id"], line_user_id)
-        if user["role"] not in ("admin", "warehouse"):
+        if not permissions.can(user, "stock.transfer"):
             return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
         return [flex.text_message("คุณไม่มีสิทธิ์โอนสินค้าออกจากคลังใดเลย")]
     secret = s.action_signing_secret
@@ -4825,7 +4988,7 @@ async def _xfer_confirm_card(product: dict[str, Any], data: dict[str, Any], user
 
 async def transfer_command_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
                                     s: Settings, push_client: Any = None) -> list[dict[str, Any]]:
-    if user["role"] not in ("admin", "warehouse"):
+    if not permissions.can(user, "stock.transfer"):
         await _log(raw, user, line_user_id, None, "transfer_forbidden")
         return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
     if not line_user_id:
@@ -4871,7 +5034,7 @@ async def handle_transfer_pending_text(text: str, pending: dict[str, Any], user:
     if cleaned.lower() in ("ยกเลิก", "cancel", "เสร็จ", "เลิก"):
         await db.clear_pending_transfer(user["id"], line_user_id)
         return [flex.text_message("❌ ยกเลิกการโอนย้ายแล้ว ไม่มีการเปลี่ยนแปลงสต็อก")]
-    if user["role"] not in ("admin", "warehouse"):
+    if not permissions.can(user, "stock.transfer"):
         await db.clear_pending_transfer(user["id"], line_user_id)
         return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
     step = pending["step"]
@@ -4980,7 +5143,7 @@ async def handle_transfer_postback(act: str, params: dict[str, list[str]], user:
             return [flex.text_message("รายการโอนย้ายนี้ถูกยกเลิกแล้ว")]
         data = row["data"]
         # live permission re-check at confirmation time
-        if user["role"] not in ("admin", "warehouse"):
+        if not permissions.can(user, "stock.transfer"):
             return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
         result = await db.transfer_stock(int(user["id"]), data.get("sku", ""), data.get("src", ""),
                                          data.get("dst", ""), int(data.get("qty") or 0), data.get("ref_no", ""),
@@ -4996,7 +5159,7 @@ async def handle_transfer_postback(act: str, params: dict[str, list[str]], user:
             msgs = _append_low_stock(msgs, await low_stock_after_change(result.get("product_id"), None, push=False))
         return msgs
 
-    if user["role"] not in ("admin", "warehouse"):
+    if not permissions.can(user, "stock.transfer"):
         return [flex.text_message(TRANSFER_FORBIDDEN_MSG)]
     product = await _xfer_product(pid)
     if not product:
@@ -5883,7 +6046,8 @@ async def reservation_command_messages(cmd: Any, raw: str, user: dict[str, Any],
 
 async def reservations_list_messages(cmd: Any, raw: str, user: dict[str, Any],
                                      line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
-    if user["role"] == "viewer":
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "stock.reservations"):
         await _log(raw, user, line_user_id, None, "reservations_forbidden")
         return [flex.text_message("บัญชีผู้ดูข้อมูลไม่มีสิทธิ์ดูรายการจองสต็อก")]
     sku = (cmd.query or "").strip().split()[0] if (cmd.query or "").strip() else None
@@ -6083,7 +6247,8 @@ async def build_daily_summary(date_str: str | None = None,
 
 
 async def summary_messages(raw: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
-    if user["role"] == "viewer":
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "stock.summary"):
         await _log(raw, user, line_user_id, None, "summary_forbidden")
         return [flex.text_message("บัญชีผู้ดูข้อมูลไม่มีสิทธิ์ดูสรุปสต็อกประจำวัน")]
     wh_ids, _ = await _sales_warehouse_scope(user)
@@ -6854,7 +7019,7 @@ async def confirm_ocr_action(scan_id: str, action: str, user: dict[str, Any], so
                             if created else f"รายการสแกน {sid} ถูกบันทึกบัญชีไปแล้ว ({entry['entry_id']}) จึงไม่บันทึกซ้ำ")}
 
     if action in ("stock_in", "stock_out"):
-        if user.get("role") not in ("admin", "warehouse"):
+        if not permissions.can(user, "stock.receive" if action == "stock_in" else "stock.deduct"):
             return {"ok": False, "status": 403, "scan": state,
                     "message": "การรับเข้า/ตัดสต็อกทำได้เฉพาะผู้ดูแลระบบและพนักงานคลัง"}
         wh = _ocr_wh(warehouse_code) or state.get("warehouse_code")
@@ -7206,7 +7371,7 @@ async def handle_ocr_postback(act: str, params: dict[str, list[str]], user: dict
 
     if act in ("oci", "oco") and not wh and scan.get("status") != "cancelled":
         action = OCR_ACT_ACTION[act]
-        if user.get("role") not in ("admin", "warehouse"):
+        if not permissions.can(user, "stock.receive" if action == "stock_in" else "stock.deduct"):
             return [flex.text_message("⛔ การรับเข้า/ตัดสต็อกทำได้เฉพาะผู้ดูแลระบบและพนักงานคลัง")]
         if not scan.get("warehouse_code"):
             choices = await _ocr_warehouse_choices(user, action)
@@ -7247,19 +7412,19 @@ ST_ACTS = ("sta",)
 
 
 def rma_caps(user: dict[str, Any] | None) -> dict[str, bool]:
-    role = (user or {}).get("role")
     active = bool(user) and bool(user.get("is_active", True))
-    manage = active and role in ("admin", "warehouse")
-    return {"canView": active, "canCreate": active and role in ("admin", "warehouse", "sales"),
-            "canPhoto": active and role in ("admin", "warehouse", "sales"), "canManage": manage,
+    manage = active and permissions.can(user, "rma.manage")
+    create = active and permissions.can(user, "rma.create")
+    return {"canView": active and permissions.can(user, "rma.view"), "canCreate": create,
+            "canPhoto": create, "canManage": manage,
             "canRestock": manage}
 
 
 def st_caps(user: dict[str, Any] | None) -> dict[str, bool]:
-    role = (user or {}).get("role")
     active = bool(user) and bool(user.get("is_active", True))
-    count = active and role in ("admin", "warehouse")
-    return {"canView": active, "canCount": count, "canApprove": active and role == "admin"}
+    count = active and permissions.can(user, "stocktake.count")
+    return {"canView": active and permissions.can(user, "stocktake.view"), "canCount": count,
+            "canApprove": active and permissions.can(user, "stocktake.approve")}
 
 
 def _uo21_sig(secret: str, *parts: Any) -> str:
@@ -7803,8 +7968,10 @@ def po_caps(user: dict[str, Any] | None, can_cost: bool = False) -> dict[str, bo
     role = (user or {}).get("role")
     active = bool(user) and bool(user.get("is_active", True))
     admin = active and role == "admin"
-    return {"canView": active, "canManage": admin, "canReceive": active and role in ("admin", "warehouse"),
-            "canViewCost": bool(can_cost) or admin, "canManageSuppliers": admin}
+    manage = active and permissions.can(user, "po.manage")
+    return {"canView": active and permissions.can(user, "po.view"), "canManage": manage,
+            "canReceive": active and permissions.can(user, "po.receive"),
+            "canViewCost": bool(can_cost) or admin, "canManageSuppliers": manage}
 
 
 async def _uo22_session_user(request: Request) -> dict[str, Any]:
@@ -8010,7 +8177,8 @@ def _po_fields(payload: PoRequest, can_cost: bool) -> dict[str, Any]:
 
 async def _uo22_require_admin(request: Request) -> dict[str, Any]:
     user = await _logistics_session_user(request)
-    if user["role"] != "admin":
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "po.manage"):
         raise _admin_error(403, PO_ADMIN_ONLY_MSG)
     return user
 
@@ -8245,13 +8413,13 @@ async def po_list_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_i
         return [flex.text_message("🛒 ยังไม่มีใบสั่งซื้อที่สั่งซื้อแล้ว/รับบางส่วน (ของกำลังเข้า)\n"
                                   "สร้างและสั่งซื้อใบสั่งซื้อได้ที่หน้าเว็บ /admin/po")]
     btns: dict[str, list[dict[str, Any]]] = {}
-    if user.get("role") in ("admin", "warehouse"):
+    if permissions.can(user, "po.receive"):
         for po in rows[:10]:
             if po.get("status") in db.PO_ACTIVE_STATUSES:
                 btns[str(po["po_id"])] = [flex._ocr_btn("📥 รับสินค้า PO นี้", text=f"รับpo {po['po_id']}")]
     btns = {k: [b for b in v if b] for k, v in btns.items()}
     head = f"🛒 ของกำลังเข้า / ใบสั่งซื้อที่ยังรับไม่ครบ {len(rows)} ใบ"
-    if user.get("role") in ("admin", "warehouse"):
+    if permissions.can(user, "po.receive"):
         head += "\nรับสินค้า: พิมพ์  รับpo <PO-...> [SKU] [จำนวน]  แล้วกดยืนยัน"
     return [flex.text_message(head), flex.po_list_carousel(rows, show_cost=cc, show_supplier=True, buttons_by_id=btns)]
 
@@ -8260,7 +8428,7 @@ async def po_receive_messages(cmd: Any, raw: str, user: dict[str, Any], line_use
                               s: Settings) -> list[dict[str, Any]]:
     if cmd.error:
         return [flex.text_message("⚠️ " + cmd.error)]
-    if user.get("role") not in ("admin", "warehouse"):
+    if not permissions.can(user, "po.receive"):
         await _log(raw, user, line_user_id, None, "po_receive_forbidden")
         return [flex.text_message("⛔ " + PO_RECEIVE_FORBIDDEN_MSG)]
     po = await db.get_po(str(cmd.ref_no or ""))
@@ -8319,7 +8487,7 @@ async def handle_po_postback(act: str, params: dict[str, list[str]], user: dict[
     if exp < int(time.time()):
         return [flex.text_message("⌛ ปุ่มนี้หมดอายุแล้ว (เกิน 10 นาที) กรุณาพิมพ์  รับpo  ใหม่")]
     live = await db.get_user_by_id(int(user["id"])) or user
-    if live.get("role") not in ("admin", "warehouse") or not live.get("is_active", True):
+    if not permissions.can(live, "po.receive"):
         await _log("[postback] po receive denied", user, line_user_id, None, "po_receive_forbidden")
         return [flex.text_message("⛔ " + PO_RECEIVE_FORBIDDEN_MSG)]
     lines = _po_decode_lines(enc)
@@ -8353,9 +8521,9 @@ _IMPORT_PREVIEWS: dict[str, dict[str, Any]] = {}
 
 
 def ar_caps(user: dict[str, Any] | None) -> dict[str, bool]:
-    role = (user or {}).get("role")
     active = bool(user) and bool(user.get("is_active", True))
-    return {"canView": active and role in ("admin", "sales"), "canManage": active and role == "admin"}
+    manage = active and permissions.can(user, "ar.manage")
+    return {"canView": active and (permissions.can(user, "ar.view") or manage), "canManage": manage}
 
 
 async def _ar_view_user(request: Request) -> dict[str, Any]:
@@ -8804,7 +8972,8 @@ def _register_uo23(app: FastAPI) -> None:
     # ------------------------------------------------ bulk import (admin only, dry-run first)
     async def _import_admin(request: Request) -> dict[str, Any]:
         user = await _logistics_session_user(request)
-        if user["role"] != "admin":
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "products.import"):
             raise _admin_error(403, IMPORT_ADMIN_ONLY_MSG)
         return user
 
@@ -9005,9 +9174,8 @@ QUOTE_FORBIDDEN_MSG = "ใบเสนอราคาใช้ได้เฉพ
 
 
 def quote_caps(user: dict[str, Any] | None) -> dict[str, bool]:
-    role = (user or {}).get("role")
     active = bool(user) and bool(user.get("is_active", True))
-    ok = active and role in ("admin", "sales")
+    ok = active and permissions.can(user, "quote.use")
     return {"canView": ok, "canManage": ok, "canDelete": ok}
 
 
@@ -9276,7 +9444,7 @@ EXPENSE_USER_FORBIDDEN = "บัญชีนี้ไม่มีสิทธิ
 
 
 def _expense_can_use(user: dict[str, Any] | None) -> bool:
-    return bool(user) and bool(user.get("is_active", True)) and user.get("role") in ("admin", "sales", "warehouse")
+    return bool(user) and bool(user.get("is_active", True)) and permissions.can(user, "expenses.use")
 
 
 def _exp_sig(secret: str, *parts: Any) -> str:
@@ -11478,7 +11646,7 @@ async def _po_finalize(st: dict[str, Any], user: dict[str, Any], line_user_id: s
 
 async def po_wizard_start(initial_supplier: str | None, raw: str, user: dict[str, Any],
                           line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
-    if not _is_active_admin(user):
+    if not permissions.can(user, "po.manage"):
         await _log(raw, user, line_user_id, None, "po_create_forbidden")
         return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
     if not line_user_id:
@@ -11495,7 +11663,7 @@ async def po_wizard_start(initial_supplier: str | None, raw: str, user: dict[str
 # ---- 2. Supplier creation (สร้างซัพพลายเออร์)
 async def supplier_create_messages(rest: str | None, raw: str, user: dict[str, Any],
                                    line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
-    if not _is_active_admin(user):
+    if not permissions.can(user, "po.manage"):
         await _log(raw, user, line_user_id, None, "supplier_create_forbidden")
         return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
     text_arg = (rest or "").strip()
@@ -12078,7 +12246,7 @@ async def handle_doc_wiz_postback(act: str, params: dict[str, list[str]], user: 
         return [flex.text_message("⌛ เซสชันสร้างเอกสารหมดอายุแล้ว กรุณาพิมพ์คำสั่งใหม่อีกครั้ง")]
 
     if op == "po_sup" and st.get("doc") == "po":
-        if not _is_active_admin(user):
+        if not permissions.can(user, "po.manage"):
             return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
         if val != "_skip":
             sp = await db.get_supplier(val)
@@ -12090,7 +12258,7 @@ async def handle_doc_wiz_postback(act: str, params: dict[str, list[str]], user: 
         return await _po_render_step(st, user, s)
 
     if op == "po_wh" and st.get("doc") == "po":
-        if not _is_active_admin(user):
+        if not permissions.can(user, "po.manage"):
             return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
         st["warehouse_code"] = val
         st["step"] = "items"
@@ -12098,7 +12266,7 @@ async def handle_doc_wiz_postback(act: str, params: dict[str, list[str]], user: 
         return await _po_render_step(st, user, s)
 
     if op == "po_done" and st.get("doc") == "po":
-        if not _is_active_admin(user):
+        if not permissions.can(user, "po.manage"):
             return [flex.text_message("⛔ " + PO_ADMIN_ONLY_MSG)]
         return await _po_finalize(st, user, line_user_id, s)
 
@@ -12127,7 +12295,7 @@ PP_ADMIN_ONLY_MSG = "เฉพาะผู้ดูแลระบบ (admin) �
 
 
 def _can_use_promptpay(user: dict[str, Any]) -> bool:
-    return bool(user.get("is_active", True)) and user.get("role") in ("admin", "sales")
+    return bool(user.get("is_active", True)) and permissions.can(user, "promptpay.use")
 
 
 async def _get_promptpay_cfg(s: Settings) -> dict[str, Any]:
@@ -12689,6 +12857,245 @@ def _register_uo34(app: FastAPI) -> None:
         modules = len(promptpay.encode_qr_matrix(payload)) + 8
         scale = max(2, min(20, 1000 // modules))
         return Response(content=promptpay.render_qr_png(payload, scale=scale), media_type="image/png", headers=img_headers)
+
+
+
+# ================================================================== UO-37: admin-editable permissions
+
+_UO37_BUTTON_FEATURES = {
+    "รายงาน": "reports.movement", "รายงานสินค้าตามหมวด": "reports.category",
+    "รายงานลูกหนี้คงเหลือ": "ar.view", "ใบเสนอราคา": "quote.use", "พร้อมเพย์": "promptpay.use",
+    "เมนูพิเศษ": "expenses.use", "สแกนเอกสาร": "ocr.manage", "รออนุมัติ": "admin.approvals",
+}
+
+
+def _uo37_button_allowed(user: dict[str, Any], text: str) -> bool:
+    feat = _UO37_BUTTON_FEATURES.get(text)
+    return True if feat is None else permissions.can(user, feat)
+
+
+def _uo37_postback_feature(pact: str, params: dict[str, list[str]], action: str) -> str | None:
+    if pact in ("sm", "sw"):
+        k = (params.get("k") or [""])[0]
+        return {"in": "stock.receive", "out": "stock.deduct", "adjust": "stock.adjust"}.get(k)
+    if pact in TRANSFER_ACTS:
+        return "stock.transfer"
+    if pact == "spc":
+        return "products.spec"
+    if pact in RESERVE_ACTS:
+        return "stock.reserve"
+    if pact in LOGI_ACTS:
+        return "logistics.manage" if pact in ("lgn", "lgp") else "logistics.view"
+    if pact in EXPENSE_ACTS:
+        return "expenses.use"
+    if pact in QW_ACTS:
+        return "quote.use"
+    if pact in OCR_ACTS:
+        return "ocr.manage"
+    if pact in RMA_ACTS:
+        return "rma.manage"
+    if pact in ST_ACTS:
+        return "stocktake.approve"
+    if pact in PO_ACTS:
+        return "po.receive"
+    if pact in PP_ACTS:
+        return "promptpay.use"
+    if pact in PHOTO_DELETE_ACTS or pact in ("cp_ok", "cp_no", "pe", "ef", "ex"):
+        return "products.edit"
+    if pact in ("pda", "pdo", "pdr", "pdc"):
+        return "products.delete"
+    if pact == "rp" or action == "rp":
+        return "reports.movement"
+    return None
+
+_UO37_CMD_FEATURES = {
+    "search": "stock.view",
+    "receive": "stock.receive", "adjust": "stock.adjust", "deduct": "stock.deduct",
+    "transfer": "stock.transfer", "transfer_start": "stock.transfer",
+    "reserve": "stock.reserve", "release": "stock.reserve", "reservations": "stock.reservations",
+    "low_stock": "stock.low", "summary": "stock.summary",
+    "report": "reports.movement", "product_category_report": "reports.category",
+    "create_product": "products.edit", "bind_photo": "products.edit", "delete_photo": "products.edit",
+    "edit_product": "products.edit", "delete_product": "products.delete", "spec": "products.spec",
+    "logi_list": "logistics.view", "logi_status": "logistics.view",
+    "logi_create": "logistics.manage", "logi_photo": "logistics.manage",
+    "ocr_start": "ocr.manage", "ocr_list": "ocr.manage", "accounting_summary": "ocr.manage",
+    "acct_create": "ocr.manage",
+    "expense_menu": "expenses.use", "expense_start": "expenses.use", "expense_list": "expenses.use",
+    "expense_summary": "expenses.use",
+    "rma_list": "rma.view", "rma_create": "rma.create", "rma_photo": "rma.create",
+    "rma_quarantine": "rma.view",
+    "st_list": "stocktake.view", "st_open": "stocktake.count", "st_count": "stocktake.count",
+    "st_submit": "stocktake.count",
+    "po_list": "po.view", "po_receive": "po.receive",
+    "ar_aging": "ar.view", "ar_outstanding_report": "ar.view",
+    "quote_list": "quote.use", "quote_create": "quote.use",
+    "promptpay_qr": "promptpay.use",
+}
+
+
+def _uo37_command_feature(text: str, cmd: Any) -> str | None:
+    return _UO37_CMD_FEATURES.get(getattr(cmd, "kind", ""))
+
+
+def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
+    """Feature(s) required for an API path; any one is enough. None = not gated here."""
+    m = method.upper()
+    p = path.rstrip("/") or "/"
+    if p.startswith("/api/admin/permissions"):
+        return None  # checked admin-only inside the endpoints
+    if p.startswith("/api/admin/rma"):
+        if p.endswith("/action") or p.endswith("/quarantine"):
+            return ("rma.manage",) if not p.endswith("/quarantine") else ("rma.view", "rma.manage")
+        if m == "POST":
+            return ("rma.create",)
+        return ("rma.view",)
+    if p.startswith("/api/admin/stocktake") or p == "/api/admin/export/stocktake":
+        if p.endswith("/approve"):
+            return None  # locked admin approval checked inside
+        if m in ("POST", "DELETE"):
+            return ("stocktake.count",)
+        return ("stocktake.view",)
+    if p.startswith("/api/admin/po") or p.startswith("/api/admin/suppliers") or p == "/api/admin/export/po":
+        if p.endswith("/receive"):
+            return ("po.receive",)
+        if m in ("POST", "PUT", "DELETE"):
+            return ("po.manage",)
+        return ("po.view",)
+    if p.startswith("/api/admin/ar") or p == "/api/admin/export/ar":
+        if p.startswith("/api/admin/ar/promptpay") or p.endswith("/promptpay-qr"):
+            return ("promptpay.use", "ar.view")
+        if m in ("POST", "PUT", "PATCH", "DELETE"):
+            return ("ar.manage",)
+        return ("ar.view", "ar.manage")
+    if p.startswith("/api/admin/quote") or p.startswith("/api/admin/quotes") or p == "/api/admin/export/quotes":
+        if p.endswith("/promptpay-qr"):
+            return ("promptpay.use", "quote.use")
+        return ("quote.use",)
+    if p.startswith("/api/admin/logistics") or p == "/api/admin/export/shipments":
+        if p == "/api/admin/logistics/me":
+            return None
+        if m in ("POST", "PUT", "PATCH", "DELETE"):
+            return ("logistics.manage",)
+        return ("logistics.view", "logistics.manage")
+    if p.startswith("/api/admin/ocr") or p in ("/api/admin/export/ocr", "/api/admin/export/accounting"):
+        if p == "/api/admin/ocr/me":
+            return None
+        return ("ocr.manage",)
+    if p.startswith("/api/my/expenses") or p == "/api/admin/expenses" and m == "GET":
+        return ("expenses.use",)
+    if p == "/api/admin/products/category-report":
+        return ("reports.category",)
+    if p.startswith("/api/admin/catalog/import"):
+        return ("products.import",)
+    if p == "/api/admin/alerts/low-stock":
+        return ("stock.low", "products.edit", "products.delete")
+    return None
+
+
+def _uo37_norm(text: str) -> str:
+    return " ".join(str(text or "").translate(THAI_DIGITS).split())
+
+
+async def _uo37_permission_command(text: str, user: dict[str, Any], line_user_id: str | None,
+                                  s: Settings) -> list[dict[str, Any]] | None:
+    t = _uo37_norm(text)
+    low = t.lower()
+    # Bare "สิทธิ์" / "สิทธิ" stay menu triggers (existing behaviour); "ตั้งสิทธิ์" opens permission settings.
+    mine = low in ("สิทธิ์ของฉัน", "สิทธิของฉัน", "my permissions")
+    admin_cmd = low in ("ตั้งสิทธิ์", "ตั้งสิทธิ", "สิทธิ์การใช้งาน") or \
+        low.startswith(("ตั้งสิทธิ์ ", "ตั้งสิทธิ ", "สิทธิ์ ", "สิทธิ "))
+    if not mine and not admin_cmd:
+        return None
+    await permissions.ensure_loaded()
+    if mine:
+        await _log(text, user, line_user_id, None, "perm_mine")
+        return [_uo37_user_card(user, own=True)]
+    if not (user.get("role") == "admin" and user.get("is_active", True)):
+        await _log(text, user, line_user_id, None, "perm_admin_forbidden")
+        return [flex.text_message("⛔ ตั้งค่าสิทธิ์ได้เฉพาะผู้ดูแลระบบ (admin) เท่านั้น\nพิมพ์  สิทธิ์ของฉัน  เพื่อดูสิทธิ์ของบัญชีคุณ")]
+    arg = ""
+    for pre in ("ตั้งสิทธิ์", "ตั้งสิทธิ", "สิทธิ์การใช้งาน", "สิทธิ์", "สิทธิ"):
+        if low.startswith(pre):
+            arg = t[len(pre):].strip()
+            break
+    await _log(text, user, line_user_id, None, "perm_admin_view")
+    if arg:
+        target = await db.get_user_by_username(arg)
+        if target is None:
+            users = await db.list_users_with_warehouses()
+            target = next((u for u in users if str(u.get("full_name") or "").strip() == arg), None)
+        if target is None:
+            return [flex.text_message(f"ไม่พบผู้ใช้ \"{arg}\" ครับ\nพิมพ์  สิทธิ์ <ชื่อผู้ใช้>  เช่น  สิทธิ์ user1")]
+        return [_uo37_user_card(target, own=False, s=s)]
+    return [_uo37_roles_card(s)]
+
+
+def _uo37_uri_button(s: Settings | None, label: str, path: str) -> dict[str, Any] | None:
+    url = _web_url(s, path) if s is not None else None
+    if not url:
+        return None
+    return {"type": "button", "style": "primary", "height": "sm",
+            "action": {"type": "uri", "label": label[:20], "uri": url}}
+
+
+def _uo37_roles_card(s: Settings) -> dict[str, Any]:
+    matrix = permissions.role_matrix()
+    body: list[dict[str, Any]] = [
+        {"type": "text", "text": "🔐 สิทธิ์การใช้งานตามกลุ่ม", "weight": "bold", "size": "lg"},
+        {"type": "text", "text": "สรุปจำนวนเมนูที่แต่ละกลุ่มใช้ได้ (ไม่รวมเมนูที่ล็อกเฉพาะ admin)",
+         "size": "xs", "wrap": True, "color": "#666666"},
+    ]
+    editable = [f for f in permissions.FEATURES if not f["locked"]]
+    for role in ("sales", "warehouse", "viewer"):
+        n = sum(1 for f in editable if matrix[role][f["key"]]["allowed"])
+        changed = sum(1 for f in editable if matrix[role][f["key"]]["source"] == "role")
+        body.append({"type": "text", "size": "sm", "wrap": True,
+                     "text": f"• {permissions.ROLE_LABELS[role]}: ใช้ได้ {n}/{len(editable)} เมนู"
+                              + (f" (ปรับเอง {changed})" if changed else " (ค่าเริ่มต้น)")})
+    body.append({"type": "text", "size": "xs", "wrap": True, "color": "#666666",
+                 "text": "ดูรายคน: พิมพ์  สิทธิ์ <ชื่อผู้ใช้>\nแก้ไข: เปิดหน้าเว็บ /admin/users → แท็บ 🔐 สิทธิ์การใช้งาน"})
+    bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "spacing": "sm",
+                                                          "contents": body}}
+    btn = _uo37_uri_button(s, "🔐 เปิดหน้าตั้งค่าสิทธิ์", "/admin/users?tab=permissions")
+    if btn:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [btn]}
+    return flex._flex("สิทธิ์การใช้งาน", bubble) if hasattr(flex, "_flex") else {
+        "type": "flex", "altText": "สิทธิ์การใช้งาน", "contents": bubble}
+
+
+def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None) -> dict[str, Any]:
+    role = user.get("role")
+    src_th = {"admin": "admin", "user": "เฉพาะคน", "legacy": "เฉพาะคน", "role": "กลุ่ม", "default": "ค่าเริ่มต้น",
+              "locked": "ล็อก", "inactive": "ปิดใช้งาน"}
+    title = "🔐 สิทธิ์ของฉัน" if own else f"🔐 สิทธิ์ของ {user.get('username')}"
+    body: list[dict[str, Any]] = [
+        {"type": "text", "text": title, "weight": "bold", "size": "lg"},
+        {"type": "text", "size": "xs", "color": "#666666", "wrap": True,
+         "text": f"{user.get('full_name') or ''} · {permissions.ROLE_LABELS.get(role, role)}"
+                  + ("" if user.get("is_active", True) else " · ปิดใช้งาน")},
+        {"type": "separator", "margin": "sm"},
+    ]
+    allowed, denied = [], []
+    for f in permissions.FEATURES:
+        if f["locked"] and role != "admin":
+            continue
+        e = permissions.explain(user, f["key"])
+        (allowed if e["allowed"] else denied).append(f"{f['label']} ({src_th.get(e['source'], e['source'])})")
+    body.append({"type": "text", "text": "✅ ใช้ได้", "weight": "bold", "size": "sm", "margin": "sm"})
+    body += [{"type": "text", "text": "• " + x, "size": "xs", "wrap": True} for x in allowed] or [
+        {"type": "text", "text": "- ไม่มี -", "size": "xs"}]
+    if denied:
+        body.append({"type": "text", "text": "⛔ ใช้ไม่ได้", "weight": "bold", "size": "sm", "margin": "sm"})
+        body += [{"type": "text", "text": "• " + x, "size": "xs", "wrap": True} for x in denied]
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "spacing": "xs", "contents": body}}
+    if not own:
+        btn = _uo37_uri_button(s, "🔐 แก้ไขสิทธิ์บนเว็บ", "/admin/users?tab=permissions")
+        if btn:
+            bubble["footer"] = {"type": "box", "layout": "vertical", "contents": [btn]}
+    return flex._flex(title, bubble) if hasattr(flex, "_flex") else {"type": "flex", "altText": title, "contents": bubble}
+
 
 
 app = create_app()

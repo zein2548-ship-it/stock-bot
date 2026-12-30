@@ -936,7 +936,11 @@
           var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
           state.me = data.user;
           $("loginPassword").value = "";
-          if (data.user.role !== "admin") { showForbidden(data.user); return; }
+          if (data.user.role !== "admin") {
+            var meAfter = await api("/api/admin/me").catch(function () { return {}; });
+            if (!meAfter.canManageStock) { showForbidden(data.user); return; }
+            state.perms = meAfter.permissions || {};
+          }
           showDash();
           await loadBase();
           setTab("inv");
@@ -1475,7 +1479,8 @@
         try {
           var data = await api("/api/admin/me");
           state.me = data.user;
-          if (data.user.role !== "admin") { showForbidden(data.user); return; }
+          state.perms = data.permissions || {};
+          if (data.user.role !== "admin" && !data.canManageStock) { showForbidden(data.user); return; }
           showDash();
           await loadBase();
           if (location.pathname === "/admin/warehouses") {
