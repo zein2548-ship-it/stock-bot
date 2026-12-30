@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
+import unicodedata
 from typing import Any
 
 log = logging.getLogger("stockbot.permissions")
@@ -100,7 +102,11 @@ _CACHE: dict[str, Any] = {"at": 0.0, "loaded": False, "roles": {}, "users": {}, 
 CACHE_TTL = 0.0  # reload on each ensure_loaded so legacy toggles and other instances apply immediately
 
 
+_LOAD_STATE = {"started": 0, "applied": 0, "invalidated": 0}
+
+
 def invalidate() -> None:
+    _LOAD_STATE["invalidated"] += 1
     _CACHE["loaded"] = False
     _CACHE["at"] = 0.0
 
@@ -113,8 +119,12 @@ def _parse(raw: Any) -> dict[str, Any] | None:
         return None
 
 
-async def _load(conn: Any = None) -> None:
+async def _load(conn: Any = None) -> bool:
     from app import db
+
+    _LOAD_STATE["started"] += 1
+    load_seq = _LOAD_STATE["started"]
+    load_invalidation = _LOAD_STATE["invalidated"]
 
     roles: dict[str, dict[str, bool]] = {}
     users: dict[int, dict[str, Any]] = {}
@@ -215,8 +225,15 @@ async def _load(conn: Any = None) -> None:
             continue
         g = d.get("group")
         user_groups[tid] = str(g) if isinstance(g, str) and g else None
+    # A slower, older read must not overwrite a newer snapshot or undo a local write.
+    if load_invalidation != _LOAD_STATE["invalidated"]:
+        return False
+    if load_seq < _LOAD_STATE["applied"]:
+        return True
+    _LOAD_STATE["applied"] = load_seq
     _CACHE.update({"roles": roles, "users": users, "legacy": legacy, "groups": groups, "labels": labels,
                    "user_groups": user_groups, "next_group": next_group, "loaded": True, "at": time.monotonic()})
+    return True
 
 
 def _pool_key() -> Any:
@@ -241,7 +258,11 @@ async def ensure_loaded(force: bool = False, conn: Any = None) -> None:
     if not force and _CACHE["loaded"] and (time.monotonic() - _CACHE["at"]) < CACHE_TTL:
         return
     try:
-        await _load(conn)
+        for _attempt in range(5):
+            if await _load(conn) is not False:
+                break
+        else:
+            raise RuntimeError("permission settings changed repeatedly while loading")
         _CACHE["pool"] = pool
     except Exception as exc:  # DB error -> keep previous data of the same pool / defaults
         if _CACHE["loaded"] and _CACHE.get("pool") is pool:
@@ -487,26 +508,44 @@ def groups_public() -> list[dict[str, Any]]:
     return out
 
 
+_THAI_DIGITS = str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789")
+
+
+def normalize_group_name(name: Any) -> str:
+    """Equivalent Thai spellings (Sara Am, invisible characters, digits) compare as the same name."""
+    s = re.sub("[\u200b-\u200d\u2060\ufeff]", "", str(name or ""))
+    s = s.replace("\u0e4d\u0e32", "\u0e33")
+    s = unicodedata.normalize("NFC", s)
+    return " ".join(s.split()).casefold().translate(_THAI_DIGITS)
+
 def find_group_by_name(name: str) -> str | None:
-    want = " ".join(str(name or "").split()).lower()
+    want = normalize_group_name(name)
     for gid, g in (_CACHE.get("groups") or {}).items():
-        if " ".join(g["name"].split()).lower() == want:
+        if normalize_group_name(g["name"]) == want:
             return gid
     return None
 
 
+def resolve_group_ref(ref: Any) -> str | None:
+    """Resolve a custom group by stable id first, then by its display name."""
+    ref = str(ref or "").strip()
+    if ref in (_CACHE.get("groups") or {}):
+        return ref
+    return find_group_by_name(ref)
+
+
 def builtin_by_name(name: str) -> str | None:
-    want = " ".join(str(name or "").split()).lower()
+    want = normalize_group_name(name)
     for r in EDITABLE_ROLES:
-        if want in (role_label(r).lower(), ROLE_LABELS[r].lower(), r):
+        if want in (normalize_group_name(role_label(r)), normalize_group_name(ROLE_LABELS[r]), r):
             return r
-    if want in (ROLE_LABELS["admin"].lower(), "admin"):
+    if want in (normalize_group_name(ROLE_LABELS["admin"]), "admin"):
         return "admin"
     return None
 
 
 def _clean_name(name: Any) -> str:
-    n = " ".join(str(name or "").split())
+    n = " ".join(re.sub("[\u200b-\u200d\u2060\ufeff]", "", str(name or "")).split())
     if not n:
         raise ValueError("กรุณาใส่ชื่อกลุ่ม")
     if len(n) > GROUP_NAME_MAX:
@@ -515,12 +554,12 @@ def _clean_name(name: Any) -> str:
 
 
 def _check_unique(name: str, skip_gid: str | None = None, skip_role: str | None = None) -> None:
-    low = name.lower()
+    low = normalize_group_name(name)
     for r in ROLES:
-        if r != skip_role and low in (role_label(r).lower(), ROLE_LABELS[r].lower(), r):
+        if r != skip_role and low in (normalize_group_name(role_label(r)), normalize_group_name(ROLE_LABELS[r]), r):
             raise ValueError(f'มีกลุ่มชื่อ "{name}" อยู่แล้ว กรุณาใช้ชื่ออื่น')
     for gid, g in (_CACHE.get("groups") or {}).items():
-        if gid != skip_gid and g["name"].lower() == low:
+        if gid != skip_gid and normalize_group_name(g["name"]) == low:
             raise ValueError(f'มีกลุ่มชื่อ "{name}" อยู่แล้ว กรุณาใช้ชื่ออื่น')
 
 
@@ -661,3 +700,30 @@ def members_by_group() -> dict[str, list[int]]:
         if gid in out:
             out[gid].append(uid)
     return out
+
+
+async def set_user_group_with_base(uid: int, gid: str | None, actor_id: int, role: str | None = None) -> None:
+    """UO-40: assign a custom group and align the user's base role, or select a built-in group."""
+    from app import db
+
+    await ensure_loaded(force=True)
+    if gid:
+        resolved = resolve_group_ref(gid)
+        if not resolved:
+            raise ValueError("ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว) กรุณาเลือกกลุ่มใหม่")
+        gid = resolved
+        role = _CACHE["groups"][gid]["base"]
+    else:
+        gid = None
+    await db.set_user_permission_group(int(uid), gid, int(actor_id), role)
+    invalidate()
+    await ensure_loaded(force=True)
+
+
+def user_group_display(user: dict[str, Any]) -> str:
+    if user.get("role") == "admin":
+        return ROLE_LABELS["admin"]
+    g = user_group(int(user["id"]))
+    if g:
+        return f'{g["name"]} (ฐาน: {ROLE_LABELS[g["base"]]})'
+    return role_label(user.get("role"))

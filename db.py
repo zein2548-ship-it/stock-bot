@@ -514,6 +514,84 @@ def _duplicate_error(exc: Exception) -> AdminUserError:
     return AdminUserError("duplicate_username", "ชื่อผู้ใช้นี้มีอยู่แล้ว")
 
 
+async def _store_permission_group(conn: Any, user_id: int, gid: str | None, actor_id: int, role: str) -> None:
+    """Store a user's custom permission group inside the caller's transaction."""
+    import json
+    from app import permissions
+
+    gid = gid or None
+    if gid is not None:
+        if role == "admin":
+            raise AdminUserError("invalid_group", "ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่ม")
+        cur = await conn.execute(
+            "SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id DESC LIMIT 1",
+            (permissions.GROUPS_EVENT,))
+        row = await cur.fetchone()
+        data = (permissions._parse(row["raw_query"]) or {}) if row else {}
+        if gid not in (data.get("groups") or {}):
+            raise AdminUserError("invalid_group", "ไม่พบกลุ่มนี้ (อาจถูกลบไปแล้ว) กรุณาเลือกกลุ่มใหม่")
+    cur = await conn.execute(
+        "SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id DESC",
+        (permissions.USER_GROUP_EVENT,))
+    before = None
+    for row in await cur.fetchall():
+        d = permissions._parse(row["raw_query"]) or {}
+        try:
+            if int(d.get("target_user_id")) == int(user_id):
+                before = d.get("group") or None
+                break
+        except (TypeError, ValueError):
+            continue
+    if before == gid:
+        return
+    payload = json.dumps({"target_user_id": int(user_id), "group": gid, "by": int(actor_id)}, ensure_ascii=False)
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+        (int(actor_id), payload, permissions.USER_GROUP_EVENT))
+    audit = json.dumps({"scope": "user_group", "target_user_id": int(user_id), "from": before, "to": gid},
+                       ensure_ascii=False)
+    await conn.execute(
+        "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+        (int(actor_id), audit, permissions.AUDIT_EVENT))
+
+
+async def set_user_permission_group(user_id: int, gid: str | None, actor_id: int,
+                                    new_role: str | None = None) -> None:
+    """Assign a group and, when requested, change the base role atomically (non-admin users only)."""
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            cur = await conn.execute("SELECT role FROM users WHERE id = %s FOR UPDATE", (int(user_id),))
+            row = await cur.fetchone()
+            if not row:
+                raise ValueError("ไม่พบผู้ใช้นี้")
+            old_role = row["role"]
+            if old_role == "admin":
+                raise ValueError("ผู้ดูแลระบบ (admin) มีสิทธิ์เต็มเสมอ ไม่ต้องกำหนดกลุ่ม")
+            role = new_role or old_role
+            if role not in ("sales", "warehouse", "viewer"):
+                raise ValueError("ตำแหน่งไม่ถูกต้อง")
+            if gid:
+                import json
+                cur = await conn.execute(
+                    "SELECT raw_query FROM chatbot_logs WHERE response_type = 'perm_groups_cfg' ORDER BY id DESC LIMIT 1")
+                grow = await cur.fetchone()
+                g = ((json.loads(grow["raw_query"]).get("groups") or {}).get(gid)) if grow else None
+                if not g or g.get("base") != role:
+                    raise ValueError("ไม่พบกลุ่มนี้หรือตำแหน่งพื้นฐานไม่ตรงกัน กรุณาเลือกกลุ่มใหม่")
+            try:
+                await _store_permission_group(conn, int(user_id), gid, int(actor_id), role)
+            except AdminUserError as exc:
+                raise ValueError(exc.message) from exc
+            if role != old_role:
+                await conn.execute("UPDATE users SET role = %s, updated_at = NOW() WHERE id = %s",
+                                   (role, int(user_id)))
+                if role in ("sales", "warehouse"):
+                    await conn.execute("UPDATE user_warehouses SET can_receive = %s WHERE user_id = %s",
+                                       (role == "warehouse", int(user_id)))
+                else:
+                    await conn.execute("DELETE FROM user_warehouses WHERE user_id = %s", (int(user_id),))
+
+
 async def create_user(
     username: str,
     email: str | None,
@@ -521,6 +599,7 @@ async def create_user(
     full_name: str,
     role: str,
     warehouse_codes: list[str] | None = None,
+    permission_change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Insert a user (+ warehouse permissions for role 'warehouse') in one transaction."""
     from psycopg.errors import UniqueViolation
@@ -555,6 +634,9 @@ async def create_user(
                 row = await cur.fetchone()
                 user_id = int(row["id"])
                 await _replace_user_warehouses(conn, user_id, role, codes)
+                if permission_change is not None and permission_change.get("group"):
+                    await _store_permission_group(conn, user_id, permission_change["group"],
+                                                  int(permission_change["actor"]), role)
     except UniqueViolation as exc:
         raise _duplicate_error(exc) from exc
     return (await get_admin_user(user_id)) or {"id": user_id}
@@ -566,6 +648,7 @@ async def update_user(
     email: str | None,
     role: str,
     warehouse_codes: list[str] | None = None,
+    permission_change: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Update profile fields/role and replace warehouse assignments in one transaction."""
     from psycopg.errors import UniqueViolation
@@ -575,8 +658,9 @@ async def update_user(
     try:
         async with _get_pool().connection() as conn:
             async with conn.transaction():
-                cur = await conn.execute("SELECT id FROM users WHERE id = %s FOR UPDATE", (user_id,))
-                if not await cur.fetchone():
+                cur = await conn.execute("SELECT id, role FROM users WHERE id = %s FOR UPDATE", (user_id,))
+                old_user = await cur.fetchone()
+                if not old_user:
                     raise AdminUserError("not_found", "ไม่พบผู้ใช้นี้")
                 if email:
                     cur = await conn.execute(
@@ -591,6 +675,12 @@ async def update_user(
                     (full_name.strip(), email, role, user_id),
                 )
                 await _replace_user_warehouses(conn, user_id, role, codes)
+                if permission_change is not None:
+                    actor = int(permission_change["actor"])
+                    if permission_change.get("specified"):
+                        await _store_permission_group(conn, user_id, permission_change.get("group"), actor, role)
+                    elif old_user["role"] != role or role == "admin":
+                        await _store_permission_group(conn, user_id, None, actor, role)
     except UniqueViolation as exc:
         raise _duplicate_error(exc) from exc
     return (await get_admin_user(user_id)) or {"id": user_id}
