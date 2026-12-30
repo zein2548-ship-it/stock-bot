@@ -12073,7 +12073,7 @@ def _promptpay_card_for_amount(
     amt_dec = promptpay.normalize_amount(amount)
     amt_str = f"{amt_dec:.2f}"
     amt_text = f"{float(amt_dec):,.2f}"
-    base = (s.public_base_url or "").rstrip("/")
+    base = _web_base(s)
     qr_url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ref_label) if base else None
     img_pb = promptpay_postback(s.action_signing_secret, "ppimg", int(user["id"]), amt_str, ref_label[:40])
     return flex.promptpay_qr_card(
@@ -12229,7 +12229,7 @@ async def handle_promptpay_postback(
             amt_dec = promptpay.normalize_amount(tgt)
         except promptpay.PromptPayError:
             return [flex.text_message("⚠️ ยอดเงินไม่ถูกต้อง")]
-        base = (s.public_base_url or "").rstrip("/")
+        base = _web_base(s) or ""
         if not base.lower().startswith("https://"):
             return [flex.text_message("⚠️ ต้องตั้งค่า PUBLIC_BASE_URL เป็น https:// จึงจะส่งรูป QR ใน LINE ได้")]
         url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ext)
