@@ -124,6 +124,9 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    if cleaned in ("📱 พร้อมเพย์", "📱พร้อมเพย์"):
+        return Command("promptpay_qr", query="")
+
     # UO-23: AR aging / overdue bills (checked before search).
     if low in AR_WORDS:
         return Command("ar_aging")

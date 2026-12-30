@@ -103,6 +103,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     app = FastAPI(title="LINE OA Stock Bot", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 
+    @app.middleware("http")
+    async def learn_public_base(request: Request, call_next):
+        if not _RUNTIME_WEB_BASE.get("verified"):
+            _remember_request_base(request)
+        return await call_next(request)
+
     # ---------------------------------------------------------- basic routes
     @app.get("/health")
     async def health() -> dict[str, Any]:
@@ -196,6 +202,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         body = await request.body()
         if not verify_line_signature(s.line_channel_secret, body, x_line_signature):
             raise HTTPException(status_code=401, detail="invalid signature")
+        _remember_request_base(request, verified=True)
         try:
             payload = json.loads(body.decode("utf-8") or "{}")
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -1081,7 +1088,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/liff/config")
     async def liff_public_config(request: Request) -> JSONResponse:
         s: Settings = request.app.state.settings
-        return JSONResponse({"liffId": s.liff_id or "", "publicBaseUrl": s.public_base_url or "",
+        return JSONResponse({"liffId": s.liff_id or "", "publicBaseUrl": _web_base(s) or s.public_base_url or "",
                              "loginUrl": "/liff/login", "adminLoginUrl": "/admin/products"},
                             headers={"Cache-Control": "no-store"})
 
@@ -1491,7 +1498,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                              "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
                              "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
                              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled,
-                             "publicBaseUrl": request.app.state.settings.public_base_url or ""},
+                             "publicBaseUrl": _web_base(request.app.state.settings) or request.app.state.settings.public_base_url or ""},
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/logistics/shipments")
@@ -2246,6 +2253,9 @@ def _check_admin_csrf(request: Request) -> None:
         allowed = {(request.headers.get("host") or "").lower(), (request.url.netloc or "").lower()}
         if s.public_base_url:
             allowed.add(urlparse(s.public_base_url).netloc.lower())
+            configured = _normalize_web_base(s.public_base_url)
+            if configured:
+                allowed.add(urlparse(configured).netloc.lower())
         allowed.discard("")
         if urlparse(origin).netloc.lower() not in allowed:
             raise _admin_error(403, "คำขอมาจากแหล่งที่ไม่ได้รับอนุญาต (Origin ไม่ตรงกัน)")
@@ -3060,6 +3070,18 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         await _log(text, None, line_user_id, None, "login_prompt")
         return [flex.login_prompt_card(s.liff_url)]
 
+    if user is not None and line_user_id and await _pp_wait_load(user["id"], line_user_id):
+        pp_text = " ".join(text.translate(THAI_DIGITS).split())
+        if (cmd.kind in ("search", "empty")
+                or pp_text.lower() in ("ยกเลิก", "❌ ยกเลิก", "cancel")
+                or _PP_AMOUNT_RE.match(pp_text.lstrip("฿").strip())):
+            # End any competing logo mode already cleared above; the amount reply is consumed here.
+            if _can_use_promptpay(user):
+                return await _pp_wait_reply(text, user, line_user_id, s)
+        await _pp_wait_clear(user["id"], line_user_id)
+        if not _can_use_promptpay(user) and cmd.kind == "search":
+            return [flex.text_message("⛔ " + PP_FORBIDDEN_MSG)]
+
     if user is None:
         await _log(text, None, line_user_id, None, "not_logged_in")
         return [flex.login_prompt_card(s.liff_url)]
@@ -3401,6 +3423,9 @@ async def handle_postback(event: dict[str, Any], line_user_id: str | None, s: Se
         return [flex.login_prompt_card(s.liff_url)]
 
     pact = (params.get("act") or [""])[0]
+    if line_user_id and await _pp_wait_load(user["id"], line_user_id):
+        # Switching to another card action ends the pending amount prompt.
+        await _pp_wait_clear(user["id"], line_user_id)
     if pact in ("cp_ok", "cp_no"):
         return await handle_product_draft_postback(pact, params, user, line_user_id, s)
 
@@ -4107,6 +4132,9 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         buttons.append(("💼 รายงานลูกหนี้", "รายงานลูกหนี้คงเหลือ"))
     if quote_caps(user)["canView"]:
         buttons.append(("📄 ใบเสนอราคา", "ใบเสนอราคา"))
+    if _can_use_promptpay(user):
+        buttons.insert(0, ("📱 พร้อมเพย์", "พร้อมเพย์"))
+        can.append("QR พร้อมเพย์: กดปุ่ม  📱 พร้อมเพย์  แล้วพิมพ์ยอดเงิน  หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]")
     buttons.append(("📖 คู่มือวิธีใช้", "คู่มือ"))
     if await db.can_manage_ocr(user):
         buttons.append(("🧾 สแกนใบเสร็จ/สลิป", "สแกนเอกสาร"))
@@ -5722,8 +5750,7 @@ def _scan_page_url() -> str | None:
             return None
     if getattr(s, "liff_id", ""):
         return f"https://liff.line.me/{s.liff_id}/scan"
-    base = (getattr(s, "public_base_url", "") or "").rstrip("/")
-    return f"{base}/liff/scan" if base.startswith("https://") else None
+    return _web_url(s, "/liff/scan")
 
 
 
@@ -6063,7 +6090,7 @@ async def summary_messages(raw: str, user: dict[str, Any], line_user_id: str | N
     if wh_ids is not None and not wh_ids:
         return [flex.text_message(SALES_NO_WAREHOUSE_MSG)]
     data = await build_daily_summary(None, warehouse_ids=(sorted(wh_ids) if wh_ids is not None else None))
-    url = (s.public_base_url or "").rstrip("/") + "/admin/stock"
+    url = _web_url(s, "/admin/stock")
     await _log(raw, user, line_user_id, None, "summary_view")
     return [flex.daily_summary_card(data, url if user["role"] == "admin" else None)]
 
@@ -6182,7 +6209,7 @@ def _track_url(s: Settings, state: dict[str, Any]) -> str | None:
     token = state.get("track_token")
     if not token:
         return None
-    base = (s.public_base_url or "").rstrip("/")
+    base = _web_base(s) or (s.public_base_url or "").rstrip("/")
     return f"{base}/track/{token}" if base else f"/track/{token}"
 
 
@@ -6917,17 +6944,109 @@ def ocr_postback(secret: str, act: str, user_id: int, scan_id: str, wh: str = ""
     return urlencode(fields)
 
 
+_RUNTIME_WEB_BASE: dict[str, Any] = {"url": None, "verified": False}
+_URL_TRIM_CHARS = "".join(map(chr, [9, 10, 13, 32, 34, 39, 60, 62, 96, 160, 0xFEFF, 0x200B, 0x200C, 0x200D, 0x201C, 0x201D, 0x2018, 0x2019]))
+
+
+def _normalize_web_base(value: Any) -> str | None:
+    """Normalize a configured public address into an https origin, or return None if unusable."""
+    import ipaddress
+
+    v = "" if value is None else str(value)
+    for _ in range(5):
+        before = v
+        v = v.strip(_URL_TRIM_CHARS)
+        # Accidental copies of the dashboard label, e.g. "Value https://example.com".
+        v = re.sub(r"^(?:(?:PUBLIC_BASE_URL|RENDER_EXTERNAL_URL|RENDER_EXTERNAL_HOSTNAME|value|key)\s*[:=]\s*|value\s+)",
+                   "", v, flags=re.IGNORECASE)
+        if v == before:
+            break
+    if not v or any(ch.isspace() for ch in v) or chr(92) in v:
+        return None
+    scheme = ""
+    if v.startswith("//"):
+        v = v[2:]
+    m = re.match(r"^([A-Za-z][A-Za-z0-9+.-]*)://", v)
+    if m:
+        scheme = m.group(1).lower()
+        if scheme not in ("http", "https"):
+            return None
+        v = v[m.end():]
+    elif re.match(r"^[A-Za-z][A-Za-z0-9+.-]*:", v) and not re.match(r"^[A-Za-z0-9.-]+:\d+(?:[/?#]|$)", v):
+        return None
+    authority = re.split(r"[/?#]", v, maxsplit=1)[0]
+    if not authority or "@" in authority or "," in authority:
+        return None
+    try:
+        parsed = urlparse("https://" + authority)
+        host = (parsed.hostname or "").rstrip(".").lower()
+        port = parsed.port
+    except ValueError:
+        return None
+    if not host:
+        return None
+    if host == "localhost" or host.endswith(".localhost") or host.endswith(".local"):
+        return None
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        ip = None
+    if ip is not None:
+        if ip.is_loopback or ip.is_unspecified or ip.is_link_local or ip.is_multicast:
+            return None
+        host_out = f"[{ip.compressed}]" if ip.version == 6 else str(ip)
+    else:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            return None
+        labels = host.split(".")
+        if len(labels) < 2 or len(host) > 253:
+            return None
+        if any(not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label) for label in labels):
+            return None
+        host_out = host
+    if port is not None:
+        if port == 0:
+            return None
+        if port == 443 or (scheme == "http" and port == 80):
+            port = None
+    return f"https://{host_out}" + (f":{port}" if port else "")
+
+
 def _web_base(s: Settings) -> str | None:
-    """Public https base URL: PUBLIC_BASE_URL, or Render's automatic RENDER_EXTERNAL_URL when PUBLIC_BASE_URL is
-    unset/left at the localhost default."""
-    base = (s.public_base_url or "").rstrip("/")
-    if base.startswith("https://"):
-        return base
-    if not base or base.startswith("http://localhost") or base.startswith("http://127.0.0.1"):
-        render = (os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
-        if render.startswith("https://"):
-            return render
-    return None
+    """Public https base URL: normalized PUBLIC_BASE_URL, Render's automatic address,
+    or the address learned from incoming requests."""
+    candidates = (
+        getattr(s, "public_base_url", ""),
+        os.environ.get("RENDER_EXTERNAL_URL"),
+        os.environ.get("RENDER_EXTERNAL_HOSTNAME"),
+    )
+    for candidate in candidates:
+        base = _normalize_web_base(candidate)
+        if base:
+            return base
+    return _RUNTIME_WEB_BASE.get("url") or None
+
+
+def _remember_request_base(request: Request, *, verified: bool = False) -> None:
+    host = (request.headers.get("host") or "").strip()
+    if not host or any(c in host for c in "/?#@ ") or any(c.isspace() for c in host):
+        return
+    base = _normalize_web_base(host)
+    if not base:
+        return
+    proto = (request.headers.get("x-forwarded-proto") or "").split(",")[0].strip().lower()
+    hostname = (urlparse(base).hostname or "").lower()
+    if proto != "https" and request.url.scheme != "https" and not hostname.endswith(".onrender.com"):
+        return
+    current = _RUNTIME_WEB_BASE.get("url")
+    if verified:
+        _RUNTIME_WEB_BASE.update(url=base, verified=True)
+    elif not current or (not _RUNTIME_WEB_BASE.get("verified") and hostname.endswith(".onrender.com")
+                         and not (urlparse(current).hostname or "").endswith(".onrender.com")):
+        _RUNTIME_WEB_BASE["url"] = base
+    request.app.state.runtime_web_base = _RUNTIME_WEB_BASE["url"]
 
 
 def _web_url(s: Settings, path: str) -> str | None:
@@ -9109,7 +9228,8 @@ def _register_uo24(app: FastAPI) -> None:
             raise _admin_error(exc.status, exc.message) from exc
         out = _quote_out(q)
         s: Settings = request.app.state.settings
-        base = (s.public_base_url or "").rstrip("/") or str(request.base_url).rstrip("/")
+        base = (_web_base(s) or (s.public_base_url or "").rstrip("/")
+                or str(request.base_url).rstrip("/"))
         out["share_url"] = base + out["share_path"] if out.get("share_path") else None
         return JSONResponse({"ok": True, "quote": out}, headers={"Cache-Control": "no-store"})
 
@@ -12060,6 +12180,16 @@ def _verify_promptpay_postback(
     return tgt, ext
 
 
+def _pp_image_error(s: Settings) -> str:
+    configured = str(getattr(s, "public_base_url", "") or "").strip()
+    if configured and not _normalize_web_base(configured):
+        return ("ไม่สามารถแสดงรูป QR ได้ เนื่องจากค่า PUBLIC_BASE_URL ไม่ใช่ที่อยู่เว็บสาธารณะที่ใช้ได้ "
+                "และระบบหาที่อยู่สำรองไม่พบ กรุณาให้ผู้ดูแลระบบแก้ค่า PUBLIC_BASE_URL "
+                "ให้เหลือเฉพาะที่อยู่เว็บ https:// ของบอท")
+    return ("ไม่สามารถแสดงรูป QR ได้ เนื่องจากระบบยังไม่ทราบที่อยู่เว็บสาธารณะของบอท "
+            "กรุณาให้ผู้ดูแลระบบตั้งค่า PUBLIC_BASE_URL เป็นที่อยู่เว็บ https:// ของบอท")
+
+
 def _promptpay_card_for_amount(
     s: Settings,
     user: dict[str, Any],
@@ -12075,6 +12205,9 @@ def _promptpay_card_for_amount(
     amt_text = f"{float(amt_dec):,.2f}"
     base = _web_base(s)
     qr_url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ref_label) if base else None
+    if base and qr_url and len(qr_url) > 2000:
+        # The reference is display-only; omit it from the image URL if needed to stay within LINE limits.
+        qr_url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, "")
     img_pb = promptpay_postback(s.action_signing_secret, "ppimg", int(user["id"]), amt_str, ref_label[:40])
     return flex.promptpay_qr_card(
         amount_text=amt_text,
@@ -12083,6 +12216,7 @@ def _promptpay_card_for_amount(
         target_type_label=cfg.get("target_type_label") or "",
         ref_label=ref_label,
         qr_image_url=qr_url,
+        image_error=_pp_image_error(s) if not qr_url else None,
         image_only_postback=img_pb,
         web_url=_web_url(s, web_path) if web_path else None,
         web_label=web_label,
@@ -12155,6 +12289,122 @@ async def promptpay_setup_line_messages(
     )]
 
 
+# ================================================================== UO-36: guided PromptPay amount entry
+PP_WAIT_TYPE = "promptpay_amount_wait"
+PP_WAIT_CLEAR_TYPE = "promptpay_amount_clear"
+PP_WAIT_TTL_MINUTES = 30
+_PP_AMOUNT_RE = re.compile(r"^(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:บาท|฿|thb)?(?:\s+(.*))?$", re.IGNORECASE)
+
+
+async def _pp_wait_save(user_id: int, line_user_id: str) -> None:
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (int(user_id), line_user_id, "[promptpay] waiting for amount", PP_WAIT_TYPE),
+    )
+
+
+async def _pp_wait_clear(user_id: int, line_user_id: str | None) -> None:
+    if not line_user_id:
+        return
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (int(user_id), line_user_id, "[promptpay] amount entry ended", PP_WAIT_CLEAR_TYPE),
+    )
+
+
+async def _pp_wait_load(user_id: int, line_user_id: str | None) -> bool:
+    if not line_user_id:
+        return False
+    try:
+        row = await db.fetch_one(
+            """
+            SELECT response_type, user_id, created_at >= NOW() - make_interval(mins => %s) AS fresh
+            FROM chatbot_logs
+            WHERE line_user_id = %s AND response_type IN (%s, %s)
+            ORDER BY id DESC LIMIT 1
+            """,
+            (PP_WAIT_TTL_MINUTES, line_user_id, PP_WAIT_TYPE, PP_WAIT_CLEAR_TYPE),
+        )
+    except Exception:
+        log.exception("promptpay state lookup failed")
+        return False
+    return bool(isinstance(row, dict) and row.get("response_type") == PP_WAIT_TYPE
+                and row.get("fresh") and row.get("user_id") == user_id)
+
+
+def _pp_amount_prompt(error: str = "") -> dict[str, Any]:
+    text = (
+        "📱 สร้าง QR พร้อมเพย์\n"
+        "พิมพ์ยอดเงิน เช่น 1500 หรือ 1,500.50 [หมายเหตุ]\n"
+        "ตัวอย่าง: 1500 มัดจำ\n"
+        "หากไม่ต้องการสร้าง ให้พิมพ์ ยกเลิก (ระบบรอรับยอดเงิน 30 นาที)"
+    )
+    msg = flex.text_message((f"⚠️ {error}\n\n" if error else "") + text)
+    choices = [("100 บาท", "100"), ("500 บาท", "500"), ("1,000 บาท", "1000"),
+               ("5,000 บาท", "5000"), ("❌ ยกเลิก", "ยกเลิก")]
+    msg["quickReply"] = {"items": [
+        {"type": "action", "action": {"type": "message", "label": label, "text": value}}
+        for label, value in choices
+    ]}
+    return msg
+
+
+async def _pp_wait_start(user: dict[str, Any], line_user_id: str) -> list[dict[str, Any]]:
+    uid = int(user["id"])
+    for getter, clearer in (
+        ("get_pending_stock", "clear_pending_stock"),
+        ("get_pending_transfer", "clear_pending_transfer"),
+        ("get_pending_edit", "clear_pending_edit"),
+    ):
+        try:
+            if await getattr(db, getter)(line_user_id, uid):
+                await getattr(db, clearer)(uid, line_user_id)
+        except Exception:
+            log.exception("promptpay: clearing %s failed", getter)
+    if await _qw_load(uid, line_user_id):
+        await _qw_clear(uid, line_user_id)
+    if await _dw_load(uid, line_user_id):
+        await _dw_clear(uid, line_user_id)
+    await _pp_wait_save(uid, line_user_id)
+    return [_pp_amount_prompt()]
+
+
+async def _pp_wait_reply(text: str, user: dict[str, Any], line_user_id: str,
+                         s: Settings) -> list[dict[str, Any]]:
+    uid = int(user["id"])
+    raw = " ".join(text.translate(THAI_DIGITS).split())
+    if raw.lower() in ("ยกเลิก", "❌ ยกเลิก", "cancel"):
+        await _pp_wait_clear(uid, line_user_id)
+        await _log(text, user, line_user_id, None, "promptpay_cancelled")
+        return [flex.text_message("❌ ยกเลิกการสร้าง QR พร้อมเพย์แล้วครับ")]
+    if not _can_use_promptpay(user):
+        await _pp_wait_clear(uid, line_user_id)
+        return [flex.text_message("⛔ " + PP_FORBIDDEN_MSG)]
+    if raw.startswith("฿"):
+        raw = raw[1:].strip()
+    m = _PP_AMOUNT_RE.match(raw)
+    if not m or not re.fullmatch(r"(?:\d+|\d{1,3}(?:,\d{3})+)(?:\.\d{1,2})?|\.\d{1,2}", m.group(1)):
+        return [_pp_amount_prompt("ยอดเงินไม่ถูกต้อง กรุณาพิมพ์เป็นตัวเลข")]
+    try:
+        promptpay.normalize_amount(m.group(1))
+    except (promptpay.PromptPayError, ArithmeticError):
+        return [_pp_amount_prompt("ยอดเงินไม่ถูกต้อง กรุณาระบุยอดเงินมากกว่า 0 และไม่เกิน 99,999,999.99 บาท")]
+
+    cfg = await _get_promptpay_cfg(s)
+    await _pp_wait_clear(uid, line_user_id)
+    if not cfg["configured"]:
+        return [flex.promptpay_setup_card(
+            cfg,
+            title="⚠️ ยังไม่ได้ตั้งค่าพร้อมเพย์รับเงิน",
+            note="ผู้ดูแลระบบสามารถตั้งค่าได้ทันทีด้วยคำสั่งด้านล่าง หรือที่หน้าเว็บ /admin/quote",
+            web_url=_web_url(s, "/admin/quote"),
+        )]
+    amt = promptpay.normalize_amount(m.group(1))
+    ref = (m.group(2) or "").strip()[:80]
+    await _log(text, user, line_user_id, None, "promptpay_qr_generated")
+    return [_promptpay_card_for_amount(s, user, cfg, amt, ref_label=ref)]
+
+
 async def promptpay_qr_line_messages(
     cmd: Command,
     text: str,
@@ -12178,12 +12428,9 @@ async def promptpay_qr_line_messages(
 
     raw = (cmd.query or "").strip()
     if not raw:
-        return [flex.text_message(
-            "📱 วิธีสร้าง QR พร้อมเพย์แบบล็อกยอดอัตโนมัติ:\n"
-            "• พร้อมเพย์ 1500\n"
-            "• พร้อมเพย์ 1,500.50 มัดจำงาน\n"
-            "• qr 2500 ค่าสินค้า"
-        )]
+        if line_user_id:
+            return await _pp_wait_start(user, line_user_id)
+        return [_pp_amount_prompt()]
 
     # Extract leading numeric amount (optional trailing บาท/฿/THB) and optional note
     m_amt = re.match(r"^(\d[\d,]*(?:\.\d{1,2})?|\.\d{1,2})\s*(?:บาท|฿|thb)?(?:\s+(.*))?$", raw, re.IGNORECASE)
@@ -12231,7 +12478,7 @@ async def handle_promptpay_postback(
             return [flex.text_message("⚠️ ยอดเงินไม่ถูกต้อง")]
         base = _web_base(s) or ""
         if not base.lower().startswith("https://"):
-            return [flex.text_message("⚠️ ต้องตั้งค่า PUBLIC_BASE_URL เป็น https:// จึงจะส่งรูป QR ใน LINE ได้")]
+            return [flex.text_message("⚠️ " + _pp_image_error(s))]
         url = promptpay.build_signed_qr_url(base, s.action_signing_secret, amt_dec, ext)
         await _log(f"[postback] ppimg {amt_dec:.2f}", user, line_user_id, None, "promptpay_qr_image_sent")
         return [{"type": "image", "originalContentUrl": url, "previewImageUrl": url}]
@@ -12439,7 +12686,9 @@ def _register_uo34(app: FastAPI) -> None:
             payload = promptpay.build_promptpay_payload(cfg["promptpay_id"], amt)
         except promptpay.PromptPayError:
             return JSONResponse({"ok": False, "detail": "ยอดเงินไม่ถูกต้อง"}, status_code=400, headers=img_headers)
-        return Response(content=promptpay.render_qr_png(payload), media_type="image/png", headers=img_headers)
+        modules = len(promptpay.encode_qr_matrix(payload)) + 8
+        scale = max(2, min(20, 1000 // modules))
+        return Response(content=promptpay.render_qr_png(payload, scale=scale), media_type="image/png", headers=img_headers)
 
 
 app = create_app()

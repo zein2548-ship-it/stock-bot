@@ -1838,7 +1838,7 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         "เพิ่มสินค้าโดยค้นหา SKU/ชื่อ ระบบใส่รูปหลัก ราคาขาย และหน่วยให้อัตโนมัติ · เพิ่มรายการพิมพ์เองได้ เช่น ค่าขนส่ง",
         "ส่วนลดรายบรรทัด/ท้ายบิล (บาทหรือ %), VAT 7% แบบแยก/รวม/ไม่มี และตัวหนังสือจำนวนเงินภาษาไทย",
         "ส่งลิงก์ให้ลูกค้า: กด 🔗 สร้างลิงก์ลูกค้า แล้วส่ง /quote/... · ศูนย์อนุมัติแอดมิน: พิมพ์  รออนุมัติ",
-        "📱 QR พร้อมเพย์ล็อกยอด: พิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]  · ตั้งค่า (admin):  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>",
+        "📱 QR พร้อมเพย์ล็อกยอด (admin และฝ่ายขาย): กด  📱 พร้อมเพย์  ใน  เมนู  แล้วพิมพ์ยอดเงิน หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]  · ยกเลิก:  ยกเลิก  · ตั้งค่า (admin):  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>",
     ], "buttons": [("📄 ใบเสนอราคา", "ใบเสนอราคา")]},
 ]
 
@@ -3470,9 +3470,10 @@ def promptpay_qr_card(
     image_only_postback: str | None = None,
     web_url: str | None = None,
     web_label: str = "📄 เปิดหน้าเว็บ",
+    image_error: str | None = None,
 ) -> dict[str, Any]:
     """LINE Flex card showing a PromptPay QR with locked exact THB amount."""
-    is_https = bool(qr_image_url and qr_image_url.lower().startswith("https://"))
+    is_https = bool(qr_image_url and qr_image_url.lower().startswith("https://") and len(qr_image_url) <= 2000)
     body: list[dict[str, Any]] = [
         _txt("📱 QR พร้อมเพย์ (ล็อกยอดอัตโนมัติ)", size="xs", weight="bold", color="#003D6A"),
         _txt(f"{amount_text} บาท", size="xxl", weight="bold", color="#003D6A", margin="xs"),
@@ -3499,7 +3500,13 @@ def promptpay_qr_card(
         })
     if not is_https:
         body.append(_txt(
-            "หมายเหตุ: ต้องตั้ง PUBLIC_BASE_URL เป็น https:// เพื่อให้ LINE แสดงรูป QR ได้",
+            "หมายเหตุ: " + (
+                "ไม่สามารถแสดงรูป QR ได้ เนื่องจากลิงก์รูปยาวเกินที่ LINE รองรับ กรุณาย่อหมายเหตุแล้วสร้าง QR ใหม่"
+                if qr_image_url and len(qr_image_url) > 2000 else
+                "ไม่สามารถแสดงรูป QR ได้ เนื่องจากลิงก์รูปไม่ใช่ https กรุณาแจ้งผู้ดูแลระบบตรวจสอบที่อยู่เว็บของบอท"
+                if qr_image_url else
+                image_error or "ไม่สามารถแสดงรูป QR ได้ เนื่องจากระบบยังไม่ทราบที่อยู่เว็บสาธารณะของบอท กรุณาให้ผู้ดูแลระบบตั้งค่า PUBLIC_BASE_URL"
+            ),
             size="xxs", color="#B45309", margin="md", wrap=True,
         ))
     else:
@@ -3530,8 +3537,9 @@ def promptpay_qr_card(
             "aspectRatio": "1:1",
             "aspectMode": "fit",
             "backgroundColor": "#FFFFFF",
-            "action": {"type": "uri", "label": "เปิดรูป QR", "uri": qr_image_url},
         }
+        if len(qr_image_url) <= 1000:
+            bubble["hero"]["action"] = {"type": "uri", "label": "เปิดรูป QR", "uri": qr_image_url}
     if footer:
         bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     alt = f"📱 QR พร้อมเพย์ {amount_text} บาท" + (f" ({ref_label})" if ref_label else "")
