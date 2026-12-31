@@ -55,7 +55,7 @@
   <section id="dashView" hidden>
     <header class="topbar">
       <div class="topbar-inner">
-        <h1>🏢 จัดการสาขาบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา</h1>
+        <h1>🏢 จัดการสาขาบริษัท</h1>
         <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
       </div>
     </header>
@@ -65,10 +65,9 @@
     <main class="page">
       <div id="msgBanner" class="banner" hidden></div>
 
-      <div class="tabs">
-        <button type="button" class="btn primary tab-btn" data-tab="branches">🏢 รายชื่อสาขา (CRUD)</button>
-        <button type="button" class="btn tab-btn" data-tab="groups">👥 สิทธิ์สาขาตามกลุ่ม</button>
-        <button type="button" class="btn tab-btn" data-tab="users">👤 สิทธิ์สาขารายบุคคล</button>
+      <div class="card" style="display:flex;gap:10px;justify-content:space-between;align-items:center;flex-wrap:wrap">
+        <span>สิทธิ์การเข้าถึงสาขาของกลุ่มและรายผู้ใช้ ตั้งค่าได้ในหน้าผู้ใช้และสิทธิ์</span>
+        <a class="btn primary" id="branchPermLink" href="/admin/users?tab=permissions" style="text-decoration:none">ไปกำหนดสิทธิ์สาขาที่หน้า ผู้ใช้และสิทธิ์</a>
       </div>
 
       <!-- TAB 1: BRANCH CRUD -->
@@ -108,45 +107,6 @@
         </div>
       </section>
 
-      <!-- TAB 2: GROUP BRANCH ACCESS -->
-      <section id="tabGroups" hidden>
-        <div class="card">
-          <h3 style="margin:0 0 8px;font-size:15px">👥 กำหนดสิทธิ์สาขาเริ่มต้นตามกลุ่ม / ตำแหน่ง</h3>
-          <p class="hint" style="margin:0 0 10px">เลือกกลุ่มแล้วติ๊กสิทธิ์ ดู / แก้ไข (รวมสร้าง) / ลบ ในแต่ละสาขา · ผู้ดูแลระบบ (admin) มีสิทธิ์ทุกสาขาเสมอ</p>
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
-            <select id="grpSelect"></select>
-            <button type="button" class="btn green" id="grpSaveBtn">💾 บันทึกสิทธิ์กลุ่ม</button>
-          </div>
-          <div style="overflow-x:auto">
-            <table>
-              <thead><tr><th>สาขา</th><th>ดู</th><th>แก้ไข / เพิ่ม</th><th>ลบ</th></tr></thead>
-              <tbody id="grpMatrix"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
-
-      <!-- TAB 3: PER-USER BRANCH ACCESS -->
-      <section id="tabUsers" hidden>
-        <div class="card">
-          <h3 style="margin:0 0 8px;font-size:15px">👤 กำหนดสิทธิ์สาขารายบุคคล</h3>
-          <p class="hint" style="margin:0 0 10px">การกำหนดเองรายบุคคลจะแทนที่ค่าเริ่มต้นของกลุ่ม · หากเลือก "กำหนดเอง" และไม่ติ๊กสาขาใด ผู้ใช้จะไม่เห็นข้อมูลสาขาใดเลย</p>
-          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
-            <select id="usrSelect"></select>
-            <select id="usrMode">
-              <option value="inherit">ใช้สิทธิ์ตามกลุ่ม</option>
-              <option value="custom">กำหนดสิทธิ์สาขาเอง</option>
-            </select>
-            <button type="button" class="btn green" id="usrSaveBtn">💾 บันทึกสิทธิ์ผู้ใช้</button>
-          </div>
-          <div style="overflow-x:auto">
-            <table>
-              <thead><tr><th>สาขา</th><th>ดู</th><th>แก้ไข / เพิ่ม</th><th>ลบ</th></tr></thead>
-              <tbody id="usrMatrix"></tbody>
-            </table>
-          </div>
-        </div>
-      </section>
     </main>
   </section>
 
@@ -155,9 +115,6 @@
   (function () {
     var branches = [];
     var warehouses = [];
-    var groups = [];
-    var groupPerms = {};
-    var usersList = [];
     var editingCode = null;
 
     function $(id) { return document.getElementById(id); }
@@ -234,61 +191,6 @@
       });
     }
 
-    function renderMatrix(tbody, map, disabled) {
-      tbody.textContent = "";
-      branches.forEach(function (b) {
-        var acts = (map && map[b.code]) || { view: false, edit: false, delete: false };
-        var tr = el("tr"); tr.setAttribute("data-bcode", b.code);
-        tr.appendChild(el("td", "", b.name + " (" + b.code + (b.tax_branch_no ? " · " + b.tax_branch_no : "") + ")"));
-        ["view", "edit", "delete"].forEach(function (act) {
-          var td = el("td");
-          var cb = el("input"); cb.type = "checkbox"; cb.setAttribute("data-act", act); cb.checked = !!acts[act]; cb.disabled = !!disabled;
-          cb.addEventListener("change", function () {
-            var vCb = tr.querySelector('[data-act="view"]');
-            var eCb = tr.querySelector('[data-act="edit"]');
-            var dCb = tr.querySelector('[data-act="delete"]');
-            if (act === "delete" && cb.checked) { eCb.checked = true; vCb.checked = true; }
-            if (act === "edit" && cb.checked) { vCb.checked = true; }
-            if (act === "view" && !cb.checked) { eCb.checked = false; dCb.checked = false; }
-            if (act === "edit" && !cb.checked) { dCb.checked = false; }
-          });
-          td.appendChild(cb); tr.appendChild(td);
-        });
-        tbody.appendChild(tr);
-      });
-    }
-
-    function readMatrix(tbody) {
-      var out = {};
-      tbody.querySelectorAll("tr[data-bcode]").forEach(function (tr) {
-        var code = tr.getAttribute("data-bcode");
-        var v = tr.querySelector('[data-act="view"]').checked;
-        var e = tr.querySelector('[data-act="edit"]').checked;
-        var d = tr.querySelector('[data-act="delete"]').checked;
-        if (v || e || d) out[code] = { view: v, edit: e, delete: d };
-      });
-      return out;
-    }
-
-    function renderGroupTab() {
-      var sel = $("grpSelect"); var prev = sel.value; sel.textContent = "";
-      groups.forEach(function (g) { var o = el("option", "", g.name + (g.builtin ? "" : " (กลุ่มกำหนดเอง)")); o.value = g.key; sel.appendChild(o); });
-      if (prev && groups.some(function (g) { return g.key === prev; })) sel.value = prev;
-      var gk = sel.value;
-      renderMatrix($("grpMatrix"), groupPerms[gk] || {}, false);
-    }
-
-    async function loadUserBranch() {
-      var uid = $("usrSelect").value;
-      if (!uid) return;
-      try {
-        var d = await api("/api/admin/branches/users/" + encodeURIComponent(uid));
-        $("usrMode").value = d.override.mode || "inherit";
-        var isCustom = $("usrMode").value === "custom";
-        renderMatrix($("usrMatrix"), isCustom ? d.override.branches : d.effective, !isCustom);
-      } catch (err) { showMsg(err.message, false); }
-    }
-
     async function loadAll() {
       var bd = await api("/api/admin/branches?include_inactive=true");
       if (!bd.isAdmin) { showMsg("หน้านี้สำหรับผู้ดูแลระบบเท่านั้น", false); return; }
@@ -297,31 +199,7 @@
       renderWhCheckboxes([]);
       renderBranches();
 
-      var pd = await api("/api/admin/branches/permissions");
-      groups = pd.groups || [];
-      groupPerms = pd.groupPermissions || {};
-      renderGroupTab();
-
-      var ud = await api("/api/admin/users");
-      usersList = (ud.users || ud.items || []).filter(function (u) { return u.role !== "admin"; });
-      var usel = $("usrSelect"); var prevU = usel.value; usel.textContent = "";
-      usersList.forEach(function (u) {
-        var o = el("option", "", (u.full_name || u.username) + " (" + u.username + " · " + u.role + ")");
-        o.value = String(u.id); usel.appendChild(o);
-      });
-      if (prevU && usersList.some(function (u) { return String(u.id) === prevU; })) usel.value = prevU;
-      if (usersList.length) await loadUserBranch();
     }
-
-    document.querySelectorAll(".tab-btn").forEach(function (b) {
-      b.addEventListener("click", function () {
-        var t = b.getAttribute("data-tab");
-        document.querySelectorAll(".tab-btn").forEach(function (x) { x.classList.toggle("primary", x === b); });
-        $("tabBranches").hidden = t !== "branches";
-        $("tabGroups").hidden = t !== "groups";
-        $("tabUsers").hidden = t !== "users";
-      });
-    });
 
     $("brCancelBtn").addEventListener("click", resetForm);
     $("brForm").addEventListener("submit", async function (e) {
@@ -343,39 +221,6 @@
         }
         resetForm();
         await loadAll();
-      } catch (err) { showMsg(err.message, false); }
-    });
-
-    $("grpSelect").addEventListener("change", renderGroupTab);
-    $("grpSaveBtn").addEventListener("click", async function () {
-      var gk = $("grpSelect").value;
-      if (!gk) return;
-      try {
-        await api("/api/admin/branches/groups/" + encodeURIComponent(gk), {
-          method: "PUT", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ branches: readMatrix($("grpMatrix")) }),
-        });
-        showMsg("✅ บันทึกสิทธิ์สาขาของกลุ่มแล้ว", true);
-        await loadAll();
-      } catch (err) { showMsg(err.message, false); }
-    });
-
-    $("usrSelect").addEventListener("change", loadUserBranch);
-    $("usrMode").addEventListener("change", function () {
-      var isCustom = $("usrMode").value === "custom";
-      $("usrMatrix").querySelectorAll("input[type=checkbox]").forEach(function (cb) { cb.disabled = !isCustom; });
-    });
-    $("usrSaveBtn").addEventListener("click", async function () {
-      var uid = $("usrSelect").value;
-      if (!uid) return;
-      var mode = $("usrMode").value;
-      try {
-        await api("/api/admin/branches/users/" + encodeURIComponent(uid), {
-          method: "PUT", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ mode: mode, branches: mode === "custom" ? readMatrix($("usrMatrix")) : {} }),
-        });
-        showMsg("✅ บันทึกสิทธิ์สาขารายบุคคลแล้ว", true);
-        await loadUserBranch();
       } catch (err) { showMsg(err.message, false); }
     });
 

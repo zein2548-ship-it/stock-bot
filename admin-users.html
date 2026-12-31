@@ -250,6 +250,7 @@
           <select id="permUserPick" style="width:100%;padding:10px;font-size:16px;margin:6px 0 10px"></select>
           <div id="permUserGroupBox" style="border:1px solid #e3e8e5;border-radius:12px;padding:10px;margin-bottom:10px;background:#fafcfb"></div>
           <div id="permUserWhBox" style="border:1px solid #e3e8e5;border-radius:12px;padding:10px;margin-bottom:10px;background:#fafcfb"></div>
+          <div id="permUserBrBox" class="br-section"></div>
           <div id="permUserBox"></div>
           <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:10px">
             <button type="button" class="btn primary" id="permUserSave">💾 บันทึกสิทธิ์รายผู้ใช้</button>
@@ -303,6 +304,8 @@
         <div id="customWhEditor"></div>
         <p class="hint" style="margin:4px 0 0">ติ๊กคลังหรือสิทธิ์ใดก็ได้ ระบบจะเปลี่ยนเป็น "กำหนดคลังเฉพาะคนนี้" ให้อัตโนมัติ · กด <b>บันทึก</b> ด้านล่างเพื่อบันทึก</p>
       </div>
+
+      <div id="formBranchField" class="br-section"></div>
 
       <div id="pwFields">
         <label for="fPassword">รหัสผ่าน</label>
@@ -365,6 +368,181 @@
 
   <div id="toasts" aria-live="polite"></div>
 
+  <style>
+    .br-section { border:1px solid #dbeafe; border-radius:12px; padding:10px; margin:12px 0 10px; background:#f8fbff; min-width:0; }
+    .br-title { font-weight:700; font-size:15px; margin:0 0 4px; overflow-wrap:anywhere; }
+    .br-hint { font-size:12px; color:#4b5563; margin:4px 0 8px; line-height:1.5; }
+    .br-scroll { width:100%; overflow-x:auto; background:#fff; border:1px solid #e5e7eb; border-radius:10px; }
+    .br-table { width:100%; min-width:0 !important; border-collapse:collapse; table-layout:fixed; font-size:13px; }
+    .br-table th, .br-table td { padding:6px 2px !important; text-align:center; border-bottom:1px solid #eef0f2; vertical-align:middle; white-space:normal; overflow-wrap:anywhere; min-width:0 !important; }
+    .br-table th { background:#f4f7f5; font-size:12px; font-weight:600; }
+    .br-table .br-name { text-align:left; padding-left:8px !important; }
+    .br-code { display:block; color:#6b7280; font-size:11px; font-weight:400; }
+    .br-table tr:last-child td { border-bottom:0; }
+    .br-table tfoot td { background:#f9fafb; font-weight:600; }
+    .br-section .br-table input[type=checkbox] { width:18px; height:18px; padding:0; margin:3px auto; display:block; accent-color:#15803d; cursor:pointer; }
+    .br-section.inherited .br-table { background:#f9fafb; }
+    .br-section.inherited .br-table input[type=checkbox] { accent-color:#64748b; }
+    .br-section input:disabled { cursor:default; }
+    .br-modes { display:flex; gap:6px; margin:8px 0; }
+    .br-modes button { flex:1; min-height:38px; border:1px solid #d1d5db; background:#fff; border-radius:8px; font-size:14px; }
+    .br-modes button.active { background:#1d4ed8; border-color:#1d4ed8; color:#fff; font-weight:700; }
+    .br-chip { display:inline-block; margin-top:4px; padding:2px 8px; border-radius:999px; background:#e0f2fe; color:#075985; font-size:12px; font-weight:600; max-width:100%; overflow-wrap:normal; white-space:nowrap; word-break:normal; }
+    .br-group-pick { margin:4px 0 8px; }
+    @media (max-width:480px) {
+      .br-section { padding:8px; }
+      .br-table th { font-size:11px; }
+      .br-table .br-name { padding-left:5px !important; }
+    }
+  </style>
+  <script>
+  (function () {
+    var ACTS = [["view","ดู"],["edit","แก้ไข/เพิ่ม"],["delete","ลบ"]];
+    function make(tag, cls, text) {
+      var n=document.createElement(tag);
+      if(cls)n.className=cls;
+      if(text!==undefined && text!==null)n.textContent=String(text);
+      return n;
+    }
+    function clean(a) {
+      a=a||{};
+      var d=!!a.delete, e=!!a.edit||d;
+      return {view:!!a.view||e,edit:e,delete:d};
+    }
+    function clone(m) {
+      var o={};
+      Object.keys(m||{}).forEach(function(c){o[c]=clean(m[c]);});
+      return o;
+    }
+    function set(m,c,act,on) {
+      var a=clean(m[c]);
+      if(act==="all"){a={view:on,edit:on,delete:on};}
+      else {
+        a[act]=on;
+        if(on && act!=="view"){a.view=true; if(act==="delete")a.edit=true;}
+        if(!on && act==="view"){a.edit=false;a.delete=false;}
+        if(!on && act==="edit"){a.delete=false;}
+      }
+      m[c]=a;
+    }
+    function checkbox(label, checked, disabled, fn, attrs) {
+      var cb=document.createElement("input");
+      cb.type="checkbox"; cb.checked=!!checked; cb.disabled=!!disabled;
+      cb.setAttribute("aria-label",label);
+      cb.title=label;
+      Object.keys(attrs||{}).forEach(function(k){cb.setAttribute(k,attrs[k]);});
+      cb.addEventListener("change",function(){fn(cb.checked);});
+      var td=document.createElement("td");td.appendChild(cb);return td;
+    }
+    function all(m,c,act) {
+      var a=clean(m[c]);
+      return act==="all" ? ACTS.every(function(x){return a[x[0]];}) : a[act];
+    }
+    function table(list, map, disabled, changed) {
+      var wrap=make("div","br-scroll"), t=make("table","br-table");
+      var cg=document.createElement("colgroup");
+      ["32%","15%","20%","15%","18%"].forEach(function(w){var c=document.createElement("col");c.style.width=w;cg.appendChild(c);});
+      t.appendChild(cg);
+      var head=document.createElement("thead"), hr=document.createElement("tr");
+      ["สาขา","ดู","แก้ไข/เพิ่ม","ลบ","ทั้งหมด"].forEach(function(h,i){hr.appendChild(make("th",i===0?"br-name":"",h));});
+      head.appendChild(hr);t.appendChild(head);
+      var body=document.createElement("tbody");
+      list.forEach(function(b){
+        var tr=document.createElement("tr"), name=make("td","br-name",b.name);
+        name.appendChild(make("span","br-code",b.code));tr.appendChild(name);
+        ACTS.concat([["all","ทั้งหมด"]]).forEach(function(a){
+          tr.appendChild(checkbox(b.name+" · "+a[1],all(map,b.code,a[0]),disabled,function(on){
+            set(map,b.code,a[0],on);changed();
+          },{"data-br-code":b.code,"data-br-act":a[0]}));
+        });
+        body.appendChild(tr);
+      });
+      t.appendChild(body);
+      var foot=document.createElement("tfoot"), fr=document.createElement("tr");
+      fr.appendChild(make("td","br-name","ทั้งหมด"));
+      ACTS.concat([["all","ทั้งหมด"]]).forEach(function(a){
+        var on=list.length>0 && list.every(function(b){return all(map,b.code,a[0]);});
+        var some=list.some(function(b){return all(map,b.code,a[0]);});
+        var td=checkbox("ทุกสาขา · "+a[1],on,disabled||!list.length,function(v){
+          list.forEach(function(b){set(map,b.code,a[0],v);});changed();
+        },{"data-br-col":a[0]});
+        td.firstChild.indeterminate=!on && some;
+        fr.appendChild(td);
+      });
+      foot.appendChild(fr);t.appendChild(foot);wrap.appendChild(t);
+      return wrap;
+    }
+    function inherited(cfg,key) {
+      if(cfg && cfg.groups && cfg.groups[key])return clone(cfg.groups[key]);
+      var out={};
+      ((cfg&&cfg.branches)||[]).forEach(function(b){out[b.code]={view:b.code==="HQ",edit:b.code==="HQ",delete:b.code==="HQ"};});
+      return out;
+    }
+    // Draft: {mode, branches, touched}. Inherited values are displayed without editing them.
+    function userEditor(box,opts) {
+      box.textContent="";
+      box.className="br-section";
+      box.appendChild(make("div","br-title","🏢 สาขาของผู้ใช้นี้"));
+      var cfg=opts.config;
+      if(!cfg){box.appendChild(make("div","br-hint","ไม่สามารถโหลดข้อมูลสาขาได้ กรุณารีเฟรช"));return;}
+      var list=cfg.branches||[];
+      if(opts.admin){
+        var full={};list.forEach(function(b){full[b.code]={view:true,edit:true,delete:true};});
+        box.appendChild(make("div","br-hint","ผู้ดูแลระบบมีสิทธิ์ทุกสาขาเสมอ"));
+        box.appendChild(table(list,full,true,function(){}));
+        return;
+      }
+      var d=opts.draft;
+      var custom=d.mode==="custom";
+      if(!custom)box.classList.add("inherited");
+      var modes=make("div","br-modes");modes.setAttribute("role","group");modes.setAttribute("aria-label","รูปแบบสิทธิ์สาขา");
+      [["inherit","ตามกลุ่ม"],["custom","กำหนดเอง"]].forEach(function(p){
+        var b=make("button",d.mode===p[0]?"active":"",p[1]);b.type="button";
+        b.setAttribute("data-br-mode",p[0]);b.setAttribute("aria-pressed",d.mode===p[0]?"true":"false");
+        b.addEventListener("click",function(){
+          if(d.mode===p[0])return;
+          if(p[0]==="custom")d.branches=merge(d.branches,d.inactiveBase,opts.inherited);
+          d.mode=p[0];d.touched=true;opts.rerender();
+        });
+        modes.appendChild(b);
+      });
+      box.appendChild(modes);
+      box.appendChild(make("div","br-hint",custom
+        ? "กำหนดเอง: ใช้แทนสิทธิ์ของกลุ่ม · หากไม่ติ๊กสาขาใด ผู้ใช้จะไม่เห็นข้อมูลสาขาใดเลย"
+        : "ใช้สิทธิ์ตามกลุ่ม"+(opts.groupName?' "'+opts.groupName+'"':"")+" (อ่านอย่างเดียว) · หากติ๊กหรือเปลี่ยนสิทธิ์ ระบบจะเปลี่ยนเป็น กำหนดเอง ให้อัตโนมัติ"));
+      var shown=custom?d.branches:merge({},d.inactiveBase,opts.inherited);
+      box.appendChild(table(list,shown,false,function(){
+        d.mode="custom";d.branches=shown;d.touched=true;opts.rerender();
+      }));
+      box.appendChild(make("div","br-hint","แก้ไข/เพิ่ม จะเปิดสิทธิ์ดูให้อัตโนมัติ · ลบ จะเปิดสิทธิ์ดูและแก้ไข/เพิ่มให้อัตโนมัติ"));
+    }
+    function merge(a,b,c) {
+      return Object.assign(clone(a),clone(b),clone(c));
+    }
+    function draft(access) {
+      access=access||{};
+      var ov=access.override||{mode:"inherit",branches:{}};
+      var inactive={};
+      return {
+        mode:ov.mode==="custom"?"custom":"inherit",
+        branches:clone(ov.mode==="custom"?ov.branches:access.inherited),
+        inactiveBase:clone(ov.mode==="custom"?ov.branches:inactive),
+        touched:false
+      };
+    }
+    function chip(u) {
+      var list=u.branchVisible||[], text;
+      if(u.role==="admin")text="สาขา: ทุกสาขา";
+      else if(!list.length)text="สาขา: ไม่มี";
+      else text="สาขา: "+list[0].name+(list.length>1?" +"+(list.length-1):"");
+      var c=make("span","br-chip",text);
+      c.title=list.map(function(b){return b.name+" ("+b.code+")";}).join(", ")||"ไม่มีสิทธิ์เข้าถึงสาขา";
+      if(u.role!=="admin")c.title+=" · "+(u.branchAccess&&u.branchAccess.override.mode==="custom"?"กำหนดเอง":"ตามกลุ่ม");
+      return c;
+    }
+    window.BranchPermUI={clone:clone,table:table,inherited:inherited,userEditor:userEditor,draft:draft,chip:chip};
+  })();
+  </script>
   <script>
     (function () {
       "use strict";
@@ -463,6 +641,7 @@
         state.warehouses = wh.warehouses || [];
         state.users = data.users || [];
         state.groups = data.groups || [];
+        state.branchConfig = data.branchConfig || null;
         state.roleLabels = data.roleLabels || {};
         if (data.me) {
           var mine = state.users.filter(function (u) { return u.id === data.me; })[0];
@@ -672,11 +851,13 @@
           var tdUser = el("td");
           tdUser.appendChild(el("strong", "", u.username));
           if (isMe(u)) tdUser.appendChild(badge("you", "คุณ"));
+          tdUser.appendChild(el("br")); tdUser.appendChild(window.BranchPermUI.chip(u));
           tr.appendChild(tdUser);
           var tdName = el("td", "", u.full_name);
           if (u.email) tdName.appendChild(el("div", "hint", u.email));
           tr.appendChild(tdName);
-          var tdRole = el("td"); tdRole.appendChild(badge("role-" + u.role + " group-display", displayGroup(u))); tr.appendChild(tdRole);
+          var tdRole = el("td"); tdRole.appendChild(badge("role-" + u.role + " group-display", displayGroup(u)));
+          tr.appendChild(tdRole);
           tr.appendChild(el("td", "wh-list", warehouseText(u)));
           var tdLine = el("td"); tdLine.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม")); tr.appendChild(tdLine);
           var tdAct = el("td"); tdAct.appendChild(badge(u.is_active ? "on" : "off", u.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน")); tr.appendChild(tdAct);
@@ -701,6 +882,8 @@
           var roleWrap = el("div"); roleWrap.appendChild(badge("role-" + u.role + " group-display", displayGroup(u)));
           kvRow("กลุ่ม / ตำแหน่ง", roleWrap);
           kvRow("คลังที่เข้าได้", warehouseText(u));
+          var brWrap = el("div"); brWrap.appendChild(window.BranchPermUI.chip(u));
+          kvRow("สาขาที่เข้าได้", brWrap);
           var lineWrap = el("div"); lineWrap.appendChild(badge(u.line_linked ? "linked" : "unlinked", u.line_linked ? "เชื่อมแล้ว" : "ยังไม่เชื่อม"));
           kvRow("สถานะ LINE", lineWrap);
           kvRow("สิทธิ์สินค้า", permControls(u));
@@ -882,6 +1065,7 @@
         renderFormChoices();
         $("whField").hidden = !!custom || (role !== "warehouse" && role !== "sales");
         renderCustomWh();
+        renderFormBranches();
         var hints = {
           admin: "ผู้ดูแลระบบตัดสต็อกได้ครบทุกคลัง และเข้าหน้าจัดการผู้ใช้นี้ได้",
           warehouse: "พนักงานคลังตัดสต็อกได้เฉพาะคลังที่เลือกด้านล่าง",
@@ -893,6 +1077,23 @@
           : (hints[role] || "");
         if (!role) $("roleHint").textContent = "กลุ่มที่เลือกถูกลบแล้ว กรุณาเลือกกลุ่มใหม่";
         if (state.formSelf) $("roleHint").textContent = "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้";
+      }
+
+      function renderFormBranches() {
+        var box = $("formBranchField");
+        if (!box || !state.formBranches) return;
+        var choice = $("fRole").value || "";
+        var isCustomGroup = choice.indexOf("group:") === 0;
+        var key = isCustomGroup ? choice.slice(6) : choice;
+        var g = isCustomGroup ? customGroup(key) : null;
+        window.BranchPermUI.userEditor(box, {
+          config: state.branchConfig,
+          admin: choice === "admin",
+          draft: state.formBranches,
+          inherited: window.BranchPermUI.inherited(state.branchConfig, key),
+          groupName: g ? g.name : builtinLabel(key),
+          rerender: renderFormBranches
+        });
       }
 
       function resetPwVisibility(scope) {
@@ -925,6 +1126,7 @@
         $("fPassword2").value = "";
         buildWarehouseChecks(u ? u.warehouse_codes : []);
         initCustomWh(u);
+        state.formBranches = window.BranchPermUI.draft(u ? u.branchAccess : null);
         syncRoleUi();
         openDialog("userDialog");
         var dialogSeq = state.dialogSeq = (state.dialogSeq || 0) + 1;
@@ -941,6 +1143,7 @@
             populateFormRole(current);
             if (state.customWh && !state.customWh.touched) initCustomWh(fresh);
             else if (state.customWh) state.customWh.choice = current;
+            if (state.formBranches && !state.formBranches.touched) state.formBranches = window.BranchPermUI.draft(fresh.branchAccess);
             syncRoleUi();
           }
         }).catch(function (err) { handleApiError(err, "userFormError"); });
@@ -1067,6 +1270,9 @@
         if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) { showBanner("userFormError", "รูปแบบอีเมลไม่ถูกต้อง"); return; }
         var body = { full_name: fullName, email: email || null, role: role, warehouse_codes: codes };
         if (changedGroup) body.permission_group = custom ? choice.slice(6) : null;
+        if (role !== "admin" && state.formBranches && state.formBranches.touched) {
+          body.branch_override = { mode: state.formBranches.mode, branches: state.formBranches.mode === "custom" ? state.formBranches.branches : {} };
+        }
         if (custom && state.customWh) {
           var wd = state.customWh;
           var staying = editing && !changedGroup;
@@ -1309,7 +1515,7 @@
     async function loadRoles() {
       try {
         var d = await api("/api/admin/permissions/groups");
-        gdata = d; features = d.features; matrix = d.matrix; roleDraft = {}; groupDraft = {}; groupWhDraft = {};
+        gdata = d; features = d.features; matrix = d.matrix; roleDraft = {}; groupDraft = {}; groupWhDraft = {}; groupBrDraft = {};
         if (editing && editing.kind === "group" && !findGroup(editing.id)) editing = null;
         fillCopySelect();
         renderGroupList();
@@ -1333,7 +1539,8 @@
     function hasDraft() {
       return Object.keys(roleDraft).some(function (r) { return Object.keys(roleDraft[r]).length; }) ||
         Object.keys(groupDraft).some(function (g) { return Object.keys(groupDraft[g]).length; }) ||
-        Object.keys(groupWhDraft).length > 0;
+        Object.keys(groupWhDraft).length > 0 ||
+        Object.keys(groupBrDraft).length > 0;
     }
     function renderGroupList() {
       var box = $("grpList"); box.textContent = "";
@@ -1363,7 +1570,7 @@
         var acts = [
           btn(isEd ? "กำลังแก้ไข" : "⚙️ แก้ไขสิทธิ์", SMALL + (isEd ? "background:#dbeafe;" : ""), function () {
             if (hasDraft() && !confirm("มีการแก้ไขที่ยังไม่บันทึก ต้องการทิ้งแล้วไปแก้กลุ่มนี้หรือไม่?")) return;
-            roleDraft = {}; groupDraft = {}; groupWhDraft = {}; editing = { kind: "group", id: g.id }; renderGroupList(); renderRoles();
+            roleDraft = {}; groupDraft = {}; groupWhDraft = {}; groupBrDraft = {}; editing = { kind: "group", id: g.id }; renderGroupList(); renderRoles();
             $("permRolesBox").scrollIntoView({ behavior: "smooth", block: "start" });
           }),
           btn("✏️ เปลี่ยนชื่อ", SMALL, function () { renameGroup(g); }),
@@ -1444,6 +1651,57 @@
       store[c.id][key] = !cellVal(c, key);
       renderRoles();
     }
+    var BUI = window.BranchPermUI;
+    var groupBrDraft = {}, userBrDraft = null, groupBrPick = "sales";
+    function groupBrMap(cfg, key) {
+      var m = BUI.inherited(cfg,key);
+      var saved=(cfg.saved||{})[key]||{};
+      return Object.assign(BUI.clone(saved),m);
+    }
+    function renderGroupBranches(box) {
+      var cfg=gdata && gdata.branchConfig;
+      if(!cfg)return;
+      var sec=el("div",null,""); sec.className="br-section"; sec.id="grpBranchSection";
+      sec.appendChild(el("div","🏢 สิทธิ์สาขาของกลุ่ม","")); sec.firstChild.className="br-title";
+      var key;
+      if(editing && editing.kind==="group") key=editing.id;
+      else {
+        var lab=el("label","เลือกกลุ่มที่ต้องการกำหนดสิทธิ์สาขา","display:block;font-size:13px;margin:6px 0 4px");
+        var sel=document.createElement("select"); sel.id="grpBranchPick"; lab.htmlFor=sel.id; sel.className="br-group-pick";
+        var options=[];
+        (gdata.builtin||[]).forEach(function(b){if(b.id!=="admin")options.push([b.id,b.name+" (กลุ่มพื้นฐาน)"]);});
+        customGroups().forEach(function(g){options.push([g.id,g.name]);});
+        options.forEach(function(p){var o=document.createElement("option");o.value=p[0];o.textContent=p[1]+(groupBrDraft[p[0]]?" *":"");sel.appendChild(o);});
+        if(!options.some(function(p){return p[0]===groupBrPick;}))groupBrPick=options.length?options[0][0]:"sales";
+        sel.value=groupBrPick; key=groupBrPick;
+        sel.addEventListener("change",function(){groupBrPick=sel.value;renderRoles();});
+        sec.appendChild(lab);sec.appendChild(sel);
+      }
+      var gname=label(key), fg=findGroup(key);
+      if(fg)gname=fg.name;
+      var info='กลุ่ม "'+gname+'" · สมาชิกที่ใช้สิทธิ์ตามกลุ่มจะได้รับสิทธิ์นี้';
+      if((cfg.configured||[]).indexOf(key)<0)info+=" · ค่าเริ่มต้น: สำนักงานใหญ่ (HQ)";
+      if(groupBrDraft[key])info+=" · มีการแก้ไขที่ยังไม่บันทึก";
+      sec.appendChild(el("div",info,"font-size:12px;color:#4b5563;margin:4px 0 8px"));
+      var cur=groupBrDraft[key]||groupBrMap(cfg,key);
+      sec.appendChild(BUI.table(cfg.branches||[],cur,false,function(){groupBrDraft[key]=cur;renderRoles();}));
+      sec.appendChild(el("div",'แก้ไข/เพิ่ม จะเปิดสิทธิ์ดูให้อัตโนมัติ · ลบ จะเปิดสิทธิ์ดูและแก้ไข/เพิ่มให้อัตโนมัติ · กด 💾 บันทึกสิทธิ์ตามกลุ่ม เพื่อบันทึก',"font-size:12px;color:#4b5563;margin-top:6px"));
+      box.appendChild(sec);
+    }
+    function renderUserBranches() {
+      var box=$("permUserBrBox");if(!box)return;
+      box.textContent="";
+      if(!currentUser)return;
+      var u=currentUser.user, access=currentUser.branchAccess||{};
+      if(!userBrDraft)userBrDraft=BUI.draft(access);
+      BUI.userEditor(box,{
+        config:currentUser.branchConfig,admin:u.role==="admin",draft:userBrDraft,
+        inherited:access.inherited||{},groupName:currentUser.groupLabel||currentUser.roleLabel||label(u.role),
+        rerender:renderUserBranches
+      });
+      if(userBrDraft.touched)box.appendChild(el("div","ยังไม่บันทึก · กด 💾 บันทึกสิทธิ์รายผู้ใช้","font-size:12px;color:#b45309;margin-top:4px"));
+    }
+
     function renderRoles() {
       var box = $("permRolesBox"); box.textContent = "";
       if (!matrix) return;
@@ -1527,6 +1785,7 @@
           box.appendChild(whSec);
         }
       }
+      renderGroupBranches(box);
     }
     async function clearGroupPerms(g) {
       if (!g || !confirm('ล้างสิทธิ์เมนูและคลังทั้งหมดของกลุ่ม "' + g.name + '" ให้เป็นว่าง (ไม่อนุญาตทั้งหมด) ?')) return;
@@ -1563,12 +1822,19 @@
             if (groupWhDraft[ids[i]]) payload.warehouses = groupWhDraft[ids[i]];
             await api("/api/admin/permissions/groups/" + encodeURIComponent(ids[i]), { method: "PUT", body: payload });
           }
+          var brKeys = Object.keys(groupBrDraft);
+          for (var bi = 0; bi < brKeys.length; bi++) {
+            await api("/api/admin/branches/groups/" + encodeURIComponent(brKeys[bi]), { method: "PUT", body: { branches: groupBrDraft[brKeys[bi]] } });
+            delete groupBrDraft[brKeys[bi]];
+          }
           notes.push("บันทึกสิทธิ์ตามกลุ่มแล้ว");
         }
         roleDraft = {}; groupDraft = {}; groupWhDraft = {};
         var gd = await api("/api/admin/permissions/groups");
         gdata = gd; matrix = gd.matrix; features = gd.features;
         renderGroupList(); renderRoles(); msg(notes.join(" · "));
+        notifyUsersChanged();
+        if (currentUser) await loadUser(currentUser.user.id, true);
       } catch (e) {
         try { var gd2 = await api("/api/admin/permissions/groups"); gdata = gd2; matrix = gd2.matrix; renderGroupList(); renderRoles(); } catch (e2) {}
         msg("บันทึกไม่สำเร็จ: " + e.message, true);
@@ -1606,9 +1872,11 @@
         if (seq !== userLoadSeq) return;
         var same = currentUser && String(currentUser.user.id) === String(id);
         if (!preserve || !same) { userDraft = {}; pendingGroup = null; }
+        if (!preserve || !same || !userBrDraft || !userBrDraft.touched) userBrDraft = null;
         currentUser = d; features = d.features; userWhDraft = null;
         renderUserGroup();
         renderUserWarehouses();
+        renderUserBranches();
         renderUser();
       } catch (e) { if (seq === userLoadSeq) msg(e.message, true); }
     }
@@ -1620,6 +1888,7 @@
       if (currentUser) await loadUser(currentUser.user.id, true);
     }
     window.addEventListener("stockbot-user-saved", function () {
+      userBrDraft = null;
       if (currentUser) loadUser(currentUser.user.id, false);
     });
     function groupSaveBody(choice) {
@@ -1698,7 +1967,7 @@
         try {
           var d = await saveUserGroup();
           if (currentUser && String(currentUser.user.id) === String(d.user.id)) {
-            userWhDraft = null; renderUserGroup(); renderUserWarehouses(); renderUser(); msg(d.message || "บันทึกกลุ่มแล้ว");
+            userWhDraft = null; renderUserGroup(); renderUserWarehouses(); renderUserBranches(); renderUser(); msg(d.message || "บันทึกกลุ่มแล้ว");
           }
         } catch (e) { b.disabled = false; msg(e.message, true); }
       });
@@ -1811,6 +2080,9 @@
           // Persist a selected group here too, so saving individual permissions never discards it.
           if (groupChanged) await saveUserGroup();
           var saveBody = { features: userDraft };
+          if (userBrDraft && userBrDraft.touched) {
+            saveBody.branchOverride = { mode: userBrDraft.mode, branches: userBrDraft.mode === "custom" ? userBrDraft.branches : {} };
+          }
           if (userWhDraft) saveBody.warehouseOverride = userWhDraft;
           else if ($("permUserWhMode") && $("permUserWhMode").value === "custom" &&
                    (!currentUser.warehouseSetting || currentUser.warehouseSetting.mode !== "custom")) {
@@ -1819,16 +2091,17 @@
           var d = await api("/api/admin/permissions/users/" + targetId, { method: "PUT", body: saveBody });
           if (!currentUser || String(currentUser.user.id) !== String(targetId)) return;
           ++userLoadSeq;
-          currentUser = d; userDraft = {}; userWhDraft = null; renderUserGroup(); renderUserWarehouses(); renderUser();
+          currentUser = d; userDraft = {}; userWhDraft = null; userBrDraft = null; renderUserGroup(); renderUserWarehouses(); renderUserBranches(); renderUser();
+          notifyUsersChanged();
           msg(groupChanged ? "บันทึกกลุ่มและสิทธิ์ของผู้ใช้แล้ว" : (d.message || "บันทึกแล้ว"));
         } catch (e) { msg(e.message, true); }
       });
       $("permUserReset").addEventListener("click", async function () {
         if (!currentUser || !confirm("คืนสิทธิ์ของผู้ใช้นี้เป็นตามกลุ่มทั้งหมด?")) return;
         try {
-          var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { reset: true } });
+          var d = await api("/api/admin/permissions/users/" + currentUser.user.id, { method: "PUT", body: { reset: true, resetBranches: true } });
           ++userLoadSeq;
-          currentUser = d; userDraft = {}; userWhDraft = null; renderUserGroup(); renderUserWarehouses(); renderUser(); msg("คืนเป็นตามกลุ่มแล้ว");
+          currentUser = d; userDraft = {}; userWhDraft = null; userBrDraft = null; renderUserGroup(); renderUserWarehouses(); renderUserBranches(); renderUser(); notifyUsersChanged(); msg("คืนเป็นตามกลุ่มแล้ว");
         } catch (e) { msg(e.message, true); }
       });
       var q = new URLSearchParams(location.search).get("tab");

@@ -129,6 +129,14 @@ def parse_message(text: str | None) -> Command:
     if m_cadd:
         return Command(kind="category_add", query=m_cadd.group(1).strip())
 
+    # UO-53: admin-only branch permissions
+    m_bp = re.match(r"^สิทธิ์สาขา(?:\s+(.*))?$", cleaned)
+    if m_bp:
+        return Command(kind="branch_permission_view", query=(m_bp.group(1) or "").strip())
+    m_bs = re.match(r"^ตั้งสาขา(?:\s+(.*))?$", cleaned)
+    if m_bs:
+        return Command(kind="branch_permission_set", query=(m_bs.group(1) or "").strip())
+
     # UO-49: สาขา / เลือกสาขา [รหัสหรือชื่อสาขา]
     if cleaned in ("สาขา", "เลือกสาขา", "สาขาของฉัน", "เปลี่ยนสาขา"):
         return Command(kind="branch_switch", query="")

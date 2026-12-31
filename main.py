@@ -385,7 +385,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                    for w in await db.list_warehouses(include_quarantine=True)]
         wh_setting = {"mode": "inherit", "warehouses": {}} if target.get("role") == "admin" else permissions.user_wh_setting(int(target["id"]))
         eff_wh = permissions.effective_warehouses(target)
-        return {"ok": True, "user": {"id": target["id"], "username": target["username"],
+        await branches.ensure_loaded(force=True)
+        return {"ok": True, "branchAccess": branches.user_branch_summary(dict(target), permissions.user_group_id(int(target["id"])) or target["role"]),
+                "branchConfig": _uo53_branch_config(),
+                "user": {"id": target["id"], "username": target["username"],
                                      "full_name": target.get("full_name"), "role": target["role"],
                                      "is_active": bool(target.get("is_active", True))},
                 "items": items, "features": permissions.features_public(),
@@ -427,13 +430,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         changes = body.get("features") or {}
         if not isinstance(changes, dict):
             raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        if "branchOverride" in body and not body.get("reset"):
+            _uo53_validate_branch(body.get("branchOverride"))
         try:
             if body.get("reset"):
                 await permissions.save_user(user_id, changes, int(me["id"]), True)
                 await permissions.save_user_warehouses(user_id, "inherit", None, int(me["id"]))
+                if body.get("resetBranches"):
+                    await branches.save_user_branch_override(user_id, "inherit", None, int(me["id"]))
             else:
-                if "features" in body or not ("warehouseOverride" in body):
+                if "features" in body or not ("warehouseOverride" in body or "branchOverride" in body):
                     await permissions.save_user(user_id, changes, int(me["id"]), False)
+                if "branchOverride" in body:
+                    bo = body["branchOverride"]
+                    await branches.save_user_branch_override(user_id, bo["mode"], bo.get("branches") or {}, int(me["id"]))
                 if "warehouseOverride" in body:
                     wo = body.get("warehouseOverride")
                     if not isinstance(wo, dict):
@@ -472,7 +482,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             "renameable": role in permissions.EDITABLE_ROLES})
         all_whs = [{"id": w["id"], "code": w["code"], "name": w["name"]}
                    for w in await db.list_warehouses(include_quarantine=True)]
-        return {"ok": True, "groups": groups, "builtin": builtin, "features": permissions.features_public(),
+        await branches.ensure_loaded(force=True)
+        return {"ok": True, "branchConfig": _uo53_branch_config(), "groups": groups, "builtin": builtin, "features": permissions.features_public(),
                 "roleLabels": permissions.role_labels(), "matrix": permissions.role_matrix(),
                 "baseRoles": list(permissions.EDITABLE_ROLES),
                 "warehouses": all_whs,
@@ -979,6 +990,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         ocr_overrides = await db.list_ocr_permission_overrides()
         cost_overrides = await db.list_cost_permission_overrides()
         await permissions.ensure_loaded(force=True)
+        try:
+            await branches.ensure_loaded(force=True)
+        except RuntimeError:
+            # Legacy deployments/tests may replace user listing without a database pool.
+            if getattr(db, "_pool", None) is not None:
+                raise
         users_out = []
         for r in rows:
             item = _admin_user_summary(r)
@@ -986,6 +1003,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["permission_group"] = None if is_admin else permissions.user_group_id(int(r["id"]))
             item["groupLabel"] = permissions.user_group_display(r)
             item["groupName"] = permissions.user_group_label(r)
+            item["branchAccess"] = branches.user_branch_summary(dict(r), item["permission_group"] or r["role"])
+            item["branchVisible"] = [{"code": b["code"], "name": b["name"]} for b in branches.user_visible_branches(dict(r))]
             if not is_admin and item["permission_group"]:
                 # UO-42: let the edit-user form show/set warehouses for custom-group members
                 item["warehouseSetting"] = permissions.user_wh_setting(int(r["id"]))
@@ -1007,7 +1026,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             item["costPermOverridden"] = isinstance(cov, bool) and r["role"] != "admin"
             users_out.append(item)
         return JSONResponse(
-            {"ok": True, "me": me["id"], "users": users_out,
+            {"ok": True, "me": me["id"], "users": users_out, "branchConfig": _uo53_branch_config(),
              "roleLabels": permissions.role_labels(),
              "baseRoleLabels": dict(permissions.ROLE_LABELS),
              "groups": [{"id": g["id"], "name": g["name"], "base": g["base"],
@@ -1086,6 +1105,31 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 role = "sales"
         return _validate_role(role), {"specified": specified, "group": gid, "actor": int(actor_id)}
 
+    def _uo53_branch_config() -> dict[str, Any]:
+        keys = list(permissions.ROLES) + [g["id"] for g in permissions.groups_public()]
+        return {
+            "branches": [{"code": b["code"], "name": b["name"]} for b in branches.list_branches()],
+            "groups": {k: branches.inherited_branch_matrix(k) for k in keys},
+            "configured": sorted(branches.all_group_branch_configs().keys()),
+            "saved": branches.all_group_branch_configs(),
+        }
+
+    def _uo53_validate_branch(value: Any) -> dict[str, Any]:
+        if not isinstance(value, dict) or value.get("mode") not in ("inherit", "custom"):
+            raise _admin_error(400, "ข้อมูลสิทธิ์สาขาไม่ถูกต้อง")
+        mp = value.get("branches") or {}
+        if not isinstance(mp, dict) or any(not isinstance(v, dict) for v in mp.values()):
+            raise _admin_error(400, "ข้อมูลสิทธิ์สาขาไม่ถูกต้อง")
+        return {"mode": value["mode"], "branches": mp}
+
+    async def _uo53_apply_form_branches(user_id: int, payload: Any, actor_id: int) -> None:
+        value = payload.branch_override
+        if value is None:
+            return
+        target = await db.get_admin_user(user_id)
+        if target and target["role"] != "admin":
+            await branches.save_user_branch_override(int(user_id), value["mode"], value.get("branches") or {}, actor_id)
+
     async def _uo42_apply_form_warehouses(user_id: int, payload: Any, actor_id: int) -> None:
         """UO-42: the add/edit user form can set warehouses for a member of a custom group.
 
@@ -1126,6 +1170,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         role, group_change = await _uo40_resolve_user_group(payload, int(me["id"]))
         password = _validate_password(payload.password)
         codes = _validate_codes(payload.warehouse_codes)
+        if payload.branch_override is not None:
+            _uo53_validate_branch(payload.branch_override)
         try:
             created = await db.create_user(username, email, hash_password(password), full_name, role, codes,
                                            **({"permission_change": group_change}
@@ -1133,6 +1179,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except db.AdminUserError as exc:
             raise _db_admin_error(exc) from exc
         await _uo42_apply_form_warehouses(int(created["id"]), payload, int(me["id"]))
+        await _uo53_apply_form_branches(int(created["id"]), payload, int(me["id"]))
         return JSONResponse({"ok": True, "user": await _uo40_user_response(created)}, status_code=201,
                             headers={"Cache-Control": "no-store"})
 
@@ -1145,6 +1192,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         role, group_change = await _uo40_resolve_user_group(payload, int(me["id"]))
         codes = _validate_codes(payload.warehouse_codes)
         await permissions.ensure_loaded(force=True)
+        if payload.branch_override is not None:
+            _uo53_validate_branch(payload.branch_override)
         uo42_prev_group = permissions.user_group_id(int(user_id))
         if user_id == me["id"] and (role != "admin" or group_change["group"]):
             raise _admin_error(400, "ไม่สามารถเปลี่ยนตำแหน่งของบัญชีตัวเองออกจากผู้ดูแลระบบได้")
@@ -1162,6 +1211,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             # so the built-in role's own warehouse list applies again.
             await permissions.save_user_warehouses(user_id, "inherit", None, int(me["id"]))
         await _uo42_apply_form_warehouses(user_id, payload, int(me["id"]))
+        await _uo53_apply_form_branches(user_id, payload, int(me["id"]))
         return JSONResponse({"ok": True, "user": await _uo40_user_response(updated)}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/users/{user_id}/active")
@@ -5058,6 +5108,8 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await category_add_messages(user, cmd.query or "")
     if cmd.kind == "branch_switch":
         return await branch_switch_messages(user, cmd.query or "")
+    if cmd.kind in ("branch_permission_view", "branch_permission_set"):
+        return await branch_permission_messages(user, cmd)
     if cmd.kind in ("category_list", "category_rename", "category_delete"):
         return await category_manage_line_messages(cmd, text, user, line_user_id, s)
 
@@ -5437,6 +5489,7 @@ class AdminCreateUserRequest(BaseModel):
     warehouse_codes: list[str] | None = Field(default=None)
     permission_group: str | None = Field(default=None, max_length=128)
     warehouse_override: dict[str, Any] | None = None  # UO-42: per-user warehouse override for custom-group members
+    branch_override: dict[str, Any] | None = None  # UO-53: per-user branch override
 
 
 class AdminUpdateUserRequest(BaseModel):
@@ -5446,6 +5499,7 @@ class AdminUpdateUserRequest(BaseModel):
     warehouse_codes: list[str] | None = Field(default=None)
     permission_group: str | None = Field(default=None, max_length=128)
     warehouse_override: dict[str, Any] | None = None  # UO-42: per-user warehouse override for custom-group members
+    branch_override: dict[str, Any] | None = None  # UO-53: per-user branch override
 
 
 class AdminProductPermRequest(BaseModel):
@@ -15665,6 +15719,67 @@ async def category_add_messages(user: dict[str, Any], name: str) -> list[dict[st
     except ValueError as exc:
         return [flex.text_message(f"⚠️ {exc}")]
     return [flex.text_message(f'✅ เพิ่มหมวดหมู่ "{cat["name"]}" เรียบร้อยแล้วครับ')]
+
+
+async def branch_permission_messages(user: dict[str, Any], cmd: Any) -> list[dict[str, Any]]:
+    if not user or user.get("role") != "admin" or not user.get("is_active", True):
+        return [flex.text_message("⛔ เฉพาะผู้ดูแลระบบเท่านั้นที่ดูหรือตั้งค่าสิทธิ์สาขาของผู้ใช้ได้")]
+    parts = (cmd.query or "").split()
+    if cmd.kind == "branch_permission_view":
+        if len(parts) != 1:
+            return [flex.text_message("ใช้คำสั่ง: สิทธิ์สาขา <ชื่อผู้ใช้>")]
+    else:
+        if len(parts) < 3:
+            return [flex.text_message("ใช้คำสั่ง: ตั้งสาขา <ชื่อผู้ใช้> <สาขา> ดู|แก้ไข|ลบ|ไม่มี")]
+    username = parts[0]
+    await permissions.ensure_loaded(force=True)
+    await branches.ensure_loaded(force=True)
+    target = await db.get_user_by_username(username.lstrip("@"))
+    if not target:
+        return [flex.text_message(f'ไม่พบผู้ใช้ "{username}"')]
+
+    prefix = ""
+    if cmd.kind == "branch_permission_set":
+        if target.get("role") == "admin":
+            return [flex.text_message("ผู้ดูแลระบบมีสิทธิ์ทุกสาขาเสมอ ไม่ต้องกำหนดสิทธิ์")]
+        level = parts[-1]
+        levels = {
+            "ดู": {"view": True, "edit": False, "delete": False},
+            "แก้ไข": {"view": True, "edit": True, "delete": False},
+            "แก้ไข/เพิ่ม": {"view": True, "edit": True, "delete": False},
+            "ลบ": {"view": True, "edit": True, "delete": True},
+            "ไม่มี": {"view": False, "edit": False, "delete": False},
+        }
+        if level not in levels:
+            return [flex.text_message("ระดับสิทธิ์ต้องเป็น ดู, แก้ไข, ลบ หรือ ไม่มี")]
+        bq = " ".join(parts[1:-1])
+        br = branches.find_branch_by_query(bq)
+        if not br:
+            return [flex.text_message(f'ไม่พบสาขา "{bq}"')]
+        saved = branches.user_branch_override(int(target["id"]))
+        mp = dict(saved["branches"]) if saved["mode"] == "custom" else {}
+        mp.update({c: dict(v) for c, v in branches.effective_branch_matrix(dict(target)).items()})
+        mp[br["code"]] = levels[level]
+        await branches.save_user_branch_override(int(target["id"]), "custom", mp, int(user["id"]))
+        prefix = "✅ บันทึกสิทธิ์สาขาแล้ว\n"
+
+    ov = branches.user_branch_override(int(target["id"]))
+    if target.get("role") == "admin":
+        source = "ผู้ดูแลระบบ (สิทธิ์เต็มทุกสาขา)"
+    elif ov["mode"] == "custom":
+        source = "กำหนดเอง"
+    else:
+        source = "ตามกลุ่ม " + permissions.user_group_label(dict(target))
+    mat = branches.effective_branch_matrix(dict(target))
+    lines = [f'{prefix}🏢 สิทธิ์สาขาของ {target["username"]} ({target.get("full_name") or target["username"]})', f"ที่มา: {source}"]
+    all_br = branches.list_branches()
+    for b in all_br[:40]:
+        a = mat.get(b["code"]) or {}
+        acts = [label for key, label in (("view", "ดู"), ("edit", "แก้ไข/เพิ่ม"), ("delete", "ลบ")) if a.get(key)]
+        lines.append(f'• {b["name"]} ({b["code"]}): ' + (", ".join(acts) if acts else "ไม่มีสิทธิ์"))
+    if len(all_br) > 40:
+        lines.append(f"… และอีก {len(all_br) - 40} สาขา ดูทั้งหมดได้ที่หน้า ผู้ใช้และสิทธิ์")
+    return [flex.text_message("\n".join(lines)[:4900])]
 
 
 async def branch_switch_messages(user: dict[str, Any], query: str) -> list[dict[str, Any]]:

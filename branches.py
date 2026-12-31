@@ -426,6 +426,28 @@ def effective_branch_matrix(user: dict[str, Any] | None) -> dict[str, dict[str, 
     }
 
 
+
+def inherited_branch_matrix(group_key: str) -> dict[str, dict[str, bool]]:
+    active = [b["code"] for b in list_branches()]
+    if group_key in _group_perms:
+        src = _group_perms[group_key]
+        return {c: _clean_actions(src.get(c)) for c in active}
+    return {
+        c: ({"view": True, "edit": True, "delete": True} if c == DEFAULT_BRANCH_CODE
+            else {"view": False, "edit": False, "delete": False})
+        for c in active
+    }
+
+
+def user_branch_summary(user: dict[str, Any], group_key: str | None = None) -> dict[str, Any]:
+    gkey = group_key if group_key is not None else _user_effective_group_key(user)
+    return {
+        "override": user_branch_override(int(user["id"])),
+        "effective": effective_branch_matrix(user),
+        "inherited": inherited_branch_matrix(gkey),
+    }
+
+
 def visible_branch_codes(user: dict[str, Any] | None) -> set[str] | None:
     if not user:
         return set()
