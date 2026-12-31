@@ -247,6 +247,16 @@
         <button id="tabBtnCatalog" data-perm-any="products.edit,products.delete" type="button" class="prod-tab active" role="tab" aria-selected="true" data-tab="catalog">🏷️ จัดการสินค้า</button>
         <button id="tabBtnReport" data-perm="reports.category" type="button" class="prod-tab" role="tab" aria-selected="false" data-tab="report">📊 รายงานตามหมวดหมู่</button>
       </div>
+
+      <details id="imageMaintenance" class="card" hidden style="margin-bottom:16px;padding:12px 16px">
+        <summary style="cursor:pointer;font-weight:600">🗜️ จัดการพื้นที่รูปเดิม (เฉพาะผู้ดูแลระบบ)</summary>
+        <p class="sub">ระบบจะตรวจสอบรูปเดิมทีละชุดและแจ้งพื้นที่ที่ประหยัดได้ ขั้นแรกยังไม่แก้ไขรูป การตรวจสอบใช้ปริมาณการเปิดดูรูปของ Supabase</p>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button id="imageMaintPreview" type="button" class="btn">🗜️ ย่อรูปเดิมทั้งหมด</button>
+          <button id="imageMaintApply" type="button" class="btn primary" hidden>ยืนยันย่อรูปสินค้าเดิม</button>
+        </div>
+        <p id="imageMaintStatus" role="status" aria-live="polite" style="white-space:pre-line;margin:10px 0 0"></p>
+      </details>
       <div id="panelCatalog">
       <div id="lowStockBanner" class="banner warn" role="status" hidden style="cursor:pointer"></div>
       <div id="storageNotice" class="notice" hidden>
@@ -1056,7 +1066,7 @@
                 method: "POST", body: { filename: f.name || "photo.jpg", data_base64: b64, is_primary: false }
               });
               state.photoProduct = data.product;
-              status.textContent = "สำเร็จ ✓";
+              status.textContent = "สำเร็จ ✓" + (data.compression_note ? " " + data.compression_note : "");
               status.className = "st ok";
               okCount++;
               renderGallery();
@@ -1640,5 +1650,101 @@
     })();
   </script>
   <script src="/static/admin-nav.js"></script>
+
+<script>
+(function () {
+  var panel = document.getElementById("imageMaintenance");
+  var preview = document.getElementById("imageMaintPreview");
+  var apply = document.getElementById("imageMaintApply");
+  var status = document.getElementById("imageMaintStatus");
+  var timer = null, current = null, isAdmin = false, busy = false;
+
+  function render(data) {
+    current = data;
+    status.textContent = data.message || "";
+    var running = data.state === "running";
+    preview.disabled = running || busy;
+    apply.hidden = !data.can_apply;
+    apply.disabled = running || busy;
+    clearTimeout(timer);
+    if (running && isAdmin) timer = setTimeout(poll, 2000);
+  }
+  async function call(method, body) {
+    var opts = { method: method, credentials: "same-origin", cache: "no-store",
+                 headers: { "X-Requested-With": "stockbot-admin" } };
+    if (body) {
+      opts.headers["Content-Type"] = "application/json";
+      opts.body = JSON.stringify(body);
+    }
+    var r = await fetch("/api/admin/image-maintenance", opts);
+    var data = {};
+    try { data = await r.json(); } catch (_) {}
+    if (!r.ok) {
+      if (r.status === 401 || r.status === 403) {
+        panel.hidden = true; isAdmin = false; clearTimeout(timer);
+      }
+      throw new Error(typeof data.detail === "string" ? data.detail : "ดำเนินการไม่สำเร็จ กรุณาลองใหม่");
+    }
+    return data;
+  }
+  async function poll() {
+    if (!isAdmin) return;
+    try { render(await call("GET")); }
+    catch (e) {
+      status.textContent = e.message;
+      clearTimeout(timer);
+      if (isAdmin && current && current.state === "running") timer = setTimeout(poll, 5000);
+    }
+  }
+  async function start(action) {
+    if (busy || !isAdmin) return;
+    if (action === "apply") {
+      if (!current || !current.can_apply) return;
+      if (!window.confirm("ยืนยันย่อรูปสินค้าเดิมหรือไม่?\nระบบจะบันทึกทับรูปเดิมและกู้คืนรูปต้นฉบับไม่ได้ ควรสำรองรูปก่อนดำเนินการ")) return;
+    } else {
+      if (!window.confirm("ตรวจสอบรูปเดิมทั้งหมดเพื่อดูว่าจะประหยัดพื้นที่ได้เท่าไร?\nขั้นนี้ยังไม่แก้ไขรูป แต่จะใช้ปริมาณการเปิดดูรูปของ Supabase")) return;
+    }
+    busy = true;
+    preview.disabled = true;
+    apply.disabled = true;
+    try {
+      var data = await call("POST", action === "apply" ? { action: "apply", job_id: current.id } : { action: "preview" });
+      busy = false;
+      render(data);
+    } catch (e) {
+      busy = false;
+      status.textContent = e.message;
+      preview.disabled = false;
+      apply.disabled = false;
+      if (isAdmin) pollErrorLater(e.message);
+    }
+  }
+  function pollErrorLater(message) {
+    clearTimeout(timer);
+    timer = setTimeout(async function () {
+      try {
+        var data = await call("GET");
+        render(data);
+        status.textContent = message + (data.message ? "\n" + data.message : "");
+      } catch (_) {}
+    }, 1500);
+  }
+  preview.addEventListener("click", function () { start("preview"); });
+  apply.addEventListener("click", function () { start("apply"); });
+  function setPerms(data) {
+    isAdmin = !!(data && data.user && data.user.role === "admin");
+    panel.hidden = !isAdmin;
+    if (isAdmin && panel.open) poll();
+    if (!isAdmin) { clearTimeout(timer); status.textContent = ""; apply.hidden = true; }
+  }
+  panel.addEventListener("toggle", function () { if (panel.open && isAdmin) poll(); });
+  window.addEventListener("me-permissions-loaded", function (e) { setPerms(e.detail); });
+  var dash = document.getElementById("dashView");
+  if (dash) new MutationObserver(function () {
+    if (dash.hidden) setPerms(null);
+  }).observe(dash, { attributes: true, attributeFilter: ["hidden"] });
+  if (window.__ME_PERMS__) setPerms(window.__ME_PERMS__);
+})();
+<\/script>
 </body>
 </html>

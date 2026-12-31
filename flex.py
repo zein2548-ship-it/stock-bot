@@ -664,7 +664,7 @@ def product_created_card(product: dict[str, Any]) -> dict[str, Any]:
 
 
 def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: bool,
-                        delete_data: str | None = None) -> dict[str, Any]:
+                        delete_data: str | None = None, compression_note: str | None = None) -> dict[str, Any]:
     sku = str(product.get("sku", "-"))
     count = int(product.get("image_count") or 0)
     body: list[dict[str, Any]] = [
@@ -675,6 +675,8 @@ def photo_uploaded_card(product: dict[str, Any], image_url: str, is_primary: boo
     ]
     if is_primary:
         body.append(_txt("⭐ รูปหลัก", weight="bold", color=BRAND, margin="sm"))
+    if compression_note:
+        body.append(_txt(compression_note, size="sm", color=MUTED, margin="sm"))
     body.append(_txt("ส่งรูปเพิ่มต่อได้ หรือพิมพ์ เสร็จ เพื่อจบ", size="sm", color=MUTED, margin="md"))
     bubble: dict[str, Any] = {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}}
     hero = _hero(image_url)

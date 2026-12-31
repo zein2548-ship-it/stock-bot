@@ -108,6 +108,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         try:
             yield
         finally:
+            await storage.stop_image_maintenance()
             await app.state.line.aclose()
             await db.close_pool()
 
@@ -1229,7 +1230,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(400, "ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
         alt_text = _clean_text(payload.alt_text, "คำอธิบายรูป", 255)
         try:
-            url = await storage.upload_product_image(s, product["sku"], data)
+            with storage.capture_upload_stats() as image_stats:
+                url = await storage.upload_product_image(s, product["sku"], data)
         except storage.StorageError as exc:
             raise _admin_error(502, exc.message) from exc
         try:
@@ -1243,7 +1245,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await db.write_audit(db.AUDIT_PHOTO_ADD_EVENT, int(photo_editor["id"]),
                              {"sku": (added["product"] or {}).get("sku"), "image_id": added["image_id"],
                               "source": "web"}, product_id)
-        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
+        extra = {}
+        note = storage.compression_note(image_stats)
+        if note:
+            extra["compression_note"] = note
+        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url, **extra)
 
     @app.post("/api/admin/catalog/{product_id}/images")
     async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
@@ -2890,6 +2896,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
 
 
+    # ---------------------------------------------------------- existing image maintenance
+    @app.get("/api/admin/image-maintenance")
+    async def admin_image_maintenance_status(request: Request) -> JSONResponse:
+        await require_admin(request)
+        return JSONResponse(storage.maintenance_status(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/image-maintenance")
+    async def admin_image_maintenance_start(request: Request) -> JSONResponse:
+        await require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            payload = await request.json()
+        except Exception:
+            payload = {}
+        if not isinstance(payload, dict):
+            raise _admin_error(400, "ข้อมูลคำขอไม่ถูกต้อง")
+        action = payload.get("action", "preview")
+        if action not in ("preview", "apply"):
+            raise _admin_error(400, "คำสั่งไม่ถูกต้อง")
+        apply = action == "apply"
+        if apply:
+            status = storage.maintenance_status()
+            if status.get("state") == "running":
+                raise _admin_error(409, "กำลังตรวจสอบหรือย่อรูปอยู่ กรุณารอให้เสร็จก่อน")
+            if not status.get("can_apply") or payload.get("job_id") != status.get("id"):
+                raise _admin_error(409, "กรุณาตรวจสอบรูปเดิมก่อน แล้วจึงยืนยันการย่อรูป")
+        try:
+            started = storage.start_image_maintenance(request.app.state.settings, apply=apply)
+        except storage.StorageError as exc:
+            raise _admin_error(409, exc.message) from exc
+        if not started:
+            raise _admin_error(409, "กำลังตรวจสอบหรือย่อรูปอยู่ กรุณารอให้เสร็จก่อน")
+        return JSONResponse(storage.maintenance_status(), status_code=202, headers={"Cache-Control": "no-store"})
+
     _register_uo22(app)
     _register_uo23(app)
     _register_uo24(app)
@@ -3456,7 +3496,8 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
         await _log("[image]", user, line_user_id, product_id, "photo_bad_format")
         return [flex.text_message("⚠️ ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP (ระบบยังรอรูปสำหรับ " + sku + " อยู่)")]
     try:
-        url = await storage.upload_product_image(s, sku, data)
+        with storage.capture_upload_stats() as image_stats:
+            url = await storage.upload_product_image(s, sku, data)
     except storage.StorageError as exc:
         await _log("[image]", user, line_user_id, product_id, "photo_upload_failed")
         return [flex.text_message("⚠️ " + exc.message + f"\n(ระบบยังรอรูปสำหรับ {sku} อยู่ ส่งใหม่ได้เลย)")]
@@ -3476,7 +3517,10 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
     await _log("[image]", user, line_user_id, product_id, "photo_uploaded")
     delete_data = (photo_delete_postback(s.action_signing_secret, "dia", user["id"], int(product_id), int(added["image_id"]))
                    if await _can_delete_photos(user) else None)
-    return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary, delete_data=delete_data)]
+    note = storage.compression_note(image_stats)
+    extra = {"compression_note": note} if note else {}
+    return [flex.photo_uploaded_card({**product, "sku": product.get("sku", sku)}, url, is_primary,
+                                     delete_data=delete_data, **extra)]
 
 
 # ------------------------------------------------------------------ LINE: stock action menu (รับเข้า / ตัดสต็อก / ปรับยอด)
@@ -3796,6 +3840,45 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return [flex.login_prompt_card(s.liff_url)]
 
     await permissions.ensure_loaded()
+    _image_cmd = " ".join(text.split())
+    if _image_cmd in ("ย่อรูปเดิม", "ย่อรูปเดิม ยืนยัน", "ย่อรูปเดิม สถานะ", "🗜️ ย่อรูปเดิมทั้งหมด", "ย่อรูปเดิมทั้งหมด"):
+        if user.get("role") != "admin" or not user.get("is_active", True):
+            return [flex.text_message("⛔ คำสั่งนี้สำหรับผู้ดูแลระบบ (admin) เท่านั้น")]
+        if _image_cmd == "ย่อรูปเดิม สถานะ":
+            status = storage.maintenance_status()
+            msg = status.get("message") or "ยังไม่ได้เริ่มตรวจสอบรูปเดิม"
+            if status.get("can_apply"):
+                msg += "\n\nหากต้องการย่อรูปสินค้าเดิมจริง ให้พิมพ์  ย่อรูปเดิม ยืนยัน"
+            return [flex.text_message(msg)]
+        if storage.maintenance_status().get("state") == "running":
+            return [flex.text_message(storage.maintenance_summary() + "\nดูสถานะได้โดยพิมพ์  ย่อรูปเดิม สถานะ")]
+
+        apply_images = _image_cmd == "ย่อรูปเดิม ยืนยัน"
+        line_for_images = _LINE_CLIENT.get("client")
+
+        async def notify_images(summary: str) -> None:
+            if not apply_images and storage.maintenance_status().get("can_apply"):
+                summary += "\n\nหากต้องการย่อรูปสินค้าเดิมจริง ให้พิมพ์  ย่อรูปเดิม ยืนยัน"
+            await line_for_images.push_message(line_user_id, [flex.text_message(summary)])
+
+        try:
+            storage.start_image_maintenance(
+                s, apply=apply_images,
+                on_done=notify_images if line_for_images is not None and line_user_id else None)
+        except storage.StorageError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        if apply_images:
+            msg = "🗜️ เริ่มย่อรูปสินค้าเดิมแล้ว ระบบทำงานเบื้องหลังทีละชุด ลิงก์รูปยังใช้ได้เหมือนเดิม"
+        else:
+            msg = ("🗜️ เริ่มตรวจสอบรูปเดิมทั้งหมดแล้ว ระบบทำงานเบื้องหลังทีละชุด\n"
+                   "ขั้นนี้เป็นเพียงการประเมินพื้นที่ที่จะประหยัดได้ ยังไม่ได้แก้ไขรูปใด ๆ\n"
+                   "การตรวจสอบต้องดาวน์โหลดรูปมาอ่าน จึงใช้ปริมาณการเปิดดูรูปของ Supabase")
+        msg += "\nเมื่อเสร็จ ระบบจะส่งผลสรุปมาที่แชตส่วนตัวของคุณ 1 ข้อความ (นับโควตา LINE)\nหรือพิมพ์  ย่อรูปเดิม สถานะ  เพื่อดูสถานะโดยไม่ใช้โควตา"
+        web = _web_url(s, "/admin/products")
+        if web:
+            msg += "\n" + web
+        return [flex.text_message(msg)]
+
     _perm_reply = await _uo37_permission_command(text, user, line_user_id, s)
     if _perm_reply is not None:
         return _perm_reply

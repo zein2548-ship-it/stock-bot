@@ -5,3 +5,4 @@ argon2-cffi>=23.1
 psycopg[binary,pool]>=3.2
 pydantic>=2.7
 pydantic-settings>=2.3
+Pillow>=11.0,<14
