@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-  <title>ลงเวลา / เช็คอิน GPS — Stock Bot</title>
+  <title>ลงเวลาเข้างาน GPS — Stock Bot</title>
   <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
   <style>
     :root {
@@ -93,6 +93,13 @@
     .btn.sm { min-height: 36px; padding: 6px 10px; font-size: 12px; border-radius: 9px; }
     .btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; width: 100%; }
     .btn.primary:hover { background: var(--brand-dark); }
+    #submitBtn[data-mode="clock_in"] { background: #047857; border-color: #047857; }
+    #submitBtn[data-mode="clock_in"]:hover { background: #065f46; }
+    #submitBtn[data-mode="visit"] { background: #0369a1; border-color: #0369a1; }
+    #submitBtn[data-mode="visit"]:hover { background: #075985; }
+    #submitBtn[data-mode="clock_out"] { background: var(--red); border-color: var(--red); }
+    #submitBtn[data-mode="clock_out"]:hover { background: #b91c1c; }
+    #submitBtn { text-align: center; }
     .btn.cam { background: #eff6ff; border-color: #bfdbfe; color: #1d4ed8; width: 100%; }
     .btn:disabled { opacity: .5; cursor: not-allowed; }
     label { display: block; font-size: 13px; font-weight: 700; margin: 8px 0 4px; color: var(--text); }
@@ -125,7 +132,7 @@
 <body>
   <header class="topbar">
     <div>
-      <h1>🕘 ลงเวลา / เช็คอิน GPS</h1>
+      <h1 id="pageTitle">🟢 ลงเวลาเข้างาน GPS</h1>
       <div class="sub" id="userLabel">กำลังตรวจสอบผู้ใช้...</div>
     </div>
     <button type="button" class="btn sm" id="refreshGpsTopBtn" style="background:rgba(255,255,255,.15);color:#fff;border-color:rgba(255,255,255,.35)">🔄 GPS</button>
@@ -141,11 +148,11 @@
     </div>
 
     <div id="successCard" class="success-box" hidden>
-      <h3 id="successTitle">✅ บันทึกเช็คอินสำเร็จ</h3>
+      <h3 id="successTitle">✅ บันทึกลงเวลาเข้างานสำเร็จ</h3>
       <div id="successDetail" style="font-size:13px;color:#064e3b"></div>
       <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
         <a id="successMapLink" href="#" target="_blank" rel="noopener" class="btn sm">🗺️ เปิด Google Maps</a>
-        <button type="button" id="newCheckinBtn" class="btn sm" style="background:#059669;color:#fff;border-color:#059669">➕ เช็คอินรายการถัดไป</button>
+        <button type="button" id="newCheckinBtn" class="btn sm" style="background:#059669;color:#fff;border-color:#059669">➕ บันทึกการลงเวลารายการถัดไป</button>
       </div>
     </div>
 
@@ -183,7 +190,7 @@
       </section>
 
       <section class="card">
-        <h2>3. ถ่ายรูปหน้างาน (บังคับ 1–3 รูป)</h2>
+        <h2 id="photoTitle">3. ถ่ายรูปหน้างานเพื่อลงเวลาเข้างาน (บังคับ 1–3 รูป)</h2>
         <input type="file" id="photoInput" accept="image/*" capture="environment" hidden />
         <button type="button" class="btn cam" id="takePhotoBtn">📷 ถ่ายรูปหน้างาน (0/3)</button>
         <div class="muted" style="margin-top:6px">ภาพจะถูกประทับวัน-เวลาและพิกัด GPS ลงบนรูปอัตโนมัติ</div>
@@ -198,7 +205,7 @@
         <textarea id="noteInput" maxlength="300" placeholder="เช่น เข้าเยี่ยมเสนอลายใหม่ / ส่งตัวอย่าง"></textarea>
       </section>
 
-      <button type="button" class="btn primary" id="submitBtn" disabled>✅ ยืนยันลงเวลา / เช็คอิน</button>
+      <button type="button" class="btn primary" id="submitBtn" data-mode="clock_in" disabled>✅ ยืนยันลงเวลาเข้างาน</button>
       <div class="muted" id="submitHint" style="text-align:center;margin-top:6px">รอพิกัด GPS แม่นยำ ≤ 200 ม. และรูปถ่ายอย่างน้อย 1 รูป</div>
     </div>
 
@@ -238,12 +245,42 @@
         return h;
       }
 
+      const MODE_TEXT = {
+        clock_in: {
+          action: "ลงเวลาเข้างาน",
+          button: "✅ ยืนยันลงเวลาเข้างาน",
+          heading: "🟢 ลงเวลาเข้างาน GPS",
+        },
+        visit: {
+          action: "เช็คอินลูกค้า",
+          button: "📍 ยืนยันเช็คอินลูกค้า",
+          heading: "📍 เช็คอินลูกค้า GPS",
+        },
+        clock_out: {
+          action: "ลงเวลาออกงาน / เช็คเอาท์",
+          button: "🔴 ยืนยันลงเวลาออกงาน / เช็คเอาท์",
+          heading: "🔴 ลงเวลาออกงาน / เช็คเอาท์ GPS",
+        },
+      };
+
+      function renderModeText() {
+        const mode = MODE_TEXT[state.checkinType];
+        const btn = $("submitBtn");
+        btn.textContent = mode.button;
+        btn.dataset.mode = state.checkinType;
+        $("pageTitle").textContent = mode.heading;
+        document.title = mode.action + " GPS — Stock Bot";
+        $("photoTitle").textContent = "3. ถ่ายรูปหน้างานเพื่อ" + mode.action + " (บังคับ 1–3 รูป)";
+      }
+
       function selectType(t) {
         if (!["clock_in", "visit", "clock_out"].includes(t)) return;
         state.checkinType = t;
         document.querySelectorAll(".type-btn").forEach((el) => {
           el.classList.toggle("active", el.dataset.type === t);
         });
+        renderModeText();
+        updateSubmitState();
       }
 
       function updateSubmitState() {
@@ -259,7 +296,7 @@
         if (!photoOk) missing.push("แนบรูปถ่ายอย่างน้อย 1 รูป");
         $("submitHint").textContent = state.submitting
           ? "กำลังอัปโหลดรูปและบันทึกข้อมูล..."
-          : (missing.length ? "ต้องครบก่อนส่ง: " + missing.join(" + ") : "พร้อมบันทึกเช็คอินแล้ว");
+          : (missing.length ? "ต้องครบก่อน" + MODE_TEXT[state.checkinType].action + ": " + missing.join(" + ") : "พร้อม" + MODE_TEXT[state.checkinType].action + "แล้ว");
       }
 
       function renderPhotos() {
@@ -358,7 +395,7 @@
             state.gps = null;
             badge.className = "pill bad";
             let msg = "ไม่สามารถจับพิกัด GPS ได้ กรุณาอนุญาตการเข้าถึงตำแหน่ง (Location) แล้วกดจับพิกัดใหม่";
-            if (err && err.code === 1) msg = "กรุณากดอนุญาตสิทธิ์ตำแหน่ง (Location Permission) บนมือถือเพื่อเช็คอิน";
+            if (err && err.code === 1) msg = "กรุณากดอนุญาตสิทธิ์ตำแหน่ง (Location Permission) บนมือถือเพื่อ" + MODE_TEXT[state.checkinType].action;
             else if (err && err.code === 3) msg = "จับสัญญาณ GPS ช้าเกินกำหนด กรุณาออกไปยังที่โล่งแล้วลองใหม่";
             badge.textContent = "❌ จับ GPS ไม่สำเร็จ";
             ph.hidden = false;
@@ -423,7 +460,9 @@
         if (state.submitting) return;
         state.submitting = true;
         updateSubmitState();
-        showBanner("กำลังอัปโหลดรูปและบันทึกพิกัด GPS...", "info");
+        const submittedType = state.checkinType;
+        const submittedAction = MODE_TEXT[submittedType].action;
+        showBanner("กำลังอัปโหลดรูปและบันทึก" + submittedAction + "พร้อมพิกัด GPS...", "info");
         try {
           const resp = await fetch("/api/attendance/checkin", {
             method: "POST",
@@ -443,7 +482,7 @@
           });
           const data = await resp.json().catch(() => ({}));
           if (!resp.ok || !data.ok) {
-            throw new Error(data.detail || "บันทึกเช็คอินไม่สำเร็จ");
+            throw new Error(data.detail || ("บันทึก" + submittedAction + "ไม่สำเร็จ"));
           }
           const rec = data.record;
           state.checkinToken = data.nextCheckinToken || "";
@@ -453,7 +492,8 @@
           $("noteInput").value = "";
           showBanner("", "info");
 
-          $("successTitle").textContent = "✅ บันทึก" + (rec.checkin_type_label || "เช็คอิน") + "สำเร็จ (" + rec.att_id + ")";
+          const savedMode = ["clock_in", "visit", "clock_out"].includes(rec.checkin_type) ? rec.checkin_type : submittedType;
+          $("successTitle").textContent = "✅ บันทึก" + MODE_TEXT[savedMode].action + "สำเร็จ (" + rec.att_id + ")";
           $("successDetail").innerHTML =
             "<div><strong>พื้นที่:</strong> " + (rec.area_label || "-") + " · " + (rec.province || "-") + "</div>"
             + "<div><strong>ที่อยู่:</strong> " + (rec.address || "-") + "</div>"
@@ -490,7 +530,7 @@
         $("userLabel").textContent = (data.user.fullName || data.user.username) + " (" + data.user.roleLabel + ")";
         renderToday(data.todayRecords || []);
         if (!data.canCheckin) {
-          showBanner("⛔ บัญชีของคุณไม่มีสิทธิ์ลงเวลา / เช็คอิน (ผู้ดูแลระบบปิดสิทธิ์ไว้)", "error");
+          showBanner("⛔ บัญชีของคุณไม่มีสิทธิ์" + MODE_TEXT[state.checkinType].action + " (ผู้ดูแลระบบปิดสิทธิ์ไว้)", "error");
           $("mainForm").hidden = true;
           return false;
         }
@@ -504,6 +544,7 @@
 
       async function init() {
         const params = new URLSearchParams(window.location.search);
+        renderModeText();
         const qType = params.get("type");
         if (qType) selectType(qType);
 

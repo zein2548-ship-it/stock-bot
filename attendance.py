@@ -252,24 +252,24 @@ def create_checkin_token(secret: str, user_id: int, now: int | None = None) -> t
 def verify_checkin_token(secret: str, token: str, expected_user_id: int, now: int | None = None) -> dict[str, Any]:
     """Verify signature, user binding, and expiry. Raises AttendanceError on failure."""
     if not token or "." not in token or len(token) > 512:
-        raise AttendanceError("โทเคนเช็คอินไม่ถูกต้อง กรุณารีเฟรชหน้าแล้วลองใหม่", 400)
+        raise AttendanceError("โทเคนลงเวลาไม่ถูกต้อง กรุณารีเฟรชหน้าแล้วลองใหม่", 400)
     parts = token.split(".", 1)
     p_b64, sig = parts[0], parts[1]
     expected_sig = _sign(secret, p_b64)
     if not hmac.compare_digest(sig, expected_sig):
-        raise AttendanceError("โทเคนเช็คอินไม่ถูกต้อง กรุณารีเฟรชหน้าแล้วลองใหม่", 400)
+        raise AttendanceError("โทเคนลงเวลาไม่ถูกต้อง กรุณารีเฟรชหน้าแล้วลองใหม่", 400)
     try:
         payload = json.loads(_b64d(p_b64).decode("utf-8"))
     except Exception as exc:
-        raise AttendanceError("โทเคนเช็คอินเสียหาย กรุณารีเฟรชหน้าแล้วลองใหม่", 400) from exc
+        raise AttendanceError("โทเคนลงเวลาเสียหาย กรุณารีเฟรชหน้าแล้วลองใหม่", 400) from exc
     if not isinstance(payload, dict) or int(payload.get("u", -1)) != int(expected_user_id):
-        raise AttendanceError("โทเคนเช็คอินไม่ตรงกับผู้ใช้ปัจจุบัน กรุณารีเฟรชหน้า", 403)
+        raise AttendanceError("โทเคนลงเวลาไม่ตรงกับผู้ใช้ปัจจุบัน กรุณารีเฟรชหน้า", 403)
     ts = int(time.time()) if now is None else int(now)
     if int(payload.get("exp", 0)) < ts:
-        raise AttendanceError("หน้าเช็คอินหมดอายุแล้ว (เกิน 15 นาที) กรุณารีเฟรชหน้าแล้วจับพิกัดใหม่", 400)
+        raise AttendanceError("หน้าลงเวลาหมดอายุแล้ว (เกิน 15 นาที) กรุณารีเฟรชหน้าแล้วจับพิกัดใหม่", 400)
     jti = str(payload.get("jti") or "")
     if not jti or len(jti) < 8:
-        raise AttendanceError("โทเคนเช็คอินไม่สมบูรณ์", 400)
+        raise AttendanceError("โทเคนลงเวลาไม่สมบูรณ์", 400)
     return payload
 
 
@@ -479,7 +479,7 @@ async def record_checkin(
 ) -> dict[str, Any]:
     """Validate everything, upload 1-3 photos, reverse geocode, detect flags, and save immutable record."""
     if checkin_type not in CHECKIN_TYPES:
-        raise AttendanceError("ประเภทการเช็คอินไม่ถูกต้อง (เลือก เข้างาน / เช็คอินลูกค้า / ออกงาน)", 400)
+        raise AttendanceError("ประเภทการลงเวลาไม่ถูกต้อง (เลือก เข้างาน / เช็คอินลูกค้า / ออกงาน)", 400)
 
     # Validate coordinates
     try:
@@ -504,7 +504,7 @@ async def record_checkin(
     if not isinstance(photos_b64, list) or len(photos_b64) < MIN_PHOTOS:
         raise AttendanceError(f"กรุณาถ่ายรูปแนบอย่างน้อย {MIN_PHOTOS} รูป (สูงสุด {MAX_PHOTOS} รูป)", 400)
     if len(photos_b64) > MAX_PHOTOS:
-        raise AttendanceError(f"แนบรูปได้สูงสุด {MAX_PHOTOS} รูปต่อการเช็คอิน", 400)
+        raise AttendanceError(f"แนบรูปได้สูงสุด {MAX_PHOTOS} รูปต่อการลงเวลาหนึ่งครั้ง", 400)
     photo_bytes_list = [decode_photo_data_url(p) for p in photos_b64]
 
     # Verify token signature & expiry first (before claiming)
@@ -514,7 +514,7 @@ async def record_checkin(
     # Claim single-use token atomically
     claimed = await _claim_token_jti(jti, int(user["id"]), user.get("line_user_id"))
     if not claimed:
-        raise AttendanceError("โทเคนเช็คอินนี้ถูกใช้งานแล้ว ไม่สามารถส่งซ้ำได้ กรุณารีเฟรชหน้าเพื่อเช็คอินใหม่", 409)
+        raise AttendanceError("โทเคนลงเวลานี้ถูกใช้งานแล้ว ไม่สามารถส่งซ้ำได้ กรุณารีเฟรชหน้าเพื่อลงเวลาใหม่", 409)
 
     server_dt = now_bkk()
     att_id = _new_att_id(server_dt)

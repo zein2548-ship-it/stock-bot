@@ -3739,7 +3739,14 @@ def attendance_menu_card(
 
     name = str(user.get("full_name") or user.get("username") or "พนักงาน")
     body: list[dict[str, Any]] = [
-        _txt("🕘 ลงเวลา / เช็คอินนอกสถานที่", size="md", weight="bold", color="#0F766E"),
+        _txt(
+            {
+                "clock_in": "🟢 ลงเวลาเข้างาน",
+                "visit": "📍 เช็คอินลูกค้า",
+                "clock_out": "🔴 ลงเวลาออกงาน / เช็คเอาท์",
+            }.get(default_type, "🕘 ลงเวลา / เช็คอินนอกสถานที่"),
+            size="md", weight="bold", color="#0F766E",
+        ),
         _txt(f"ผู้ใช้งาน: {name}", size="xs", color=MUTED, margin="xs"),
         _txt(
             "🔒 จับพิกัด GPS จริงจากมือถือ + แนบรูปถ่าย 1–3 รูป\nไม่สามารถย้ายหมุดหรือเลือกสถานที่เองได้",
@@ -3748,7 +3755,7 @@ def attendance_menu_card(
     ]
     if today_records:
         body.append({"type": "separator", "margin": "md"})
-        body.append(_txt(f"วันนี้เช็คอินแล้ว {len(today_records)} ครั้ง:", size="xs", weight="bold", color="#0F766E", margin="sm"))
+        body.append(_txt(f"วันนี้บันทึกการลงเวลาแล้ว {len(today_records)} ครั้ง:", size="xs", weight="bold", color="#0F766E", margin="sm"))
         for r in today_records[:4]:
             hhmm = _att.format_hhmm(r.get("server_ts"))
             tlabel = r.get("checkin_type_label") or r.get("checkin_type") or ""
@@ -3783,7 +3790,12 @@ def attendance_menu_card(
         "body": {"type": "box", "layout": "vertical", "contents": body},
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
     }
-    return _flex("ลงเวลา / เช็คอิน GPS", bubble)
+    alt_text = {
+        "clock_in": "🟢 ลงเวลาเข้างาน GPS",
+        "visit": "📍 เช็คอินลูกค้า GPS",
+        "clock_out": "🔴 ลงเวลาออกงาน / เช็คเอาท์ GPS",
+    }.get(default_type, "ลงเวลา / เช็คอิน GPS")
+    return _flex(alt_text, bubble)
 
 
 def attendance_location_rejected_card(checkin_url: str | None) -> dict[str, Any]:
@@ -3816,7 +3828,15 @@ def attendance_confirmation_card(rec: dict[str, Any], *, is_admin_alert: bool = 
     ctype = str(rec.get("checkin_type") or "")
     tlabel = str(rec.get("checkin_type_label") or _att.CHECKIN_TYPES.get(ctype, ctype))
     header_color = {"clock_in": "#059669", "visit": "#0284C7", "clock_out": "#DC2626"}.get(ctype, "#0F766E")
-    title = f"🔔 แจ้งเตือนเช็คอิน · {tlabel}" if is_admin_alert else f"✅ บันทึก{tlabel}สำเร็จ"
+    action = {
+        "clock_in": "ลงเวลาเข้างาน",
+        "visit": "เช็คอินลูกค้า",
+        "clock_out": "ลงเวลาออกงาน / เช็คเอาท์",
+    }.get(ctype)
+    if action:
+        title = f"🔔 แจ้งเตือน{action}" if is_admin_alert else f"✅ บันทึก{action}สำเร็จ"
+    else:
+        title = f"🔔 แจ้งเตือนการลงเวลา · {tlabel}" if is_admin_alert else f"✅ บันทึก{tlabel}สำเร็จ"
     photos = rec.get("photos") or []
     first_photo = str(photos[0].get("url") or "") if photos else ""
     has_hero = first_photo.lower().startswith("https://") and len(first_photo) <= 1000
@@ -3889,7 +3909,7 @@ def attendance_history_card(
             ))
     if records:
         body.append({"type": "separator", "margin": "sm"})
-        body.append(_txt("เช็คอินล่าสุด:", size="xs", weight="bold", color=MUTED, margin="sm"))
+        body.append(_txt("ประวัติลงเวลาล่าสุด:", size="xs", weight="bold", color=MUTED, margin="sm"))
         for r in records[:5]:
             dt_s = _att.format_thai_dt(r.get("server_ts"))
             tlabel = r.get("checkin_type_label") or r.get("checkin_type") or ""
