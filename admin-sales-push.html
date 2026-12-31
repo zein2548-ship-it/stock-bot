@@ -1,0 +1,305 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>🔔 ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย · บจก. เฮ้าส์ เซรามิก</title>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --teal:#0f766e; --amber:#b45309; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#115e59,#0f766e); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1050px; margin:0 auto; display:flex; align-items:center; gap:10px; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1050px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#f0fdfa; color:var(--teal); }
+    .page { max-width:1050px; margin:0 auto; padding:16px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; margin-bottom:14px; }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:8px 14px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--teal); color:#fff; border-color:var(--teal); }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+    .quota-bar { height:10px; background:#e2e8f0; border-radius:999px; overflow:hidden; margin:8px 0; }
+    .quota-fill { height:100%; background:var(--teal); transition:.2s; }
+    .quota-fill.warn { background:#dc2626; }
+    .row2 { display:grid; grid-template-columns:1fr 1fr; gap:14px; }
+    @media (max-width:740px) { .row2 { grid-template-columns:1fr; } }
+    .chips { display:flex; gap:8px; flex-wrap:wrap; margin-top:6px; }
+    .chip { display:inline-flex; align-items:center; gap:6px; padding:6px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; background:#fff; cursor:pointer; }
+    input[type="time"], input[type="text"], textarea { width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:14px; font-family:inherit; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:8px 10px; border-bottom:1px solid #f1f5f9; text-align:left; }
+    th { background:#f8fafc; font-weight:700; color:#334155; }
+    .login-box { max-width:380px; margin:48px auto; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box card" hidden>
+    <h2 style="margin:0 0 6px">🔔 ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย</h2>
+    <p style="margin:0 0 12px;color:var(--muted);font-size:13px">เฉพาะผู้ดูแลระบบ (admin)</p>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label>ชื่อผู้ใช้</label><input id="lUser" type="text" required />
+      <label style="display:block;margin-top:8px">รหัสผ่าน</label><input id="lPass" type="password" required style="width:100%;padding:8px;border:1px solid #cbd5e1;border-radius:8px" />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:12px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🔔 ตั้งค่าแจ้งเตือนกระตุ้นยอดขายประจำวัน</h1>
+        <span id="whoAmI" style="font-size:13px;opacity:.9"></span>
+      </div>
+    </header>
+    <nav class="adminnav"><div class="adminnav-inner"></div></nav>
+
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+
+      <div class="card" style="background:#fffbeb;border-color:#fde68a">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px">
+          <strong style="color:#92400e">📊 โควต้า LINE OA Push Message ประจำเดือน (<span id="qMonth">-</span>)</strong>
+          <span id="qNumbers" style="font-weight:800;color:#92400e">0 / 300 ข้อความ</span>
+        </div>
+        <div class="quota-bar"><div id="qFill" class="quota-fill" style="width:0%"></div></div>
+        <div id="qWarn" style="font-size:13px;color:#78350f"></div>
+      </div>
+
+      <form id="cfgForm" class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:12px">
+          <label style="display:flex;align-items:center;gap:8px;font-weight:800;font-size:15px;cursor:pointer">
+            <input id="fEnabled" type="checkbox" style="width:18px;height:18px" />
+            เปิดใช้งานส่งข้อความกระตุ้นยอดขายอัตโนมัติ
+          </label>
+          <div style="display:flex;gap:8px;flex-wrap:wrap">
+            <button id="testBtn" type="button" class="btn">🧪 ส่งทดสอบถึงฉัน</button>
+            <button id="saveBtn" type="submit" class="btn primary">💾 บันทึกการตั้งค่า</button>
+          </div>
+        </div>
+
+        <div class="row2">
+          <div>
+            <label style="font-weight:700;font-size:13px">⏰ เวลาส่งอัตโนมัติ (เวลาไทย UTC+7)</label>
+            <input id="fTime" type="time" value="09:24" style="margin-top:6px" />
+            <div style="font-size:12px;color:var(--muted);margin-top:4px">ค่าเริ่มต้น 09:24 น. · ส่งคนละ 1 ข้อความ/วัน (รวมคำคม + ยอดขาย + แผนวันนี้ + โปรโมชั่นวันนี้)</div>
+          </div>
+          <div>
+            <label style="font-weight:700;font-size:13px">📅 วันที่ต้องการส่ง</label>
+            <div id="daysWrap" class="chips"></div>
+          </div>
+        </div>
+
+        <div style="margin-top:14px">
+          <label style="font-weight:700;font-size:13px">👥 ผู้รับข้อความ (เฉพาะผู้ที่เชื่อมบัญชี LINE แล้ว)</label>
+          <div class="chips">
+            <label class="chip"><input type="radio" name="recMode" value="all" checked /> พนักงานทุกคนที่ใช้งานอยู่</label>
+            <label class="chip"><input type="radio" name="recMode" value="groups" /> เลือกเฉพาะกลุ่ม / ตำแหน่ง</label>
+          </div>
+          <div id="groupsWrap" class="chips" hidden style="margin-top:8px"></div>
+        </div>
+
+        <div style="margin-top:16px">
+          <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px">
+            <label style="font-weight:700;font-size:13px">💬 ข้อความกระตุ้นยอดขาย (ระบบจะหมุนเวียนวันละ 1 ข้อความ — 1 บรรทัดต่อ 1 ข้อความ)</label>
+            <button id="resetQuotesBtn" type="button" class="btn small">↺ คืนค่าเริ่มต้น</button>
+          </div>
+          <textarea id="fQuotes" rows="7" placeholder="พิมพ์ข้อความกระตุ้นยอดขาย บรรทัดละ 1 ข้อความ"></textarea>
+        </div>
+      </form>
+
+      <div class="card">
+        <div style="font-weight:700;font-size:14px;margin-bottom:6px">🔗 Endpoint สำหรับตั้งเวลาเรียกอัตโนมัติ (Cron / Pinger)</div>
+        <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+          <input id="cronUrlBox" type="text" readonly style="flex:1;background:#f8fafc;font-family:monospace;font-size:13px" />
+          <button id="copyCronBtn" type="button" class="btn small">📋 คัดลอก URL</button>
+        </div>
+        <p style="font-size:12px;color:var(--muted);margin:6px 0 0">ปลอดภัยไม่ต้องใช้รหัสผ่าน: เรียกซ้ำได้ไม่ส่งซ้ำ ระบบล็อก 1 ครั้งต่อวันในฐานข้อมูล และส่งเฉพาะเมื่อเลยเวลาที่ตั้งไว้แล้วเท่านั้น</p>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 10px;font-size:15px">📜 ประวัติการส่งแจ้งเตือนล่าสุด</h3>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr><th>วันที่ / เวลา</th><th>ประเภท</th><th>ส่งสำเร็จ</th><th>ผู้รับ / รายละเอียด</th></tr>
+            </thead>
+            <tbody id="histRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <script src="/admin/nav.js"></script>
+  <script>
+  (function () {
+    var DAY_NAMES = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."];
+    var defaultQuotes = [];
+    function $(id) { return document.getElementById(id); }
+    function showBanner(msg, ok) {
+      var b = $("msgBanner");
+      if (!msg) { b.hidden = true; return; }
+      b.hidden = false; b.className = "banner" + (ok ? " ok" : ""); b.textContent = msg;
+    }
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) throw new Error(d.detail || "เกิดข้อผิดพลาด");
+      return d;
+    }
+
+    function renderUsage(u) {
+      if (!u) return;
+      $("qMonth").textContent = u.month;
+      $("qNumbers").textContent = u.used + " / " + u.free_limit + " ข้อความ (เหลือ " + u.remaining + ")";
+      var pct = Math.min(100, Math.round((u.used / (u.free_limit || 300)) * 100));
+      $("qFill").style.width = pct + "%";
+      $("qFill").className = "quota-fill" + (u.over_free_limit ? " warn" : "");
+      $("qWarn").textContent = "⚠️ แพ็กเกจฟรี LINE OA ส่ง Push ได้ 300 ข้อความ/เดือน · ขณะนี้มีผู้รับที่เชื่อม LINE " + u.active_recipients + " คน (ประมาณการ " + u.estimated_monthly_pushes + " ข้อความ/เดือน)" + (u.over_free_limit ? " — เกินโควต้าฟรี แนะนำลดจำนวนวันส่งหรืออัปเกรดแพ็กเกจ LINE OA" : "");
+    }
+
+    function renderHistory(hist) {
+      var tb = $("histRows");
+      tb.innerHTML = "";
+      if (!hist || !hist.length) {
+        tb.innerHTML = '<tr><td colspan="4" style="text-align:center;color:#64748b;padding:14px">ยังไม่มีประวัติการส่ง</td></tr>';
+        return;
+      }
+      var kindMap = { cron: "อัตโนมัติ (Cron)", background: "อัตโนมัติ (ในแอป)", opportunistic: "อัตโนมัติ (พร้อมคำขอ)", test: "ทดสอบส่งถึงแอดมิน", promo_blast: "📣 แจ้งโปรโมชั่นทันที" };
+      hist.forEach(function (h) {
+        var tr = document.createElement("tr");
+        var dt = (h.sent_at || h.date || "").replace("T", " ").slice(0, 16);
+        var kind = kindMap[h.trigger] || h.trigger || h.kind;
+        var detail = h.promo_title ? ("โปร: " + h.promo_title) : (h.quote || "");
+        tr.innerHTML = "<td>" + dt + "</td><td>" + kind + "</td><td><b>" + (h.sent || 0) + "</b> / " + (h.total_recipients || 0) + (h.failed ? " (พลาด " + h.failed + ")" : "") + "</td><td style='max-width:340px;color:#475569'>" + detail + "</td>";
+        tb.appendChild(tr);
+      });
+    }
+
+    function syncRecMode() {
+      var mode = document.querySelector('input[name="recMode"]:checked').value;
+      $("groupsWrap").hidden = mode !== "groups";
+    }
+    document.querySelectorAll('input[name="recMode"]').forEach(function (el) { el.addEventListener("change", syncRecMode); });
+
+    $("resetQuotesBtn").addEventListener("click", function () {
+      if (defaultQuotes.length) $("fQuotes").value = defaultQuotes.join("\n");
+    });
+    $("copyCronBtn").addEventListener("click", function () {
+      navigator.clipboard && navigator.clipboard.writeText($("cronUrlBox").value);
+      showBanner("📋 คัดลอก URL แล้ว", true);
+    });
+
+    $("cfgForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var days = [];
+      $("daysWrap").querySelectorAll("input:checked").forEach(function (c) { days.push(Number(c.value)); });
+      var roles = [];
+      $("groupsWrap").querySelectorAll("input:checked").forEach(function (c) { roles.push(c.value); });
+      var mode = document.querySelector('input[name="recMode"]:checked').value;
+      var payload = {
+        enabled: $("fEnabled").checked,
+        send_time: $("fTime").value || "09:24",
+        days: days,
+        recipient_mode: mode,
+        recipient_roles: roles,
+        quotes: $("fQuotes").value,
+      };
+      $("saveBtn").disabled = true;
+      try {
+        var res = await api("/api/admin/sales-push/settings", {
+          method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload),
+        });
+        renderUsage(res.usage);
+        showBanner("✅ บันทึกการตั้งค่าแจ้งเตือนกระตุ้นยอดขายเรียบร้อยแล้ว", true);
+      } catch (err) {
+        showBanner(err.message, false);
+      } finally {
+        $("saveBtn").disabled = false;
+      }
+    });
+
+    $("testBtn").addEventListener("click", async function () {
+      $("testBtn").disabled = true;
+      try {
+        var res = await api("/api/admin/sales-push/test", { method: "POST" });
+        renderUsage(res.usage);
+        showBanner(res.sent > 0 ? "🧪 ส่งข้อความทดสอบเข้า LINE ของคุณเรียบร้อยแล้ว!" : "⚠️ ไม่สามารถส่งข้อความทดสอบได้ (ตรวจสอบ LINE Token)", res.sent > 0);
+        await loadAll();
+      } catch (err) {
+        showBanner(err.message, false);
+      } finally {
+        $("testBtn").disabled = false;
+      }
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        var r = await fetch("/api/admin/login", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "stockbot-admin" },
+          body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }),
+        });
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.detail || "เข้าสู่ระบบไม่สำเร็จ");
+        await loadAll();
+      } catch (err) { $("loginErr").textContent = err.message; $("loginErr").hidden = false; }
+    });
+
+    async function loadAll() {
+      try {
+        var d = await api("/api/admin/sales-push/settings");
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = d.user.fullName;
+        defaultQuotes = d.defaultQuotes || [];
+        var cfg = d.settings;
+        $("fEnabled").checked = !!cfg.enabled;
+        $("fTime").value = cfg.send_time || "09:24";
+        $("fQuotes").value = (cfg.quotes || []).join("\n");
+        $("cronUrlBox").value = d.cronUrl || "/cron/daily-sales-push";
+
+        var dw = $("daysWrap");
+        dw.innerHTML = "";
+        DAY_NAMES.forEach(function (nm, idx) {
+          var lb = document.createElement("label");
+          lb.className = "chip";
+          var cb = document.createElement("input");
+          cb.type = "checkbox"; cb.value = String(idx); cb.checked = (cfg.days || []).indexOf(idx) >= 0;
+          lb.appendChild(cb); lb.appendChild(document.createTextNode(nm));
+          dw.appendChild(lb);
+        });
+
+        var gw = $("groupsWrap");
+        gw.innerHTML = "";
+        (d.groups || []).forEach(function (g) {
+          var lb = document.createElement("label");
+          lb.className = "chip";
+          var cb = document.createElement("input");
+          cb.type = "checkbox"; cb.value = g.id; cb.checked = (cfg.recipient_roles || []).indexOf(g.id) >= 0;
+          lb.appendChild(cb); lb.appendChild(document.createTextNode(g.label));
+          gw.appendChild(lb);
+        });
+
+        var rad = document.querySelector('input[name="recMode"][value="' + (cfg.recipient_mode || "all") + '"]');
+        if (rad) rad.checked = true;
+        syncRecMode();
+        renderUsage(d.usage);
+        renderHistory(d.history);
+        if (window.refreshAdminNav) window.refreshAdminNav();
+      } catch (err) {
+        $("loginView").hidden = false; $("dashView").hidden = true;
+      }
+    }
+    loadAll();
+  })();
+  </script>
+</body>
+</html>

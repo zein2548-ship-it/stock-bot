@@ -2,6 +2,7 @@
 from __future__ import annotations
 from decimal import Decimal
 
+import json
 import logging
 import re
 from typing import Any
@@ -1185,6 +1186,118 @@ async def create_category(name: str) -> dict[str, Any]:
             )
             row = await cur.fetchone()
             return {**row, "created": True}
+
+
+async def rename_category(category_id: int, new_name: str, actor: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Rename a product category (all products referencing category_id update automatically) and write an audit log."""
+    name = " ".join((new_name or "").split())[:150]
+    if not name:
+        raise ValueError("กรุณาระบุชื่อหมวดหมู่ใหม่")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('categories:manage'))")
+            cur = await conn.execute("SELECT id, name, parent_id FROM categories WHERE id = %s", (int(category_id),))
+            old = await cur.fetchone()
+            if not old:
+                raise LookupError("ไม่พบหมวดหมู่ที่ต้องการแก้ไข")
+            dup = await (await conn.execute(
+                "SELECT id FROM categories WHERE lower(name) = lower(%s) AND id <> %s LIMIT 1",
+                (name, int(category_id)),
+            )).fetchone()
+            if dup:
+                raise ValueError(f'มีหมวดหมู่ชื่อ "{name}" อยู่แล้ว')
+            cnt_row = await (await conn.execute(
+                "SELECT count(*) AS n FROM products WHERE category_id = %s", (int(category_id),)
+            )).fetchone()
+            affected = int(cnt_row["n"]) if cnt_row else 0
+            cur = await conn.execute(
+                "UPDATE categories SET name = %s WHERE id = %s RETURNING id, name, parent_id",
+                (name, int(category_id)),
+            )
+            updated = await cur.fetchone()
+            audit_payload = {
+                "action": "rename_category",
+                "category_id": int(category_id),
+                "old_name": old["name"],
+                "new_name": name,
+                "affected_products": affected,
+                "by": (actor or {}).get("username"),
+            }
+            await conn.execute(
+                "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, 'audit_category_rename')",
+                ((actor or {}).get("id"), json.dumps(audit_payload, ensure_ascii=False)[:4000]),
+            )
+            return {**updated, "old_name": old["name"], "affected_products": affected}
+
+
+async def delete_category(
+    category_id: int,
+    move_to_category_id: int | None = None,
+    actor: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Delete a category, moving any products in it to move_to_category_id (or NULL = ไม่ระบุหมวด), and write audit log."""
+    cid = int(category_id)
+    target_id = int(move_to_category_id) if move_to_category_id is not None else None
+    if target_id is not None and target_id == cid:
+        raise ValueError("หมวดหมู่ปลายทางต้องไม่ใช่หมวดหมู่ที่กำลังจะลบ")
+    async with _get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('categories:manage'))")
+            old = await (await conn.execute(
+                "SELECT id, name FROM categories WHERE id = %s", (cid,)
+            )).fetchone()
+            if not old:
+                raise LookupError("ไม่พบหมวดหมู่ที่ต้องการลบ")
+            target_name = "ไม่ระบุหมวด"
+            if target_id is not None:
+                tgt = await (await conn.execute(
+                    "SELECT id, name FROM categories WHERE id = %s", (target_id,)
+                )).fetchone()
+                if not tgt:
+                    raise ValueError("ไม่พบหมวดหมู่ปลายทางที่เลือก")
+                target_name = tgt["name"]
+            cnt_row = await (await conn.execute(
+                "SELECT count(*) AS n FROM products WHERE category_id = %s", (cid,)
+            )).fetchone()
+            moved = int(cnt_row["n"]) if cnt_row else 0
+            if moved > 0:
+                await conn.execute(
+                    "UPDATE products SET category_id = %s, updated_at = NOW() WHERE category_id = %s",
+                    (target_id, cid),
+                )
+            await conn.execute("DELETE FROM categories WHERE id = %s", (cid,))
+            audit_payload = {
+                "action": "delete_category",
+                "category_id": cid,
+                "deleted_name": old["name"],
+                "moved_products": moved,
+                "move_to_category_id": target_id,
+                "move_to_category_name": target_name,
+                "by": (actor or {}).get("username"),
+            }
+            await conn.execute(
+                "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, 'audit_category_delete')",
+                ((actor or {}).get("id"), json.dumps(audit_payload, ensure_ascii=False)[:4000]),
+            )
+            return {
+                "id": cid,
+                "name": old["name"],
+                "moved_products": moved,
+                "move_to_category_id": target_id,
+                "move_to_category_name": target_name,
+            }
+
+
+async def list_active_line_users() -> list[dict[str, Any]]:
+    """Return active users who have a linked LINE user ID (used for LINE push notifications)."""
+    return await fetch_all(
+        """
+        SELECT id, username, full_name, role, line_user_id, is_active
+        FROM users
+        WHERE is_active AND line_user_id IS NOT NULL AND trim(line_user_id) <> ''
+        ORDER BY id
+        """
+    )
 
 
 _PRODUCT_ADMIN_SELECT = """
@@ -2675,6 +2788,7 @@ AUDIT_LOG_TYPES = (
     "quote_event", "quote_profile",  # UO-24
     "perm_role_cfg", "perm_user_cfg", "audit_perm_change",  # UO-37
     "perm_groups_cfg", "perm_user_group", "perm_user_wh",  # UO-38/UO-41
+    "audit_category_rename", "audit_category_delete", "trip_plan_event", "promo_event", "promo_push_log", "sales_push_cfg", "sales_push_log",
 )
 
 

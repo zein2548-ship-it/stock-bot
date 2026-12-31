@@ -1,6 +1,7 @@
 """FastAPI application: LINE webhook + LIFF login API + web admin user management."""
 from __future__ import annotations
 
+import asyncio
 import base64
 import hashlib
 import hmac
@@ -22,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import attendance, db, exports, flex, imports, ocr, permissions, promptpay, quotes, storage
+from app import attendance, db, exports, flex, imports, ocr, permissions, promptpay, quotes, sales_suite, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -105,19 +106,61 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await db.open_pool(s.database_url, s.db_pool_min, s.db_pool_max)
         app.state.line = LineClient(s.line_channel_access_token)
         _LINE_CLIENT["settings"] = s
+        _push_stop = asyncio.Event()
+        _push_task: asyncio.Task[Any] | None = None
+
+        async def _daily_push_loop() -> None:
+            while not _push_stop.is_set():
+                try:
+                    await asyncio.wait_for(_push_stop.wait(), timeout=60.0)
+                    break
+                except asyncio.TimeoutError:
+                    pass
+                try:
+                    base = _web_base(s) or ""
+                    await sales_suite.run_daily_sales_push(app.state.line, trigger="background", base_url=base)
+                except Exception:
+                    log.debug("daily push background check skipped", exc_info=True)
+
+        if os.environ.get("DISABLE_PUSH_SCHEDULER", "").strip().lower() not in ("1", "true", "yes") and "PYTEST_CURRENT_TEST" not in os.environ:
+            _push_task = asyncio.create_task(_daily_push_loop())
+
         try:
             yield
         finally:
+            _push_stop.set()
+            if _push_task is not None:
+                _push_task.cancel()
+                try:
+                    await _push_task
+                except BaseException:
+                    pass
             await storage.stop_image_maintenance()
             await app.state.line.aclose()
             await db.close_pool()
 
     app = FastAPI(title="LINE OA Stock Bot", version="1.0.0", lifespan=lifespan, docs_url=None, redoc_url=None)
 
+    _opp_push_state = {"last_check": 0.0}
+
     @app.middleware("http")
     async def learn_public_base(request: Request, call_next):
         if not _RUNTIME_WEB_BASE.get("verified"):
             _remember_request_base(request)
+        now_ts = time.time()
+        if (
+            "PYTEST_CURRENT_TEST" not in os.environ
+            and not request.url.path.startswith("/cron/")
+            and now_ts - _opp_push_state["last_check"] >= 60.0
+        ):
+            _opp_push_state["last_check"] = now_ts
+            try:
+                _s = request.app.state.settings
+                _lc = request.app.state.line
+                _base = _web_base(_s) or ""
+                asyncio.create_task(sales_suite.run_daily_sales_push(_lc, trigger="opportunistic", base_url=_base))
+            except Exception:
+                pass
         return await call_next(request)
 
     @app.middleware("http")
@@ -576,7 +619,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _login_ocr = bool(_ocr_perm["can_manage_ocr"] and _ocr_perm["ocr_overridden"])
         await permissions.ensure_loaded()
         _login_extra = any(permissions.can(user, f) for f in (
-            "stock.web", "ar.view", "ar.manage", "quote.use", "products.import", "po.manage"))
+            "stock.web", "ar.view", "ar.manage", "quote.use", "products.import", "products.categories",
+            "po.manage", "trips.view_all", "promo.manage", "admin.sales_push"))
         if not (_login_perms["can_edit_products"] or _login_perms["can_delete_products"] or _login_logi
                 or _login_ocr or _login_extra):
             if user["role"] == "viewer" and not permissions.user_group_id(int(user["id"])):
@@ -660,7 +704,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             return True if not keys else any(feat_map.get(k, False) for k in keys)
 
         nav_defs = [
-            ("/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า และจัดการรูปภาพ", ("products.edit", "products.delete", "products.import", "reports.category")),
+            ("/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า หมวดหมู่ และจัดการรูปภาพ", ("products.edit", "products.delete", "products.import", "products.categories", "reports.category")),
             ("/admin/stock", "📦 สต็อกและประวัติเข้า-ออก", "ดูยอดสต็อก รับเข้า โอนย้าย และประวัติเข้า-ออก", ("stock.web",)),
             ("/admin/logistics", "🚚 แพ็กและจัดส่งสินค้า", "ติดตามสถานะแพ็กของและจัดส่งให้ลูกค้า", ("logistics.view", "logistics.manage")),
             ("/admin/ocr", "🧾 สแกนเอกสารและบัญชี", "สแกนใบเสร็จ สลิป PO และดูสรุปบัญชี", ("ocr.manage",)),
@@ -671,6 +715,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/ar", "💰 ลูกค้าและลูกหนี้", "จัดการลูกค้าโครงการ ใบแจ้งหนี้ และยอดค้างชำระ", ("ar.view", "ar.manage")),
             ("/admin/quote", "📄 ใบเสนอราคา", "สร้าง แก้ไข และพิมพ์ใบเสนอราคา", ("quote.use",)),
             ("/admin/attendance", "🕘 รายงานลงเวลาพนักงาน", "ดูสรุปเวลาเข้า-ออกงานและเช็คอิน GPS", ("attendance.view_all",)),
+            ("/admin/trips", "🗓️ แผนเดินทางเซลล์", "ปฏิทินวางแผนเข้าพบลูกค้าและเทียบผลเช็คอิน GPS", ("trips.own", "trips.view_all")),
+            ("/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่นและแจ้งเตือนผ่าน LINE", ("promo.view", "promo.manage")),
+            ("/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -1032,6 +1079,44 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({"ok": True, "category": {"id": cat["id"], "name": cat["name"]},
                              "created": bool(cat.get("created"))},
                             status_code=201 if cat.get("created") else 200, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/categories/{cat_id}")
+    async def admin_rename_category(cat_id: int, payload: AdminCategoryRequest, request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "products.categories"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไขหมวดหมู่สินค้า")
+        _check_admin_csrf(request)
+        name = _clean_text(payload.name, "ชื่อหมวดหมู่ใหม่", 150, required=True) or ""
+        try:
+            res = await db.rename_category(cat_id, name, actor=user)
+        except LookupError as e:
+            raise _admin_error(404, str(e)) from None
+        except ValueError as e:
+            raise _admin_error(400, str(e)) from None
+        return JSONResponse({"ok": True, "category": res}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/categories/{cat_id}")
+    async def admin_delete_category(
+        cat_id: int,
+        request: Request,
+        move_to_category_id: int | None = None,
+        confirm: bool = False,
+    ) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "products.categories"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ลบหมวดหมู่สินค้า")
+        _check_admin_csrf(request)
+        if not confirm:
+            raise _admin_error(400, "กรุณายืนยันการลบหมวดหมู่ (confirm=true)")
+        try:
+            res = await db.delete_category(cat_id, move_to_category_id=move_to_category_id, actor=user)
+        except LookupError as e:
+            raise _admin_error(404, str(e)) from None
+        except ValueError as e:
+            raise _admin_error(400, str(e)) from None
+        return JSONResponse({"ok": True, "deleted": res}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/products/category-report")
     async def admin_products_category_report(
@@ -1788,6 +1873,366 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "Cache-Control": "no-store",
             },
         )
+
+
+
+    # ---------------------------------------------------------- UO-43: Sales Trip Plans (Calendar)
+    def _liff_html(request: Request, filename: str) -> HTMLResponse:
+        s: Settings = request.app.state.settings
+        html = (STATIC_DIR / filename).read_text(encoding="utf-8")
+        injected = json.dumps(s.liff_id or "").replace("</", "<\\/")
+        html = html.replace('"__LIFF_ID__"', injected)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.get("/liff/trips", response_class=HTMLResponse)
+    @app.get("/liff/login/trips", response_class=HTMLResponse)
+    @app.get("/admin/trips", response_class=HTMLResponse)
+    @app.get("/trips", response_class=HTMLResponse)
+    async def trips_page(request: Request) -> HTMLResponse:
+        return _liff_html(request, "liff-trip-plan.html")
+
+    @app.get("/api/trips/me")
+    async def trips_me(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "trips.own")
+        can_all = permissions.can(user, "trips.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ใช้งานแผนเดินทาง")
+        staff: list[dict[str, Any]] = []
+        if can_all:
+            users = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users WHERE is_active ORDER BY id")
+            staff = [
+                {"id": int(u["id"]), "username": u["username"], "full_name": u.get("full_name") or u["username"], "role": u["role"]}
+                for u in users if u.get("is_active")
+            ]
+        return JSONResponse({
+            "ok": True,
+            "authMode": mode,
+            "user": {
+                "id": int(user["id"]),
+                "username": user["username"],
+                "fullName": user.get("full_name") or user["username"],
+                "role": user["role"],
+            },
+            "canOwn": can_own,
+            "canViewAll": can_all,
+            "today": sales_suite.today_bkk_str(),
+            "staff": staff,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/trips")
+    async def trips_list(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+        include_cancelled: bool = True,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        user, _ = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "trips.own")
+        can_all = permissions.can(user, "trips.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูแผนเดินทาง")
+        target_uid = user_id if can_all else int(user["id"])
+        data = await sales_suite.list_trip_plans(
+            date_from=(date_from or "").strip()[:10] or None,
+            date_to=(date_to or "").strip()[:10] or None,
+            user_id=target_uid,
+            include_cancelled=include_cancelled,
+            enrich_attendance=True,
+        )
+        return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/trips")
+    async def trips_create(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "trips.own"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์สร้างแผนเดินทาง")
+        try:
+            body = await request.json()
+            rec = await sales_suite.create_trip_plan(user, body if isinstance(body, dict) else {})
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "plan": rec}, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/trips/{plan_id}")
+    async def trips_update(plan_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "trips.own")
+        can_all = permissions.can(user, "trips.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไขแผนเดินทาง")
+        try:
+            body = await request.json()
+            rec = await sales_suite.update_trip_plan(plan_id, user, body if isinstance(body, dict) else {}, is_manager=can_all)
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "plan": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/trips/{plan_id}/cancel")
+    async def trips_cancel(plan_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "trips.own")
+        can_all = permissions.can(user, "trips.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ยกเลิกแผนเดินทาง")
+        try:
+            rec = await sales_suite.cancel_trip_plan(plan_id, user, is_manager=can_all)
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "plan": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/export/trips")
+    async def admin_trips_export(
+        request: Request,
+        format: str = "csv",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+    ) -> Response:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "trips.view_all"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ส่งออกแผนเดินทาง")
+        data = await sales_suite.list_trip_plans(
+            date_from=(date_from or "").strip()[:10] or None,
+            date_to=(date_to or "").strip()[:10] or None,
+            user_id=user_id,
+            include_cancelled=True,
+            enrich_attendance=True,
+        )
+        headers, rows = sales_suite.trip_plans_export_rows(data["plans"])
+        stamp = sales_suite.now_bkk().strftime("%Y%m%d")
+        if (format or "").lower() == "xlsx":
+            return Response(
+                content=exports.to_xlsx("TripPlans", headers, rows),
+                media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                headers={"Content-Disposition": f'attachment; filename="trip-plans-{stamp}.xlsx"', "Cache-Control": "no-store"},
+            )
+        return Response(
+            content=exports.to_csv(headers, rows),
+            media_type="text/csv; charset=utf-8",
+            headers={"Content-Disposition": f'attachment; filename="trip-plans-{stamp}.csv"', "Cache-Control": "no-store"},
+        )
+
+    # ---------------------------------------------------------- Promotions (สินค้าโปรโมชั่น)
+    @app.get("/admin/promotions", response_class=HTMLResponse)
+    @app.get("/liff/promotions", response_class=HTMLResponse)
+    @app.get("/liff/login/promotions", response_class=HTMLResponse)
+    @app.get("/promotions", response_class=HTMLResponse)
+    async def promotions_page(request: Request) -> HTMLResponse:
+        return _liff_html(request, "admin-promotions.html")
+
+    @app.get("/api/promotions")
+    async def promotions_list_api(
+        request: Request,
+        active_only: bool = False,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        user, _ = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        can_view = permissions.can(user, "promo.view")
+        can_manage = permissions.can(user, "promo.manage")
+        if not (can_view or can_manage):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูสินค้าโปรโมชั่น")
+        allowed_wh_ids, _ = await _sales_warehouse_scope(user)
+        can_cost = permissions.can(user, "cost.view")
+        promos = await sales_suite.list_promotions(
+            active_only=active_only if can_manage else True,
+            allowed_warehouse_ids=allowed_wh_ids,
+            can_view_cost=can_cost,
+        )
+        usage = await sales_suite.get_monthly_push_usage() if can_manage else None
+        promo_recipients = 0
+        if can_manage:
+            all_line = await db.list_active_line_users()
+            promo_recipients = sum(1 for u in all_line if permissions.can(u, "promo.view"))
+        return JSONResponse({
+            "ok": True,
+            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+            "canManage": can_manage,
+            "promotions": promos,
+            "promoRecipients": promo_recipients,
+            "usage": usage,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/promotions/products")
+    async def promotions_products_picker(
+        request: Request,
+        search: str | None = None,
+        authorization: str | None = Header(default=None),
+    ) -> JSONResponse:
+        user, _ = await require_scan_user(request, authorization)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "promo.manage"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์จัดการโปรโมชั่น")
+        rows = await db.list_products_admin(search=search, category_id=None, missing_image=False, include_inactive=False, limit=150)
+        items = [
+            {
+                "id": int(r["id"]),
+                "sku": r["sku"],
+                "name": r["name"],
+                "category_name": r.get("category_name") or "",
+                "unit": r.get("unit") or "",
+                "sale_price": float(r.get("sale_price") or 0),
+                "thumbnail_url": r.get("thumbnail_url") or r.get("image_url") or "",
+            }
+            for r in rows
+        ]
+        return JSONResponse({"ok": True, "products": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/promotions")
+    async def promotions_create_api(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "promo.manage"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์สร้างโปรโมชั่น")
+        try:
+            body = await request.json()
+            rec = await sales_suite.create_promotion(user, body if isinstance(body, dict) else {})
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "promotion": rec}, status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/promotions/{promo_id}")
+    async def promotions_update_api(promo_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "promo.manage"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไขโปรโมชั่น")
+        try:
+            body = await request.json()
+            rec = await sales_suite.update_promotion(promo_id, user, body if isinstance(body, dict) else {})
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "promotion": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/promotions/{promo_id}/end")
+    async def promotions_end_api(promo_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "promo.manage"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์จบโปรโมชั่น")
+        try:
+            rec = await sales_suite.end_promotion(promo_id, user)
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse({"ok": True, "promotion": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/promotions/{promo_id}/push")
+    async def promotions_push_now_api(promo_id: str, request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
+        user, mode = await require_scan_user(request, authorization)
+        if mode == "web":
+            _check_admin_csrf(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "promo.manage"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ส่งแจ้งเตือนโปรโมชั่น")
+        s: Settings = request.app.state.settings
+        base = _web_base(s) or ""
+        try:
+            res = await sales_suite.send_promo_blast(promo_id, user, request.app.state.line, base_url=base)
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    # ---------------------------------------------------------- UO-44: Daily 09:24 Sales-Motivation LINE Push
+    @app.get("/admin/sales-push", response_class=HTMLResponse)
+    async def admin_sales_push_page() -> HTMLResponse:
+        return HTMLResponse(
+            (STATIC_DIR / "admin-sales-push.html").read_text(encoding="utf-8"),
+            headers={"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff"},
+        )
+
+    @app.get("/api/admin/sales-push/settings")
+    async def admin_sales_push_get(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        await permissions.ensure_loaded()
+        cfg = await sales_suite.get_push_settings()
+        usage = await sales_suite.get_monthly_push_usage()
+        history = await sales_suite.list_push_history(limit=40)
+        groups = [
+            {"id": r, "label": permissions.role_label(r), "builtin": True}
+            for r in permissions.ROLES
+        ]
+        for gid, ginfo in (permissions.list_custom_groups() if hasattr(permissions, "list_custom_groups") else {}).items():
+            groups.append({"id": gid, "label": ginfo.get("name") or gid, "builtin": False})
+        s: Settings = request.app.state.settings
+        base = _web_base(s) or ""
+        full_user = await db.get_user_by_id(int(user["id"])) if hasattr(db, "get_user_by_id") else None
+        has_line = bool((full_user or {}).get("line_user_id"))
+        return JSONResponse({
+            "ok": True,
+            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"], "hasLineLinked": has_line},
+            "settings": cfg,
+            "usage": usage,
+            "history": history,
+            "groups": groups,
+            "cronUrl": f"{base.rstrip('/')}/cron/daily-sales-push" if base else "/cron/daily-sales-push",
+            "defaultQuotes": sales_suite.DEFAULT_QUOTES,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/sales-push/settings")
+    async def admin_sales_push_put(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+            cfg = await sales_suite.save_push_settings(user, body if isinstance(body, dict) else {})
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
+        usage = await sales_suite.get_monthly_push_usage()
+        return JSONResponse({"ok": True, "settings": cfg, "usage": usage}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/sales-push/test")
+    async def admin_sales_push_test(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        _check_admin_csrf(request)
+        full_user = await db.fetch_one(
+            "SELECT id, username, full_name, role, line_user_id, is_active FROM users WHERE id = %s",
+            (int(user["id"]),),
+        )
+        if not full_user or not (full_user.get("line_user_id") or "").strip():
+            raise _admin_error(400, "บัญชีผู้ดูแลของคุณยังไม่ได้เชื่อมต่อ LINE กรุณาเชื่อมบัญชีผ่าน LIFF ก่อนส่งทดสอบ")
+        s: Settings = request.app.state.settings
+        base = _web_base(s) or ""
+        res = await sales_suite.run_daily_sales_push(
+            request.app.state.line,
+            trigger="test",
+            force_test_user=full_user,
+            base_url=base,
+        )
+        usage = await sales_suite.get_monthly_push_usage()
+        return JSONResponse({**res, "usage": usage}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/cron/daily-sales-push")
+    @app.post("/cron/daily-sales-push")
+    async def cron_daily_sales_push(request: Request) -> JSONResponse:
+        s: Settings = request.app.state.settings
+        base = _web_base(s) or ""
+        res = await sales_suite.run_daily_sales_push(
+            request.app.state.line,
+            trigger="cron",
+            base_url=base,
+        )
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/liff/config")
     async def liff_public_config(request: Request) -> JSONResponse:
@@ -4000,6 +4445,14 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await attendance_history_line_messages(text, user, line_user_id, s)
     if cmd.kind == "attendance_report":
         return await attendance_report_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind in ("trip_plan_menu", "trip_plan_day"):
+        return await trip_plan_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "promotions_list":
+        return await promotions_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "sales_push_settings":
+        return await sales_push_settings_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind in ("category_list", "category_rename", "category_delete"):
+        return await category_manage_line_messages(cmd, text, user, line_user_id, s)
 
     if cmd.kind == "quote_logo":
         return await quote_logo_start(text, user, line_user_id, s)
@@ -4899,6 +5352,18 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             "text": "ลงเวลา",
             "style": "primary",
             "color": "#0284C7",
+        })
+    if can_feat("trips.own"):
+        sales_items.append({
+            "label": "🗓️ แผนเดินทาง",
+            "desc": "เปิดปฏิทินวางแผนเข้าพบลูกค้าและเทียบผลเช็คอินจริง",
+            "text": "แผนเดินทาง",
+        })
+    if can_feat("promo.view"):
+        sales_items.append({
+            "label": "🔥 สินค้าโปรโมชั่น",
+            "desc": "ดูสินค้าโปรโมชั่น ราคาพิเศษ ส่วนลด และวันหมดเขต",
+            "text": "โปรโมชั่น",
         })
     if can_feat("promptpay.use"):
         sales_items.append({
@@ -13787,6 +14252,13 @@ _UO37_CMD_FEATURES = {
     "promptpay_qr": "promptpay.use",
     "attendance_menu": "attendance.checkin",
     "attendance_report": "attendance.view_all",
+    "trip_plan_menu": "trips.own",
+    "trip_plan_day": "trips.own",
+    "promotions_list": "promo.view",
+    "sales_push_settings": "admin.sales_push",
+    "category_list": "products.categories",
+    "category_rename": "products.categories",
+    "category_delete": "products.categories",
 }
 
 
@@ -13846,6 +14318,10 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("products.import",)
     if p.startswith("/api/admin/attendance") or p == "/api/admin/export/attendance":
         return ("attendance.view_all",)
+    if p == "/api/admin/export/trips":
+        return ("trips.view_all",)
+    if p.startswith("/api/admin/sales-push"):
+        return ("admin.sales_push",)
     if p == "/api/admin/alerts/low-stock":
         return ("stock.low", "products.edit", "products.delete")
     return None
@@ -14156,5 +14632,113 @@ def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None,
     return flex._flex(title, bubble) if hasattr(flex, "_flex") else {"type": "flex", "altText": title, "contents": bubble}
 
 
+
+
+# ================================================================== UO-42/43/44/Promotions LINE handlers
+async def trip_plan_line_messages(
+    cmd: Command, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "trips.own"):
+        await _log(text, user, line_user_id, None, "perm_denied")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    now = sales_suite.now_bkk()
+    if cmd.kind == "trip_plan_day" and cmd.query == "tomorrow":
+        target_date = (now.date() + sales_suite.timedelta(days=1)).isoformat()
+        title = "แผนเดินทางพรุ่งนี้"
+    else:
+        target_date = now.date().isoformat()
+        title = "แผนเดินทางวันนี้"
+    data = await sales_suite.list_trip_plans(
+        date_from=target_date, date_to=target_date, user_id=int(user["id"]), include_cancelled=False, enrich_attendance=True
+    )
+    base = _web_base(s) or ""
+    trips_url = f"{base.rstrip('/')}/liff/trips" if base else None
+    checkin_url = f"{base.rstrip('/')}/liff/attendance?type=visit" if base else None
+    await _log(text, user, line_user_id, None, "trip_plan_line")
+    return [flex.trip_plan_day_card(
+        title, sales_suite.format_thai_date(target_date), data["plans"],
+        trips_url=trips_url, checkin_url=checkin_url,
+    )]
+
+
+async def promotions_line_messages(
+    cmd: Command, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "promo.view"):
+        await _log(text, user, line_user_id, None, "perm_denied")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    allowed_wh_ids, _ = await _sales_warehouse_scope(user)
+    promos = await sales_suite.list_promotions(
+        active_only=True, allowed_warehouse_ids=allowed_wh_ids, can_view_cost=False
+    )
+    base = _web_base(s) or ""
+    promos_url = f"{base.rstrip('/')}/liff/promotions" if base else None
+    await _log(text, user, line_user_id, None, "promotions_line")
+    return [flex.promotions_carousel_card(promos, promos_url=promos_url)]
+
+
+async def sales_push_settings_line_messages(
+    cmd: Command, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "admin.sales_push"):
+        await _log(text, user, line_user_id, None, "perm_denied")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    cfg = await sales_suite.get_push_settings()
+    usage = await sales_suite.get_monthly_push_usage()
+    base = _web_base(s) or ""
+    web_url = f"{base.rstrip('/')}/admin/sales-push" if base else None
+    await _log(text, user, line_user_id, None, "sales_push_settings_line")
+    return [flex.sales_push_settings_card(cfg, usage, web_url=web_url)]
+
+
+async def category_manage_line_messages(
+    cmd: Command, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
+) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "products.categories"):
+        await _log(text, user, line_user_id, None, "perm_denied")
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    cats = await db.list_categories()
+    if cmd.kind == "category_list":
+        lines = ["🗂️ รายการหมวดหมู่สินค้า:"]
+        for c in cats[:30]:
+            lines.append(f"• {c['name']} ({int(c.get('product_count') or 0)} สินค้า)")
+        lines.append("\nวิธีแก้ชื่อทาง LINE: พิมพ์  แก้หมวด ชื่อเดิม -> ชื่อใหม่")
+        lines.append("หรือจัดการ/ลบหมวดหมู่บนเว็บที่ /admin/products")
+        await _log(text, user, line_user_id, None, "category_list_line")
+        return [flex.text_message("\n".join(lines))]
+    if cmd.kind == "category_rename":
+        raw = cmd.query or ""
+        sep = "->" if "->" in raw else ("|" if "|" in raw else None)
+        if not sep:
+            return [flex.text_message("รูปแบบไม่ถูกต้อง ตัวอย่าง: แก้หมวด กระเบื้องเดิม -> กระเบื้องใหม่")]
+        old_n, new_n = [x.strip() for x in raw.split(sep, 1)]
+        match = next((c for c in cats if str(c["name"]).strip().lower() == old_n.lower()), None)
+        if not match:
+            return [flex.text_message(f'ไม่พบหมวดหมู่ "{old_n}"')]
+        try:
+            res = await db.rename_category(int(match["id"]), new_n, actor=user)
+        except (ValueError, LookupError) as e:
+            return [flex.text_message(f"ไม่สามารถเปลี่ยนชื่อหมวดหมู่ได้: {e}")]
+        await _log(text, user, line_user_id, None, "category_rename_line")
+        return [flex.text_message(
+            f'✅ เปลี่ยนชื่อหมวดหมู่ "{res["old_name"]}" เป็น "{res["name"]}" แล้ว (อัปเดตสินค้า {res["affected_products"]} รายการ)'
+        )]
+    target_n = (cmd.query or "").strip()
+    match = next((c for c in cats if str(c["name"]).strip().lower() == target_n.lower()), None)
+    if not match:
+        return [flex.text_message(f'ไม่พบหมวดหมู่ "{target_n}"')]
+    cnt = int(match.get("product_count") or 0)
+    if cnt > 0:
+        return [flex.text_message(
+            f'⚠️ หมวดหมู่ "{match["name"]}" มีสินค้าอยู่ {cnt} รายการ\n'
+            f'กรุณาลบผ่านหน้าเว็บ /admin/products เพื่อเลือกย้ายสินค้าไปหมวดอื่นหรือ "ไม่ระบุหมวด" ก่อนยืนยันลบครับ'
+        )]
+    res = await db.delete_category(int(match["id"]), move_to_category_id=None, actor=user)
+    await _log(text, user, line_user_id, None, "category_delete_line")
+    return [flex.text_message(f'✅ ลบหมวดหมู่ "{res["name"]}" เรียบร้อยแล้ว')]
 
 app = create_app()

@@ -1,0 +1,519 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>🗓️ แผนเดินทางของเซลล์ · บจก. เฮ้าส์ เซรามิก</title>
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <style>
+    :root {
+      --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0;
+      --brand:#1d4ed8; --brand-dark:#1e40af; --green:#059669; --red:#dc2626; --amber:#d97706;
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#1e3a8a,#1d4ed8); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1100px; margin:0 auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    .who { font-size:13px; opacity:.9; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1100px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#eff6ff; color:var(--brand); }
+    .page { max-width:1100px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; text-decoration:none; }
+    .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+    .btn.green { background:var(--green); color:#fff; border-color:var(--green); }
+    .btn.danger { color:#b91c1c; border-color:#fca5a5; background:#fff; }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .btn:disabled { opacity:.5; cursor:not-allowed; }
+    .kpi-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(120px,1fr)); gap:8px; margin-bottom:14px; }
+    .kpi { background:#fff; border:1px solid var(--border); border-radius:12px; padding:10px 12px; }
+    .kpi .lbl { font-size:12px; color:var(--muted); }
+    .kpi .val { font-size:20px; font-weight:800; margin-top:2px; }
+    .layout { display:grid; grid-template-columns: 1.15fr 1fr; gap:14px; }
+    @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+    .cal-head { display:flex; align-items:center; justify-content:space-between; gap:8px; margin-bottom:10px; }
+    .cal-title { font-weight:800; font-size:16px; }
+    .cal-grid { display:grid; grid-template-columns:repeat(7,1fr); gap:4px; }
+    .cal-dow { text-align:center; font-size:12px; font-weight:700; color:var(--muted); padding:4px 0; }
+    .cal-cell { min-height:58px; border:1px solid var(--border); border-radius:10px; padding:5px; cursor:pointer; background:#fff; display:flex; flex-direction:column; justify-content:space-between; transition:.12s; }
+    .cal-cell:hover { border-color:var(--brand); }
+    .cal-cell.other { background:#f8fafc; color:#94a3b8; }
+    .cal-cell.today { border:2px solid var(--brand); background:#eff6ff; }
+    .cal-cell.selected { background:#dbeafe; border-color:var(--brand-dark); }
+    .cal-num { font-size:13px; font-weight:700; }
+    .dots { display:flex; gap:3px; flex-wrap:wrap; margin-top:4px; }
+    .dot { width:7px; height:7px; border-radius:999px; display:inline-block; }
+    .dot.visited { background:var(--green); }
+    .dot.pending, .dot.upcoming { background:var(--brand); }
+    .dot.not_visited { background:var(--red); }
+    .dot.cancelled { background:#94a3b8; }
+    .plan-item { border:1px solid var(--border); border-radius:12px; padding:12px; margin-bottom:10px; background:#fff; }
+    .plan-top { display:flex; justify-content:space-between; align-items:flex-start; gap:8px; }
+    .plan-cust { font-weight:800; font-size:15px; }
+    .plan-meta { font-size:12px; color:var(--muted); margin-top:3px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; }
+    .badge.visited { background:#dcfce7; color:#166534; }
+    .badge.pending { background:#dbeafe; color:#1e40af; }
+    .badge.upcoming { background:#e0e7ff; color:#3730a3; }
+    .badge.not_visited { background:#fee2e2; color:#991b1b; }
+    .badge.cancelled { background:#f1f5f9; color:#64748b; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; margin-bottom:12px; }
+    input, select, textarea { font-family:inherit; font-size:14px; padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; width:100%; }
+    label { display:block; font-size:13px; font-weight:600; margin:8px 0 4px; }
+    dialog { border:none; border-radius:14px; padding:0; max-width:520px; width:94%; box-shadow:0 20px 40px rgba(15,23,42,.25); }
+    dialog::backdrop { background:rgba(15,23,42,.45); }
+    .login-box { max-width:380px; margin:48px auto; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:10px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box card" hidden>
+    <h2 style="margin:0 0 6px">🗓️ แผนเดินทางของเซลล์</h2>
+    <p style="margin:0 0 12px;color:var(--muted);font-size:13px">เข้าสู่ระบบด้วยบัญชีพนักงานเพื่อดูหรือวางแผนเข้าพบลูกค้า</p>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label>ชื่อผู้ใช้</label>
+      <input id="lUser" required autocomplete="username" />
+      <label>รหัสผ่าน</label>
+      <input id="lPass" type="password" required autocomplete="current-password" />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:12px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🗓️ แผนเดินทางของเซลล์ (ปฏิทิน)</h1>
+        <span id="whoAmI" class="who"></span>
+        <a href="/liff/attendance?type=visit" class="btn small green">📍 เช็คอินเข้าพบลูกค้า</a>
+      </div>
+    </header>
+    <nav class="adminnav"><div class="adminnav-inner"></div></nav>
+
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+
+      <div id="managerBar" class="card toolbar" hidden>
+        <strong style="font-size:13px">👔 มุมมองผู้จัดการ/แอดมิน:</strong>
+        <select id="staffFilter" style="width:auto;min-width:190px"><option value="">พนักงานทุกคน</option></select>
+        <button id="expCsvBtn" type="button" class="btn small">📥 ส่งออก CSV</button>
+        <button id="expXlsxBtn" type="button" class="btn small">📊 ส่งออก Excel (.xlsx)</button>
+      </div>
+
+      <div class="kpi-grid">
+        <div class="kpi"><div class="lbl">แผนทั้งหมดในเดือน</div><div class="val" id="kTotal">0</div></div>
+        <div class="kpi"><div class="lbl">✅ เข้าพบแล้ว (เช็คอิน)</div><div class="val" style="color:var(--green)" id="kVisited">0</div></div>
+        <div class="kpi"><div class="lbl">⏳ รอเข้าพบ / ตามแผน</div><div class="val" style="color:var(--brand)" id="kPending">0</div></div>
+        <div class="kpi"><div class="lbl">❌ ยังไม่เช็คอิน</div><div class="val" style="color:var(--red)" id="kMissed">0</div></div>
+      </div>
+
+      <div class="layout">
+        <div class="card">
+          <div class="cal-head">
+            <button id="prevMonthBtn" type="button" class="btn small">◀ เดือนก่อน</button>
+            <div id="calMonthTitle" class="cal-title">-</div>
+            <div style="display:flex;gap:6px">
+              <button id="todayBtn" type="button" class="btn small">วันนี้</button>
+              <button id="nextMonthBtn" type="button" class="btn small">เดือนถัดไป ▶</button>
+            </div>
+          </div>
+          <div class="cal-grid" id="calDow"></div>
+          <div class="cal-grid" id="calGrid" style="margin-top:4px"></div>
+          <div style="display:flex;gap:12px;flex-wrap:wrap;margin-top:10px;font-size:11px;color:var(--muted)">
+            <span><i class="dot visited"></i> เช็คอินแล้ว</span>
+            <span><i class="dot pending"></i> ตามแผน/รอเข้าพบ</span>
+            <span><i class="dot not_visited"></i> ยังไม่เช็คอิน</span>
+            <span><i class="dot cancelled"></i> ยกเลิก</span>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="cal-head">
+            <div>
+              <div style="font-size:12px;color:var(--muted)">รายการแผนเดินทาง</div>
+              <div id="selDateTitle" class="cal-title">-</div>
+            </div>
+            <button id="addPlanBtn" type="button" class="btn primary small">+ เพิ่มแผนเดินทาง</button>
+          </div>
+          <div id="dayList"></div>
+          <div id="unplannedWrap" hidden style="margin-top:12px;border-top:1px dashed var(--border);padding-top:10px">
+            <div style="font-size:12px;font-weight:700;color:#0f766e;margin-bottom:6px">📍 เช็คอินเข้าพบลูกค้าเพิ่มเติม (นอกแผน)</div>
+            <div id="unplannedList"></div>
+          </div>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <dialog id="planDialog">
+    <form id="planForm" style="padding:18px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 id="planDlgTitle" style="margin:0;font-size:17px">เพิ่มแผนเดินทาง</h3>
+        <button id="planDlgClose" type="button" class="btn small">✕</button>
+      </div>
+      <input type="hidden" id="fPlanId" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label>วันที่เข้าพบ *</label><input id="fDate" type="date" required /></div>
+        <div><label>เวลา (ไม่บังคับ)</label><input id="fTime" type="time" /></div>
+      </div>
+      <label>ชื่อลูกค้า / ร้านค้า *</label>
+      <input id="fCustomer" required maxlength="160" placeholder="เช่น ร้านไทยวัสดุ สาขานครปฐม" />
+      <label>จังหวัด / พื้นที่ *</label>
+      <input id="fProvince" required maxlength="120" placeholder="เช่น นครปฐม / กรุงเทพฯ เขตบางนา" />
+      <label>วัตถุประสงค์การเข้าพบ *</label>
+      <input id="fObjective" required maxlength="240" placeholder="เช่น เสนอสินค้าโปรโมชั่น / ติดตามใบเสนอราคา" />
+      <label>หมายเหตุเพิ่มเติม</label>
+      <textarea id="fNotes" rows="2" maxlength="500" placeholder="รายละเอียดเพิ่มเติม (ถ้ามี)"></textarea>
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+        <button id="planDlgCancel" type="button" class="btn">ยกเลิก</button>
+        <button id="planSaveBtn" type="submit" class="btn primary">💾 บันทึกแผน</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="/admin/nav.js"></script>
+  <script>
+  (function () {
+    var LIFF_ID = "__LIFF_ID__";
+    var liffToken = null;
+    var me = null;
+    var todayStr = new Date().toISOString().slice(0, 10);
+    var viewYear = new Date().getFullYear();
+    var viewMonth = new Date().getMonth(); // 0..11
+    var selectedDate = todayStr;
+    var monthPlans = [];
+    var monthUnplanned = [];
+
+    var TH_MONTHS = ["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
+    var DOW = ["อา","จ","อ","พ","พฤ","ศ","ส"];
+
+    function $(id) { return document.getElementById(id); }
+    function pad2(n) { return n < 10 ? "0" + n : String(n); }
+    function showBanner(msg, ok) {
+      var b = $("msgBanner");
+      if (!msg) { b.hidden = true; return; }
+      b.hidden = false;
+      b.className = "banner" + (ok ? " ok" : "");
+      b.textContent = msg;
+    }
+
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      if (liffToken) headers["Authorization"] = "Bearer " + liffToken;
+      var resp = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var data = await resp.json().catch(function () { return {}; });
+      if (!resp.ok) throw new Error(data.detail || "เกิดข้อผิดพลาด (" + resp.status + ")");
+      return data;
+    }
+
+    function monthBounds() {
+      var first = viewYear + "-" + pad2(viewMonth + 1) + "-01";
+      var lastDay = new Date(viewYear, viewMonth + 1, 0).getDate();
+      var last = viewYear + "-" + pad2(viewMonth + 1) + "-" + pad2(lastDay);
+      return { first: first, last: last, lastDay: lastDay };
+    }
+
+    async function loadMonth() {
+      var b = monthBounds();
+      var qs = "?date_from=" + b.first + "&date_to=" + b.last;
+      if (me && me.canViewAll && $("staffFilter").value) qs += "&user_id=" + encodeURIComponent($("staffFilter").value);
+      var data = await api("/api/trips" + qs);
+      todayStr = data.today || todayStr;
+      monthPlans = data.plans || [];
+      monthUnplanned = data.unplanned_visits || [];
+      var s = data.summary || {};
+      $("kTotal").textContent = s.total || 0;
+      $("kVisited").textContent = s.visited || 0;
+      $("kPending").textContent = (s.pending || 0) + (s.upcoming || 0);
+      $("kMissed").textContent = s.not_visited || 0;
+      renderCalendar();
+      renderDayList();
+    }
+
+    function renderCalendar() {
+      $("calMonthTitle").textContent = TH_MONTHS[viewMonth] + " " + (viewYear + 543);
+      var dowEl = $("calDow");
+      if (!dowEl.children.length) {
+        DOW.forEach(function (d) {
+          var s = document.createElement("div");
+          s.className = "cal-dow";
+          s.textContent = d;
+          dowEl.appendChild(s);
+        });
+      }
+      var byDate = {};
+      monthPlans.forEach(function (p) {
+        (byDate[p.plan_date] = byDate[p.plan_date] || []).push(p);
+      });
+      var grid = $("calGrid");
+      grid.innerHTML = "";
+      var firstDow = new Date(viewYear, viewMonth, 1).getDay();
+      var lastDay = new Date(viewYear, viewMonth + 1, 0).getDate();
+      for (var i = 0; i < firstDow; i++) {
+        var blank = document.createElement("div");
+        blank.className = "cal-cell other";
+        grid.appendChild(blank);
+      }
+      for (var d = 1; d <= lastDay; d++) {
+        var iso = viewYear + "-" + pad2(viewMonth + 1) + "-" + pad2(d);
+        var cell = document.createElement("div");
+        cell.className = "cal-cell" + (iso === todayStr ? " today" : "") + (iso === selectedDate ? " selected" : "");
+        var num = document.createElement("div");
+        num.className = "cal-num";
+        num.textContent = String(d);
+        cell.appendChild(num);
+        var dots = document.createElement("div");
+        dots.className = "dots";
+        (byDate[iso] || []).slice(0, 6).forEach(function (p) {
+          var dot = document.createElement("span");
+          dot.className = "dot " + (p.actual_status || "upcoming");
+          dots.appendChild(dot);
+        });
+        cell.appendChild(dots);
+        (function (dt) {
+          cell.addEventListener("click", function () {
+            selectedDate = dt;
+            renderCalendar();
+            renderDayList();
+          });
+        })(iso);
+        grid.appendChild(cell);
+      }
+    }
+
+    function renderDayList() {
+      $("selDateTitle").textContent = "วันที่ " + selectedDate;
+      var list = $("dayList");
+      list.innerHTML = "";
+      var items = monthPlans.filter(function (p) { return p.plan_date === selectedDate; });
+      if (!items.length) {
+        var emp = document.createElement("div");
+        emp.style.cssText = "padding:20px;text-align:center;color:#64748b;font-size:13px";
+        emp.textContent = "ยังไม่มีแผนเดินทางในวันที่เลือก";
+        list.appendChild(emp);
+      } else {
+        items.forEach(function (p) {
+          var box = document.createElement("div");
+          box.className = "plan-item";
+          var top = document.createElement("div");
+          top.className = "plan-top";
+          var left = document.createElement("div");
+          var cust = document.createElement("div");
+          cust.className = "plan-cust";
+          cust.textContent = (p.plan_time ? "[" + p.plan_time + "] " : "") + p.customer_name;
+          var meta = document.createElement("div");
+          meta.className = "plan-meta";
+          meta.textContent = "📍 " + p.province_area + (me && me.canViewAll ? " · 👤 " + (p.full_name || p.username) : "");
+          left.appendChild(cust);
+          left.appendChild(meta);
+
+          var bdg = document.createElement("span");
+          bdg.className = "badge " + (p.actual_status || "upcoming");
+          bdg.textContent = p.actual_label || p.status;
+          top.appendChild(left);
+          top.appendChild(bdg);
+          box.appendChild(top);
+
+          var obj = document.createElement("div");
+          obj.style.cssText = "font-size:13px;margin-top:6px;color:#1e293b";
+          obj.textContent = "🎯 " + p.objective + (p.notes ? " — " + p.notes : "");
+          box.appendChild(obj);
+
+          if (p.checkin) {
+            var ci = document.createElement("div");
+            ci.style.cssText = "font-size:12px;margin-top:6px;color:#065f46;background:#ecfdf5;padding:6px 8px;border-radius:8px";
+            ci.textContent = "✅ เช็คอินจริงเวลา " + p.checkin.time + " น. (" + (p.checkin.province || p.checkin.address || "-") + ")";
+            if (p.checkin.maps_url) {
+              var a = document.createElement("a");
+              a.href = p.checkin.maps_url;
+              a.target = "_blank";
+              a.rel = "noopener";
+              a.textContent = " ดูแผนที่";
+              a.style.cssText = "margin-left:6px;color:#047857;font-weight:700";
+              ci.appendChild(a);
+            }
+            box.appendChild(ci);
+          }
+
+          var acts = document.createElement("div");
+          acts.style.cssText = "display:flex;gap:6px;margin-top:8px;flex-wrap:wrap";
+          var canEdit = (me && me.canViewAll) || (!p.is_locked && me && Number(p.user_id) === Number(me.user.id));
+          if (canEdit && p.status !== "cancelled") {
+            var eb = document.createElement("button");
+            eb.type = "button"; eb.className = "btn small"; eb.textContent = "✏️ แก้ไข";
+            eb.addEventListener("click", function () { openModal(p); });
+            var cb = document.createElement("button");
+            cb.type = "button"; cb.className = "btn small danger"; cb.textContent = "🚫 ยกเลิกแผน";
+            cb.addEventListener("click", async function () {
+              if (!confirm('ยืนยันยกเลิกแผนเข้าพบ "' + p.customer_name + '"?')) return;
+              try {
+                await api("/api/trips/" + encodeURIComponent(p.plan_id) + "/cancel", { method: "POST" });
+                showBanner("✅ ยกเลิกแผนเรียบร้อยแล้ว", true);
+                await loadMonth();
+              } catch (err) { showBanner(err.message, false); }
+            });
+            acts.appendChild(eb);
+            acts.appendChild(cb);
+          } else if (p.is_locked) {
+            var lk = document.createElement("span");
+            lk.style.cssText = "font-size:11px;color:#64748b";
+            lk.textContent = "🔒 ล็อกการแก้ไขแล้ว";
+            acts.appendChild(lk);
+          }
+          box.appendChild(acts);
+          list.appendChild(box);
+        });
+      }
+
+      var unp = monthUnplanned.filter(function (u) { return u.date === selectedDate; });
+      $("unplannedWrap").hidden = !unp.length;
+      $("unplannedList").innerHTML = "";
+      unp.forEach(function (u) {
+        var d = document.createElement("div");
+        d.style.cssText = "font-size:12px;padding:6px 8px;background:#f0fdfa;border:1px solid #99f6e4;border-radius:8px;margin-bottom:6px";
+        d.textContent = "📍 " + u.time + " น. · " + u.customer_name + " (" + (u.province || "-") + ") · " + u.full_name;
+        $("unplannedList").appendChild(d);
+      });
+    }
+
+    function openModal(plan) {
+      $("fPlanId").value = plan ? plan.plan_id : "";
+      $("planDlgTitle").textContent = plan ? "✏️ แก้ไขแผนเดินทาง" : "+ เพิ่มแผนเดินทางใหม่";
+      $("fDate").value = plan ? plan.plan_date : selectedDate;
+      $("fTime").value = plan ? (plan.plan_time || "") : "";
+      $("fCustomer").value = plan ? plan.customer_name : "";
+      $("fProvince").value = plan ? plan.province_area : "";
+      $("fObjective").value = plan ? plan.objective : "";
+      $("fNotes").value = plan ? (plan.notes || "") : "";
+      var dlg = $("planDialog");
+      if (typeof dlg.showModal === "function") dlg.showModal();
+      else dlg.setAttribute("open", "open");
+    }
+    function closeModal() {
+      var dlg = $("planDialog");
+      if (typeof dlg.close === "function") dlg.close();
+      else dlg.removeAttribute("open");
+    }
+
+    $("addPlanBtn").addEventListener("click", function () { openModal(null); });
+    $("planDlgClose").addEventListener("click", closeModal);
+    $("planDlgCancel").addEventListener("click", closeModal);
+    $("planForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var pid = $("fPlanId").value.trim();
+      var payload = {
+        plan_date: $("fDate").value,
+        plan_time: $("fTime").value,
+        customer_name: $("fCustomer").value.trim(),
+        province_area: $("fProvince").value.trim(),
+        objective: $("fObjective").value.trim(),
+        notes: $("fNotes").value.trim(),
+      };
+      $("planSaveBtn").disabled = true;
+      try {
+        if (pid) {
+          await api("/api/trips/" + encodeURIComponent(pid), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          showBanner("✅ บันทึกการแก้ไขแผนเรียบร้อยแล้ว", true);
+        } else {
+          await api("/api/trips", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          showBanner("✅ เพิ่มแผนเดินทางเรียบร้อยแล้ว", true);
+        }
+        selectedDate = payload.plan_date;
+        closeModal();
+        await loadMonth();
+      } catch (err) {
+        showBanner(err.message, false);
+      } finally {
+        $("planSaveBtn").disabled = false;
+      }
+    });
+
+    $("prevMonthBtn").addEventListener("click", function () {
+      viewMonth--; if (viewMonth < 0) { viewMonth = 11; viewYear--; } loadMonth();
+    });
+    $("nextMonthBtn").addEventListener("click", function () {
+      viewMonth++; if (viewMonth > 11) { viewMonth = 0; viewYear++; } loadMonth();
+    });
+    $("todayBtn").addEventListener("click", function () {
+      var parts = todayStr.split("-");
+      viewYear = Number(parts[0]); viewMonth = Number(parts[1]) - 1; selectedDate = todayStr;
+      loadMonth();
+    });
+    $("staffFilter").addEventListener("change", loadMonth);
+    $("expCsvBtn").addEventListener("click", function () {
+      var b = monthBounds();
+      var uid = $("staffFilter").value ? "&user_id=" + encodeURIComponent($("staffFilter").value) : "";
+      window.location.href = "/api/admin/export/trips?format=csv&date_from=" + b.first + "&date_to=" + b.last + uid;
+    });
+    $("expXlsxBtn").addEventListener("click", function () {
+      var b = monthBounds();
+      var uid = $("staffFilter").value ? "&user_id=" + encodeURIComponent($("staffFilter").value) : "";
+      window.location.href = "/api/admin/export/trips?format=xlsx&date_from=" + b.first + "&date_to=" + b.last + uid;
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        var r = await fetch("/api/admin/login", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "stockbot-admin" },
+          body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }),
+        });
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.detail || "เข้าสู่ระบบไม่สำเร็จ");
+        await initApp();
+      } catch (err) {
+        $("loginErr").textContent = err.message;
+        $("loginErr").hidden = false;
+      }
+    });
+
+    async function initApp() {
+      if (LIFF_ID && window.liff && !liffToken) {
+        try {
+          await liff.init({ liffId: LIFF_ID });
+          if (liff.isLoggedIn()) liffToken = liff.getIDToken();
+        } catch (_) {}
+      }
+      try {
+        me = await api("/api/trips/me");
+      } catch (err) {
+        $("loginView").hidden = false;
+        $("dashView").hidden = true;
+        return;
+      }
+      $("loginView").hidden = true;
+      $("dashView").hidden = false;
+      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("addPlanBtn").hidden = !me.canOwn;
+      todayStr = me.today || todayStr;
+      selectedDate = todayStr;
+      var parts = todayStr.split("-");
+      viewYear = Number(parts[0]); viewMonth = Number(parts[1]) - 1;
+
+      if (me.canViewAll) {
+        $("managerBar").hidden = false;
+        var sel = $("staffFilter");
+        sel.innerHTML = '<option value="">พนักงานทุกคน</option>';
+        (me.staff || []).forEach(function (u) {
+          var o = document.createElement("option");
+          o.value = String(u.id);
+          o.textContent = u.full_name + " (" + u.role + ")";
+          sel.appendChild(o);
+        });
+      }
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await loadMonth();
+    }
+
+    initApp();
+  })();
+  </script>
+</body>
+</html>

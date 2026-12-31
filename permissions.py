@@ -68,6 +68,7 @@ FEATURES: list[dict[str, Any]] = [
     _f("products.delete", "ลบสินค้า / ปลดรหัส SKU", "สินค้า", (A,), legacy="delete"),
     _f("products.spec", "แชร์สเปกสินค้าให้ลูกค้า", "สินค้า", ALL),
     _f("products.import", "นำเข้าสินค้า CSV/Excel", "สินค้า", (A,)),
+    _f("products.categories", "แก้ไข / ลบหมวดหมู่สินค้า", "สินค้า", (A,)),
     _f("reports.movement", "รายงานเข้า-ออก", "รายงาน", (A, W, S)),
     _f("reports.category", "รายงานสินค้าตามหมวดหมู่", "รายงาน", ALL),
     _f("cost.view", "ดูต้นทุน / กำไร", "รายงาน", (A,), legacy="cost"),
@@ -97,7 +98,12 @@ FEATURES: list[dict[str, Any]] = [
     _f("admin.logo", "เปลี่ยนโลโก้ใบเสนอราคา", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("admin.warehouses", "จัดการคลังสินค้า", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
     _f("admin.audit", "บันทึกการใช้งาน / สำรองข้อมูล", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
+    _f("trips.own", "แผนเดินทางของฉัน (ปฏิทิน)", "แผนเดินทาง/โปรโมชั่น", (A, S), hint="วางแผนเข้าพบลูกค้าและเช็กเทียบการเช็คอิน GPS"),
+    _f("trips.view_all", "ดูแผนเดินทางเซลล์ทั้งหมด / ส่งออก", "แผนเดินทาง/โปรโมชั่น", (A,)),
+    _f("promo.view", "ดูสินค้าโปรโมชั่น", "แผนเดินทาง/โปรโมชั่น", ALL),
+    _f("promo.manage", "สร้าง / แก้ไข / จบโปรโมชั่นและส่งแจ้งเตือน", "แผนเดินทาง/โปรโมชั่น", (A,)),
     _f("attendance.view_all", "ดูรายงานลงเวลาพนักงานทั้งหมด", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
+    _f("admin.sales_push", "ตั้งค่าแจ้งเตือนกระตุ้นยอดขายรายวัน", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
 ]
 FEATURE_BY_KEY = {f["key"]: f for f in FEATURES}
 LEGACY_FEATURES = {f["legacy"]: f["key"] for f in FEATURES if f["legacy"]}

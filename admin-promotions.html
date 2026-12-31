@@ -1,0 +1,389 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>🔥 สินค้าโปรโมชั่น · บจก. เฮ้าส์ เซรามิก</title>
+  <script src="https://static.line-scdn.net/liff/edge/2/sdk.js"></script>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --red:#dc2626; --green:#059669; }
+    * { box-sizing: border-box; }
+    body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#991b1b,#dc2626); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1100px; margin:0 auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1100px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#fef2f2; color:var(--red); }
+    .page { max-width:1100px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px; }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:8px 12px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--red); color:#fff; border-color:var(--red); }
+    .btn.warn { background:#f59e0b; color:#fff; border-color:#f59e0b; }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fill,minmax(310px,1fr)); gap:14px; }
+    .promo-card { background:#fff; border:1px solid var(--border); border-radius:14px; overflow:hidden; display:flex; flex-direction:column; }
+    .promo-hero { width:100%; height:160px; object-fit:cover; background:#f1f5f9; }
+    .promo-body { padding:14px; flex:1; display:flex; flex-direction:column; gap:8px; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; width:fit-content; }
+    .badge.hot { background:#fee2e2; color:#991b1b; }
+    .badge.new { background:#dcfce7; color:#166534; }
+    .badge.end { background:#f1f5f9; color:#64748b; }
+    .prod-row { display:flex; align-items:center; gap:8px; padding:6px; border:1px solid #f1f5f9; border-radius:8px; background:#fafafa; }
+    .prod-thumb { width:40px; height:40px; border-radius:6px; object-fit:cover; background:#e2e8f0; flex-shrink:0; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+    input, textarea { width:100%; padding:8px 10px; border:1px solid #cbd5e1; border-radius:8px; font-size:14px; font-family:inherit; }
+    label { display:block; font-size:13px; font-weight:600; margin:8px 0 4px; }
+    dialog { border:none; border-radius:14px; padding:0; max-width:600px; width:95%; box-shadow:0 20px 40px rgba(15,23,42,.25); }
+    dialog::backdrop { background:rgba(15,23,42,.45); }
+    .picker-list { max-height:190px; overflow-y:auto; border:1px solid #cbd5e1; border-radius:8px; padding:6px; margin-top:6px; }
+    .picker-item { display:flex; align-items:center; gap:8px; padding:5px 6px; border-radius:6px; cursor:pointer; font-size:13px; }
+    .picker-item:hover { background:#f8fafc; }
+    .login-box { max-width:380px; margin:48px auto; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box card" hidden>
+    <h2 style="margin:0 0 6px">🔥 สินค้าโปรโมชั่น</h2>
+    <p style="margin:0 0 12px;color:var(--muted);font-size:13px">เข้าสู่ระบบเพื่อดูหรือจัดการสินค้าโปรโมชั่น</p>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label>ชื่อผู้ใช้</label><input id="lUser" required />
+      <label>รหัสผ่าน</label><input id="lPass" type="password" required />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:12px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🔥 สินค้าโปรโมชั่น</h1>
+        <span id="whoAmI" style="font-size:13px;opacity:.9"></span>
+        <button id="addPromoBtn" type="button" class="btn small" hidden style="color:#991b1b">+ สร้างโปรโมชั่นใหม่</button>
+      </div>
+    </header>
+    <nav class="adminnav"><div class="adminnav-inner"></div></nav>
+
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+      <div id="quotaNote" class="card" hidden style="background:#fffbeb;border-color:#fde68a;font-size:13px;color:#92400e"></div>
+      <div id="promoGrid" class="grid"></div>
+      <div id="emptyState" class="card" hidden style="text-align:center;color:var(--muted);padding:30px">ยังไม่มีโปรโมชั่นในขณะนี้</div>
+    </main>
+  </section>
+
+  <dialog id="promoDialog">
+    <form id="promoForm" style="padding:18px">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:8px">
+        <h3 id="promoDlgTitle" style="margin:0;font-size:17px">🔥 สร้างโปรโมชั่นใหม่</h3>
+        <button id="promoDlgClose" type="button" class="btn small">✕</button>
+      </div>
+      <input type="hidden" id="pId" />
+      <label>ชื่อโปรโมชั่น *</label>
+      <input id="pTitle" required maxlength="160" placeholder="เช่น โปรแรงส่งท้ายเดือน กระเบื้องแกรนิตโต้" />
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label>ราคาโปรโมชั่น (บาท)</label><input id="pPrice" type="number" step="0.01" min="0" placeholder="เช่น 199" /></div>
+        <div><label>หรือ ส่วนลด (%)</label><input id="pDiscount" type="number" step="0.1" min="0.1" max="100" placeholder="เช่น 15" /></div>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
+        <div><label>วันเริ่มโปรโมชั่น *</label><input id="pStart" type="date" required /></div>
+        <div><label>วันสิ้นสุดโปรโมชั่น *</label><input id="pEnd" type="date" required /></div>
+      </div>
+      <label>เลือกสินค้าที่ร่วมรายการ *</label>
+      <input id="pSearch" type="search" placeholder="พิมพ์ค้นหา SKU หรือชื่อสินค้า..." />
+      <div id="pickerList" class="picker-list"></div>
+      <label>เงื่อนไข / หมายเหตุ</label>
+      <textarea id="pCond" rows="2" maxlength="500" placeholder="เช่น สั่งขั้นต่ำ 10 กล่อง / จนกว่าของจะหมด"></textarea>
+      <label>ลิงก์รูปโปรโมชั่นเพิ่มเติม (ไม่บังคับ — ถ้าเว้นว่างจะใช้รูปสินค้า)</label>
+      <input id="pImg" type="url" maxlength="500" placeholder="https://..." />
+      <div style="display:flex;gap:8px;justify-content:flex-end;margin-top:14px">
+        <button id="promoDlgCancel" type="button" class="btn">ยกเลิก</button>
+        <button id="promoSaveBtn" type="submit" class="btn primary">💾 บันทึกโปรโมชั่น</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="pushConfirmDialog">
+    <div style="padding:18px">
+      <h3 style="margin:0 0 8px;color:#991b1b">📣 ยืนยันส่งแจ้งเตือนโปรโมชั่นผ่าน LINE</h3>
+      <p id="pushConfirmText" style="font-size:14px;line-height:1.5;margin:0 0 10px"></p>
+      <div style="background:#fffbeb;border:1px solid #fcd34d;border-radius:10px;padding:10px;font-size:12px;color:#92400e;margin-bottom:14px">
+        ⚠️ <b>คำเตือนโควต้า LINE OA แพ็กเกจฟรี:</b> ส่ง Push Message ได้สูงสุด <b>300 ข้อความ/เดือน</b>
+        (หมายเหตุ: โปรโมชั่นที่เปิดใช้งานอยู่จะถูกแนบไปในข้อความกระตุ้นยอดขายเวลา 09:24 น. โดยไม่เสียโควต้าเพิ่มอยู่แล้ว)
+      </div>
+      <div style="display:flex;gap:8px;justify-content:flex-end">
+        <button id="pushCancelBtn" type="button" class="btn">ยกเลิก</button>
+        <button id="pushGoBtn" type="button" class="btn primary">📣 ยืนยันส่งตอนนี้</button>
+      </div>
+    </div>
+  </dialog>
+
+  <script src="/admin/nav.js"></script>
+  <script>
+  (function () {
+    var LIFF_ID = "__LIFF_ID__";
+    var liffToken = null;
+    var state = { canManage: false, promos: [], products: [], selectedIds: {}, promoRecipients: 0, usage: null };
+    var pushTargetId = null;
+    function $(id) { return document.getElementById(id); }
+    function showBanner(msg, ok) {
+      var b = $("msgBanner");
+      if (!msg) { b.hidden = true; return; }
+      b.hidden = false; b.className = "banner" + (ok ? " ok" : ""); b.textContent = msg;
+    }
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      if (liffToken) headers["Authorization"] = "Bearer " + liffToken;
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) throw new Error(d.detail || "เกิดข้อผิดพลาด");
+      return d;
+    }
+
+    function renderPromos() {
+      var grid = $("promoGrid");
+      grid.innerHTML = "";
+      $("emptyState").hidden = state.promos.length > 0;
+      state.promos.forEach(function (pr) {
+        var card = document.createElement("div");
+        card.className = "promo-card";
+        if (pr.cover_image) {
+          var img = document.createElement("img");
+          img.className = "promo-hero"; img.src = pr.cover_image; img.alt = pr.title;
+          card.appendChild(img);
+        }
+        var body = document.createElement("div");
+        body.className = "promo-body";
+        var bdg = document.createElement("span");
+        bdg.className = "badge " + (pr.is_ending_soon ? "hot" : (pr.is_active_today ? "new" : "end"));
+        bdg.textContent = pr.state_label || pr.status;
+        body.appendChild(bdg);
+
+        var h3 = document.createElement("div");
+        h3.style.cssText = "font-weight:800;font-size:16px";
+        h3.textContent = pr.title;
+        body.appendChild(h3);
+
+        var price = document.createElement("div");
+        price.style.cssText = "font-weight:800;color:#dc2626;font-size:15px";
+        var parts = [];
+        if (pr.promo_price !== null && pr.promo_price !== undefined) parts.push("ราคาโปร " + Number(pr.promo_price).toLocaleString() + " บาท");
+        if (pr.discount_pct !== null && pr.discount_pct !== undefined) parts.push("ลด " + pr.discount_pct + "%");
+        price.textContent = parts.join(" · ");
+        body.appendChild(price);
+
+        var dt = document.createElement("div");
+        dt.style.cssText = "font-size:12px;color:#64748b";
+        dt.textContent = "📅 " + pr.start_date + " ถึง " + pr.end_date;
+        body.appendChild(dt);
+
+        (pr.products || []).forEach(function (p) {
+          var row = document.createElement("div");
+          row.className = "prod-row";
+          if (p.thumbnail_url) {
+            var th = document.createElement("img");
+            th.className = "prod-thumb"; th.src = p.thumbnail_url; th.alt = p.name;
+            row.appendChild(th);
+          }
+          var info = document.createElement("div");
+          info.style.cssText = "font-size:12px;flex:1";
+          var stk = (p.available_qty !== null && p.available_qty !== undefined) ? (" · คงเหลือ " + Number(p.available_qty).toLocaleString() + " " + (p.unit || "")) : "";
+          info.innerHTML = "<b>" + p.name + "</b><div style='color:#64748b'>" + p.sku + " · ปกติ " + Number(p.sale_price || 0).toLocaleString() + " → <b style='color:#dc2626'>" + Number(p.final_price || 0).toLocaleString() + " บ.</b>" + stk + "</div>";
+          row.appendChild(info);
+          body.appendChild(row);
+        });
+
+        if (pr.conditions) {
+          var cond = document.createElement("div");
+          cond.style.cssText = "font-size:12px;color:#475569;background:#f8fafc;padding:6px 8px;border-radius:8px";
+          cond.textContent = "เงื่อนไข: " + pr.conditions;
+          body.appendChild(cond);
+        }
+
+        if (state.canManage) {
+          var acts = document.createElement("div");
+          acts.style.cssText = "display:flex;gap:6px;flex-wrap:wrap;margin-top:auto;padding-top:6px";
+          var eb = document.createElement("button");
+          eb.type = "button"; eb.className = "btn small"; eb.textContent = "✏️ แก้ไข";
+          eb.addEventListener("click", function () { openPromoModal(pr); });
+          acts.appendChild(eb);
+          if (pr.status === "active") {
+            var endB = document.createElement("button");
+            endB.type = "button"; endB.className = "btn small"; endB.textContent = "⏹ จบโปร";
+            endB.addEventListener("click", async function () {
+              if (!confirm('ยืนยันจบโปรโมชั่น "' + pr.title + '"?')) return;
+              try {
+                await api("/api/promotions/" + encodeURIComponent(pr.promo_id) + "/end", { method: "POST" });
+                showBanner("✅ จบโปรโมชั่นเรียบร้อยแล้ว", true);
+                await loadAll();
+              } catch (err) { showBanner(err.message, false); }
+            });
+            var pushB = document.createElement("button");
+            pushB.type = "button"; pushB.className = "btn small warn"; pushB.textContent = "📣 ส่งแจ้งโปรนี้ถึงทุกคนตอนนี้";
+            pushB.addEventListener("click", function () {
+              pushTargetId = pr.promo_id;
+              var u = state.usage || { used: 0, free_limit: 300 };
+              $("pushConfirmText").textContent = 'ต้องการส่งแจ้งเตือนโปรโมชั่น "' + pr.title + '" ผ่าน LINE ถึงพนักงานที่มีสิทธิ์ทั้งหมด ' + state.promoRecipients + ' คนตอนนี้หรือไม่? (ใช้โควต้า ' + state.promoRecipients + ' ข้อความ · เดือนนี้ใช้ไปแล้ว ' + u.used + ' / ' + u.free_limit + ' ข้อความ)';
+              var d = $("pushConfirmDialog");
+              if (typeof d.showModal === "function") d.showModal(); else d.setAttribute("open", "open");
+            });
+            acts.appendChild(endB);
+            acts.appendChild(pushB);
+          }
+          body.appendChild(acts);
+        }
+        card.appendChild(body);
+        grid.appendChild(card);
+      });
+    }
+
+    function renderPicker() {
+      var q = ($("pSearch").value || "").trim().toLowerCase();
+      var box = $("pickerList");
+      box.innerHTML = "";
+      state.products.filter(function (p) {
+        if (!q) return true;
+        return (p.sku + " " + p.name + " " + p.category_name).toLowerCase().indexOf(q) >= 0;
+      }).slice(0, 60).forEach(function (p) {
+        var row = document.createElement("label");
+        row.className = "picker-item";
+        var cb = document.createElement("input");
+        cb.type = "checkbox"; cb.style.width = "auto"; cb.checked = !!state.selectedIds[p.id];
+        cb.addEventListener("change", function () {
+          if (cb.checked) state.selectedIds[p.id] = true; else delete state.selectedIds[p.id];
+        });
+        row.appendChild(cb);
+        if (p.thumbnail_url) {
+          var th = document.createElement("img");
+          th.className = "prod-thumb"; th.style.width = "30px"; th.style.height = "30px"; th.src = p.thumbnail_url;
+          row.appendChild(th);
+        }
+        var sp = document.createElement("span");
+        sp.textContent = p.sku + " · " + p.name + " (" + Number(p.sale_price || 0).toLocaleString() + " บ.)";
+        row.appendChild(sp);
+        box.appendChild(row);
+      });
+    }
+
+    async function openPromoModal(pr) {
+      if (!state.products.length) {
+        var pd = await api("/api/promotions/products");
+        state.products = pd.products || [];
+      }
+      state.selectedIds = {};
+      var today = new Date().toISOString().slice(0, 10);
+      $("pId").value = pr ? pr.promo_id : "";
+      $("promoDlgTitle").textContent = pr ? "✏️ แก้ไขโปรโมชั่น" : "🔥 สร้างโปรโมชั่นใหม่";
+      $("pTitle").value = pr ? pr.title : "";
+      $("pPrice").value = pr && pr.promo_price !== null && pr.promo_price !== undefined ? pr.promo_price : "";
+      $("pDiscount").value = pr && pr.discount_pct !== null && pr.discount_pct !== undefined ? pr.discount_pct : "";
+      $("pStart").value = pr ? pr.start_date : today;
+      $("pEnd").value = pr ? pr.end_date : today;
+      $("pCond").value = pr ? (pr.conditions || "") : "";
+      $("pImg").value = pr ? (pr.image_url || "") : "";
+      if (pr && pr.product_ids) pr.product_ids.forEach(function (id) { state.selectedIds[id] = true; });
+      $("pSearch").value = "";
+      renderPicker();
+      var dlg = $("promoDialog");
+      if (typeof dlg.showModal === "function") dlg.showModal(); else dlg.setAttribute("open", "open");
+    }
+
+    $("pSearch").addEventListener("input", renderPicker);
+    $("addPromoBtn").addEventListener("click", function () { openPromoModal(null); });
+    $("promoDlgClose").addEventListener("click", function () { $("promoDialog").close(); });
+    $("promoDlgCancel").addEventListener("click", function () { $("promoDialog").close(); });
+    $("pushCancelBtn").addEventListener("click", function () { $("pushConfirmDialog").close(); });
+    $("pushGoBtn").addEventListener("click", async function () {
+      if (!pushTargetId) return;
+      $("pushGoBtn").disabled = true;
+      try {
+        var res = await api("/api/promotions/" + encodeURIComponent(pushTargetId) + "/push", { method: "POST" });
+        $("pushConfirmDialog").close();
+        showBanner("📣 ส่งแจ้งเตือนโปรโมชั่นแล้ว " + res.sent + "/" + res.total_recipients + " คน (โควต้าเดือนนี้ " + res.usage.used + "/" + res.usage.free_limit + ")", true);
+        await loadAll();
+      } catch (err) {
+        showBanner(err.message, false);
+      } finally {
+        $("pushGoBtn").disabled = false;
+      }
+    });
+
+    $("promoForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var pids = Object.keys(state.selectedIds).map(Number);
+      if (!pids.length) { showBanner("กรุณาเลือกสินค้าอย่างน้อย 1 รายการ", false); return; }
+      var payload = {
+        title: $("pTitle").value.trim(),
+        product_ids: pids,
+        promo_price: $("pPrice").value !== "" ? Number($("pPrice").value) : null,
+        discount_pct: $("pDiscount").value !== "" ? Number($("pDiscount").value) : null,
+        start_date: $("pStart").value,
+        end_date: $("pEnd").value,
+        conditions: $("pCond").value.trim(),
+        image_url: $("pImg").value.trim(),
+      };
+      var id = $("pId").value.trim();
+      $("promoSaveBtn").disabled = true;
+      try {
+        if (id) {
+          await api("/api/promotions/" + encodeURIComponent(id), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          showBanner("✅ บันทึกการแก้ไขโปรโมชั่นแล้ว", true);
+        } else {
+          await api("/api/promotions", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+          showBanner("✅ สร้างโปรโมชั่นใหม่แล้ว (ระบบจะแนบเข้าข้อความ 09:24 น. อัตโนมัติ)", true);
+        }
+        $("promoDialog").close();
+        await loadAll();
+      } catch (err) {
+        showBanner(err.message, false);
+      } finally {
+        $("promoSaveBtn").disabled = false;
+      }
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        var r = await fetch("/api/admin/login", {
+          method: "POST", credentials: "same-origin",
+          headers: { "Content-Type": "application/json", "X-Requested-With": "stockbot-admin" },
+          body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }),
+        });
+        var d = await r.json();
+        if (!r.ok) throw new Error(d.detail || "เข้าสู่ระบบไม่สำเร็จ");
+        await loadAll();
+      } catch (err) { $("loginErr").textContent = err.message; $("loginErr").hidden = false; }
+    });
+
+    async function loadAll() {
+      if (LIFF_ID && window.liff && !liffToken) {
+        try { await liff.init({ liffId: LIFF_ID }); if (liff.isLoggedIn()) liffToken = liff.getIDToken(); } catch (_) {}
+      }
+      try {
+        var d = await api("/api/promotions");
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = d.user.fullName;
+        state.canManage = !!d.canManage;
+        state.promos = d.promotions || [];
+        state.promoRecipients = d.promoRecipients || 0;
+        state.usage = d.usage || null;
+        $("addPromoBtn").hidden = !state.canManage;
+        if (state.canManage && state.usage) {
+          $("quotaNote").hidden = false;
+          $("quotaNote").textContent = "💡 โปรโมชั่นที่กำลังจัดอยู่จะถูกแนบไปในข้อความกระตุ้นยอดขายเวลา 09:24 น. โดยอัตโนมัติ (ไม่เสียโควต้าเพิ่ม) · โควต้า LINE Push เดือนนี้ใช้ไป " + state.usage.used + " / " + state.usage.free_limit + " ข้อความ";
+        }
+        if (window.refreshAdminNav) window.refreshAdminNav();
+        renderPromos();
+      } catch (err) {
+        $("loginView").hidden = false; $("dashView").hidden = true;
+      }
+    }
+    loadAll();
+  })();
+  </script>
+</body>
+</html>

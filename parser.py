@@ -164,6 +164,9 @@ def parse_message(text: str | None) -> Command:
     _u39 = _parse_uo39_attendance(cleaned, low)
     if _u39 is not None:
         return _u39
+    _u46 = _parse_uo46_sales_suite(cleaned, low)
+    if _u46 is not None:
+        return _u46
 
     # UO-22: PO / incoming stock commands (checked before search).
     _u22 = _parse_uo22(cleaned, low)
@@ -1161,4 +1164,44 @@ def _parse_uo39_attendance(cleaned: str, low: str) -> Command | None:
             return Command("attendance_report", query="")
         if low.startswith(pref + " "):
             return Command("attendance_report", query=cleaned[len(pref):].strip()[:120])
+    return None
+
+
+# ================================================================== UO-42/43/44/Promo: Categories, Trip Plans, Promotions & Daily Sales Push
+_TRIP_MENU_EXACT = {
+    "แผนเดินทาง", "🗓️ แผนเดินทาง", "🗓 แผนเดินทาง", "แผนการเดินทาง",
+    "ปฏิทินเซลล์", "ปฏิทินเดินทาง", "แผนงานเซลล์", "trip plan", "trips",
+}
+_TRIP_TODAY_EXACT = {"แผนวันนี้", "แผนเดินทางวันนี้", "ตารางวันนี้"}
+_TRIP_TOMORROW_EXACT = {"แผนพรุ่งนี้", "แผนเดินทางพรุ่งนี้", "ตารางพรุ่งนี้"}
+_PROMO_EXACT = {
+    "โปรโมชั่น", "โปรโมชัน", "🔥 โปรโมชั่น", "🔥 สินค้าโปรโมชั่น",
+    "สินค้าโปรโมชั่น", "ดูโปรโมชั่น", "โปร", "promo", "promotions",
+}
+_SALES_PUSH_EXACT = {
+    "ตั้งค่าแจ้งเตือนยอดขาย", "แจ้งเตือนยอดขาย", "ตั้งแจ้งเตือนยอดขาย",
+    "กระตุ้นยอดขาย", "แจ้งเตือนกระตุ้นยอดขาย",
+}
+_CAT_LIST_EXACT = {"จัดการหมวดหมู่", "หมวดหมู่สินค้า", "ดูหมวดหมู่"}
+
+
+def _parse_uo46_sales_suite(cleaned: str, low: str) -> Command | None:
+    if cleaned in _TRIP_MENU_EXACT or low in _TRIP_MENU_EXACT:
+        return Command("trip_plan_menu", query="")
+    if cleaned in _TRIP_TODAY_EXACT or low in _TRIP_TODAY_EXACT:
+        return Command("trip_plan_day", query="today")
+    if cleaned in _TRIP_TOMORROW_EXACT or low in _TRIP_TOMORROW_EXACT:
+        return Command("trip_plan_day", query="tomorrow")
+    if cleaned in _PROMO_EXACT or low in _PROMO_EXACT:
+        return Command("promotions_list", query="")
+    if cleaned in _SALES_PUSH_EXACT or low in _SALES_PUSH_EXACT:
+        return Command("sales_push_settings", query="")
+    if cleaned in _CAT_LIST_EXACT or low in _CAT_LIST_EXACT:
+        return Command("category_list", query="")
+    for pref in ("แก้หมวด ", "แก้ไขหมวด ", "แก้หมวดหมู่ ", "เปลี่ยนชื่อหมวด "):
+        if cleaned.startswith(pref):
+            return Command("category_rename", query=cleaned[len(pref):].strip()[:240])
+    for pref in ("ลบหมวด ", "ลบหมวดหมู่ "):
+        if cleaned.startswith(pref):
+            return Command("category_delete", query=cleaned[len(pref):].strip()[:240])
     return None

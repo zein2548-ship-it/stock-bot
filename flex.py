@@ -1909,6 +1909,10 @@ GUIDE_SECTIONS: list[dict[str, Any]] = [
         (("promptpay.use",), "📱 สร้าง QR รับเงินพร้อมเพย์: กดปุ่มใน เมนู หรือพิมพ์  พร้อมเพย์ <ยอด> [หมายเหตุ]"),
         (("attendance.checkin",), "🕘 ลงเวลา / เช็คอิน GPS: พิมพ์  ลงเวลา / เช็คอิน / เช็คเอาท์ / ประวัติลงเวลา"),
         (("attendance.view_all",), "📍 รายงานลงเวลาพนักงาน: พิมพ์  รายงานลงเวลา  (หรือ /admin/attendance)"),
+        (("trips.own",), "🗓️ แผนเดินทาง / ปฏิทินเซลล์: พิมพ์  แผนเดินทาง / แผนวันนี้ / แผนพรุ่งนี้"),
+        (("promo.view",), "🔥 สินค้าโปรโมชั่น: พิมพ์  โปรโมชั่น"),
+        (("products.categories",), "🗂️ แก้ไข/ลบหมวดหมู่สินค้า: พิมพ์  จัดการหมวดหมู่  หรือเปิด /admin/products"),
+        (("admin.sales_push",), "🔔 ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย: พิมพ์  ตั้งค่าแจ้งเตือนยอดขาย  (หรือ /admin/sales-push)"),
         (("admin.approvals",), "✅ ศูนย์อนุมัติ (อนุมัติรายการรออนุมัติ): พิมพ์  รออนุมัติ"),
         (("admin.logo",), "🖼️ เปลี่ยนโลโก้ใบเสนอราคา: พิมพ์  เปลี่ยนโลโก้  แล้วส่งรูป"),
         (("admin.promptpay",), "⚙️ ตั้งบัญชีพร้อมเพย์: พิมพ์  ตั้งพร้อมเพย์ <เบอร์/เลข13หลัก> | <ชื่อบัญชี>"),
@@ -3976,3 +3980,276 @@ def attendance_report_card(
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
     }
     return _flex(title, bubble)
+
+
+# ================================================================== UO-43 / UO-44 / Promotions Flex Cards
+def _fmt_baht_short(val: float | int | None) -> str:
+    n = float(val or 0)
+    if abs(n - round(n)) < 0.005:
+        return f"{int(round(n)):,}"
+    return f"{n:,.2f}"
+
+
+def trip_plan_day_card(
+    title: str,
+    date_label: str,
+    plans: list[dict[str, Any]],
+    *,
+    trips_url: str | None = None,
+    checkin_url: str | None = None,
+) -> dict[str, Any]:
+    """Compact LINE Flex card showing a salesperson's trip plans for a day."""
+    body: list[dict[str, Any]] = [
+        _txt(f"🗓️ {title}", size="md", weight="bold", color="#1D4ED8"),
+        _txt(f"วันที่ {date_label} · รวม {len(plans)} แผน", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "sm"},
+    ]
+    if plans:
+        status_icon = {
+            "visited": "✅",
+            "pending": "⏳",
+            "upcoming": "📅",
+            "not_visited": "❌",
+            "cancelled": "🚫",
+        }
+        for p in plans[:8]:
+            ic = status_icon.get(str(p.get("actual_status") or ""), "📅")
+            tm = f"[{p['plan_time']}] " if p.get("plan_time") else ""
+            cust = str(p.get("customer_name") or "-")[:55]
+            prov = str(p.get("province_area") or "")[:30]
+            obj = str(p.get("objective") or "")[:60]
+            body.append(_txt(
+                f"{ic} {tm}{cust}" + (f" ({prov})" if prov else ""),
+                size="sm", weight="bold", color="#111827", margin="sm", wrap=True,
+            ))
+            body.append(_txt(
+                f"   เป้าหมาย: {obj} · {p.get('actual_label') or ''}",
+                size="xs", color="#4B5563", margin="none", wrap=True,
+            ))
+        if len(plans) > 8:
+            body.append(_txt(f"... และอีก {len(plans) - 8} รายการ (เปิดดูบนปฏิทิน)", size="xxs", color=MUTED, margin="sm"))
+    else:
+        body.append(_txt("ยังไม่มีแผนเดินทางในวันนี้ กดปุ่มด้านล่างเพื่อเปิดปฏิทินและเพิ่มแผนได้เลย", size="sm", color=MUTED, margin="md", wrap=True))
+
+    footer: list[dict[str, Any]] = []
+    if trips_url and trips_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🗓️ เปิดปฏิทินแผนเดินทาง", trips_url, style="primary", color="#1D4ED8"))
+    if checkin_url and checkin_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("📍 เช็คอินเข้าพบลูกค้า", checkin_url, style="secondary"))
+    footer.append(_att_msg_btn("📅 แผนพรุ่งนี้", "แผนพรุ่งนี้", style="secondary"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"{title} ({date_label})", bubble)
+
+
+def _promo_price_line(promo: dict[str, Any]) -> str:
+    parts: list[str] = []
+    if promo.get("promo_price") is not None:
+        parts.append(f"ราคาโปร {_fmt_baht_short(promo['promo_price'])} บ.")
+    if promo.get("discount_pct") is not None:
+        pct = float(promo["discount_pct"])
+        pct_s = f"{int(pct)}" if abs(pct - round(pct)) < 0.01 else f"{pct:.1f}"
+        parts.append(f"ลด {pct_s}%")
+    return " · ".join(parts) or "ราคาพิเศษ"
+
+
+def promotions_carousel_card(
+    promos: list[dict[str, Any]],
+    *,
+    promos_url: str | None = None,
+) -> dict[str, Any]:
+    """LINE Flex carousel of active promotions (capped to 6 bubbles, guaranteed < 30KB)."""
+    if not promos:
+        footer = []
+        if promos_url and promos_url.lower().startswith("https://"):
+            footer.append(_att_uri_btn("🌐 เปิดหน้าโปรโมชั่นบนเว็บ", promos_url, style="primary", color="#DC2626"))
+        bubble: dict[str, Any] = {
+            "type": "bubble",
+            "body": {
+                "type": "box", "layout": "vertical", "contents": [
+                    _txt("🔥 สินค้าโปรโมชั่น", size="md", weight="bold", color="#DC2626"),
+                    _txt("ยังไม่มีโปรโมชั่นที่กำลังจัดอยู่ในขณะนี้", size="sm", color=MUTED, margin="md", wrap=True),
+                ],
+            },
+        }
+        if footer:
+            bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+        return _flex("สินค้าโปรโมชั่น", bubble)
+
+    bubbles: list[dict[str, Any]] = []
+    for pr in promos[:6]:
+        body: list[dict[str, Any]] = [
+            _txt(str(pr.get("state_label") or "🔥 โปรโมชั่น"), size="xxs", weight="bold",
+                 color="#DC2626" if pr.get("is_ending_soon") else "#059669"),
+            _txt(str(pr.get("title") or "โปรโมชั่น")[:60], size="md", weight="bold", color="#111827", margin="xs", wrap=True),
+            _txt(_promo_price_line(pr), size="sm", weight="bold", color="#DC2626", margin="xs", wrap=True),
+            _txt(f"📅 {pr.get('start_date')} ถึง {pr.get('end_date')}", size="xs", color=MUTED, margin="xs"),
+            {"type": "separator", "margin": "sm"},
+        ]
+        for prod in (pr.get("products") or [])[:4]:
+            stk = ""
+            if prod.get("available_qty") is not None:
+                stk = f" · คงเหลือ {int(prod['available_qty']):,} {prod.get('unit') or ''}".strip()
+            body.append(_txt(
+                f"• {str(prod.get('name') or prod.get('sku'))[:40]} "
+                f"({_fmt_baht_short(prod.get('final_price'))} บ.{stk})",
+                size="xs", color="#374151", margin="xs", wrap=True,
+            ))
+        if len(pr.get("products") or []) > 4:
+            body.append(_txt(f"+ อีก {len(pr['products']) - 4} รายการ", size="xxs", color=MUTED, margin="xs"))
+        if pr.get("conditions"):
+            body.append(_txt(f"เงื่อนไข: {str(pr['conditions'])[:110]}", size="xxs", color=MUTED, margin="sm", wrap=True))
+
+        b: dict[str, Any] = {
+            "type": "bubble",
+            "size": "kilo",
+            "body": {"type": "box", "layout": "vertical", "contents": body},
+        }
+        cover = str(pr.get("cover_image") or "").strip()
+        if cover.lower().startswith("https://"):
+            b["hero"] = {
+                "type": "image", "url": cover, "size": "full",
+                "aspectRatio": "16:10", "aspectMode": "cover",
+            }
+        if promos_url and promos_url.lower().startswith("https://"):
+            b["footer"] = {
+                "type": "box", "layout": "vertical",
+                "contents": [_att_uri_btn("ดูรายละเอียดโปรโมชั่น", promos_url, style="primary", color="#DC2626")],
+            }
+        bubbles.append(b)
+
+    if len(bubbles) == 1:
+        return _flex("🔥 สินค้าโปรโมชั่นวันนี้", bubbles[0])
+    return _flex(f"🔥 สินค้าโปรโมชั่น ({len(promos)} รายการ)", {"type": "carousel", "contents": bubbles})
+
+
+def promo_blast_card(promo: dict[str, Any], *, promos_url: str | None = None) -> dict[str, Any]:
+    """Single compact Flex bubble for immediate admin promo push."""
+    res = promotions_carousel_card([promo], promos_url=promos_url)
+    res["altText"] = f"📣 แจ้งเตือนโปรโมชั่น: {str(promo.get('title') or '')[:80]}"
+    return res
+
+
+def daily_sales_push_card(
+    *,
+    user_name: str,
+    date_label: str,
+    quote: str,
+    sales_stats: dict[str, Any] | None = None,
+    own_mtd: float | None = None,
+    today_plans: list[dict[str, Any]] | None = None,
+    promotions: list[dict[str, Any]] | None = None,
+    trips_url: str | None = None,
+    promos_url: str | None = None,
+) -> dict[str, Any]:
+    """Personalized daily 09:24 sales-motivation push (single compact Flex bubble, well under 30KB)."""
+    body: list[dict[str, Any]] = [
+        _txt(f"☀️ สวัสดีตอนเช้า คุณ{user_name[:32]}", size="md", weight="bold", color="#0F766E"),
+        _txt(f"วัน{date_label} · บจก. เฮ้าส์ เซรามิก", size="xs", color=MUTED, margin="xs"),
+        {
+            "type": "box", "layout": "vertical", "margin": "md", "paddingAll": "10px",
+            "backgroundColor": "#F0FDFA", "cornerRadius": "8px",
+            "contents": [_txt(f"💬 {quote[:220]}", size="xs", color="#115E59", wrap=True, weight="bold")],
+        },
+    ]
+
+    if sales_stats is not None:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"📈 สรุปยอดขาย ({sales_stats.get('source_label') or 'ยอดขาย'})", size="xs", weight="bold", color="#1E3A8A", margin="sm"))
+        body.append(_txt(
+            f"• ยอดขายเมื่อวาน: {_fmt_baht_short(sales_stats.get('yesterday_sales'))} บาท",
+            size="xs", color="#111827", margin="xs", wrap=True,
+        ))
+        body.append(_txt(
+            f"• ยอดสะสมเดือนนี้ (บริษัท): {_fmt_baht_short(sales_stats.get('mtd_sales'))} บาท",
+            size="xs", color="#111827", margin="xs", wrap=True,
+        ))
+        if own_mtd is not None and own_mtd > 0:
+            body.append(_txt(
+                f"• ยอดสะสมเดือนนี้ของคุณ: {_fmt_baht_short(own_mtd)} บาท",
+                size="xs", weight="bold", color="#059669", margin="xs", wrap=True,
+            ))
+
+    if today_plans is not None:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"🗓️ แผนเข้าพบลูกค้าวันนี้ ({len(today_plans)} นัด)", size="xs", weight="bold", color="#1D4ED8", margin="sm"))
+        if today_plans:
+            for p in today_plans[:4]:
+                tm = f"{p['plan_time']} " if p.get("plan_time") else ""
+                body.append(_txt(
+                    f"• {tm}{str(p.get('customer_name') or '')[:42]} ({str(p.get('province_area') or '')[:22]})",
+                    size="xs", color="#374151", margin="xs", wrap=True,
+                ))
+            if len(today_plans) > 4:
+                body.append(_txt(f"  + อีก {len(today_plans) - 4} นัดหมาย", size="xxs", color=MUTED))
+        else:
+            body.append(_txt("ยังไม่มีแผนวันนี้ — กดเพิ่มแผนได้ในปฏิทินครับ", size="xs", color=MUTED, margin="xs"))
+
+    if promotions:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt(f"🔥 สินค้าโปรโมชั่นวันนี้ ({len(promotions)} รายการ)", size="xs", weight="bold", color="#DC2626", margin="sm"))
+        for pr in promotions[:4]:
+            tag = " [ใกล้หมดเขต!]" if pr.get("is_ending_soon") else (" [ใหม่!]" if pr.get("is_new") else "")
+            body.append(_txt(
+                f"• {str(pr.get('title') or '')[:40]}{tag} — {_promo_price_line(pr)} (ถึง {pr.get('end_date')})",
+                size="xs", color="#374151", margin="xs", wrap=True,
+            ))
+
+    footer: list[dict[str, Any]] = []
+    if trips_url and trips_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🗓️ เปิดแผนเดินทางวันนี้", trips_url, style="primary", color="#1D4ED8"))
+    if promotions and promos_url and promos_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("🔥 ดูสินค้าโปรโมชั่นทั้งหมด", promos_url, style="secondary"))
+
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(f"☀️ กระตุ้นยอดขายประจำวัน ({date_label})", bubble)
+
+
+def sales_push_settings_card(
+    cfg: dict[str, Any],
+    usage: dict[str, Any],
+    *,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Admin summary card for daily sales-motivation push settings in LINE."""
+    day_names = ["จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา."]
+    days_txt = "ทุกวัน" if len(cfg.get("days") or []) == 7 else ", ".join(day_names[d] for d in (cfg.get("days") or []) if 0 <= d <= 6)
+    status_txt = "🟢 เปิดใช้งาน" if cfg.get("enabled") else "🔴 ปิดใช้งาน"
+    rec_txt = "พนักงานทุกคนที่เชื่อม LINE" if cfg.get("recipient_mode") == "all" else f"เฉพาะกลุ่ม ({len(cfg.get('recipient_roles') or [])} กลุ่ม)"
+
+    body: list[dict[str, Any]] = [
+        _txt("🔔 ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย", size="md", weight="bold", color="#0F766E"),
+        {"type": "separator", "margin": "sm"},
+        _txt(f"สถานะ: {status_txt}", size="sm", weight="bold", color="#111827", margin="sm"),
+        _txt(f"เวลาส่งอัตโนมัติ: {cfg.get('send_time', '09:24')} น. ({days_txt})", size="xs", color="#374151", margin="xs"),
+        _txt(f"ผู้รับ: {rec_txt} ({usage.get('active_recipients', 0)} คน)", size="xs", color="#374151", margin="xs"),
+        _txt(f"ข้อความกระตุ้นยอดขาย: {len(cfg.get('quotes') or [])} ข้อความ", size="xs", color="#374151", margin="xs"),
+        {"type": "separator", "margin": "sm"},
+        _txt(
+            f"📊 โควต้า LINE Push เดือนนี้: ใช้ไป {usage.get('used', 0)} / {usage.get('free_limit', 300)} ข้อความ "
+            f"(ประมาณการ {usage.get('estimated_monthly_pushes', 0)}/เดือน)",
+            size="xs", color="#B45309" if usage.get("over_free_limit") else "#374151", margin="sm", wrap=True,
+        ),
+    ]
+    footer: list[dict[str, Any]] = []
+    if web_url and web_url.lower().startswith("https://"):
+        footer.append(_att_uri_btn("⚙️ เปิดหน้าตั้งค่าบนเว็บ", web_url, style="primary", color="#0F766E"))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex("ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย", bubble)
