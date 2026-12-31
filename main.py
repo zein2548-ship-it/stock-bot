@@ -2682,7 +2682,26 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _check_admin_csrf(request)
         s: Settings = request.app.state.settings
         fields = _logistics_fields(payload.model_dump(), creating=True)
+        bill_items = payload.bill_photos or []
+        if len(bill_items) > db.MAX_BILL_PHOTOS:
+            raise _admin_error(400, f"แนบรูปบิลจัดของได้ไม่เกิน {db.MAX_BILL_PHOTOS} รูป")
+        cfg = await db.get_logistics_settings()
+        if cfg["bill_photo_required"] and not bill_items:
+            raise _admin_error(400, "กรุณาแนบรูปบิลจัดของ 1–3 รูปก่อนสร้างเอกสารจัดส่ง "
+                                    "(ผู้ดูแลระบบตั้งค่าให้ไม่บังคับได้ที่หน้าแพ็กและจัดส่ง)")
+        for item in bill_items:
+            await _prepare_logistics_photo(s, item)  # validate before creating anything
         state, created = await db.create_shipment(fields, user, source="web")
+        if created:
+            for item in bill_items:
+                url, path = await _upload_prepared_bill(s, state["shipment_id"], item)
+                try:
+                    state = await db.add_shipment_photo(state["shipment_id"], "bill", {"url": url, "path": path},
+                                                        user, source="web")
+                except db.ShipmentError as exc:
+                    if path:
+                        await storage.delete_logistics_image(s, path)
+                    raise _admin_error(exc.status, exc.message) from exc
         return JSONResponse({"ok": True, "created": created, "shipment": _shipment_admin_item(state, s, detail=True)},
                             status_code=201 if created else 200, headers={"Cache-Control": "no-store"})
 
@@ -2715,8 +2734,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _check_admin_csrf(request)
         s: Settings = request.app.state.settings
         kind = (payload.kind or "").strip().lower()
-        if kind not in ("packing", "pod"):
-            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing = รูปแพ็ก, pod = รูปส่งของ)")
+        if kind not in db.SHIPMENT_PHOTO_KINDS:
+            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing = รูปแพ็ก, pod = รูปส่งของ, bill = รูปบิลจัดของ)")
         state = await db.get_shipment(shipment_id)
         if not state:
             raise _admin_error(404, "ไม่พบรายการจัดส่งนี้")
@@ -2744,7 +2763,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         else:
             raise _admin_error(400, "กรุณาเลือกรูปหรือระบุลิงก์รูป")
         try:
-            state = await db.add_shipment_photo(sid, kind, {"url": url, "path": path}, user, source="web")
+            photo: dict[str, Any] = {"url": url, "path": path}
+            if kind == "packing" and payload.box_no not in (None, ""):
+                photo["box_no"] = payload.box_no
+            state = await db.add_shipment_photo(sid, kind, photo, user, source="web")
         except db.ShipmentError as exc:
             if path:
                 await storage.delete_logistics_image(s, path)
@@ -2759,8 +2781,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _check_admin_csrf(request)
         s: Settings = request.app.state.settings
         kind = (kind or "").strip().lower()
-        if kind not in ("packing", "pod"):
-            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+        if kind not in db.SHIPMENT_PHOTO_KINDS:
+            raise _admin_error(400, "ประเภทรูปไม่ถูกต้อง (packing, pod หรือ bill)")
         if index is None and not path:
             raise _admin_error(400, "กรุณาระบุรูปที่ต้องการลบ")
         try:
@@ -2790,17 +2812,40 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await require_logistics(request)
         rows, _counts = await db.list_shipments(status, (q or "")[:100])
         headers = ["รหัสจัดส่ง", "เลขที่เอกสาร", "โครงการ", "ลูกค้า", "ผู้รับ", "สถานะ", "ผู้ขนส่ง/คนขับ",
-                   "ทะเบียน/เลขพัสดุ", "รายการสินค้า", "รูปแพ็ก", "รูปส่งของ", "แสดงรูปส่งของให้ลูกค้า",
+                   "ทะเบียน/เลขพัสดุ", "รายการสินค้า", "จำนวนกล่อง", "กล่องที่ได้รับ", "รูปบิลจัดของ", "รูปแพ็ก", "รูปส่งของ", "แสดงรูปส่งของให้ลูกค้า",
                    "หมายเหตุ", "สร้างเมื่อ (UTC+7)", "อัปเดตล่าสุด (UTC+7)"]
         out = []
         for r in rows:
             out.append([r.get("shipment_id"), r.get("ref_no"), r.get("project_name"), r.get("customer_name"),
                         r.get("recipient_name"), db.SHIPMENT_STATUS_TH.get(r.get("status"), r.get("status")),
                         r.get("carrier_or_driver"), r.get("tracking_no"), r.get("items_summary"),
+                        db.shipment_box_count(r), r.get("boxes_received") if r.get("boxes_received") is not None else "",
+                        len(r.get("bill_photos") or []),
                         len(r.get("packing_photos") or []), len(r.get("pod_photos") or []),
                         "แสดง" if r.get("show_pod_public") else "ไม่แสดง", r.get("note"),
                         _shp_time_display(r.get("created_at")), _shp_time_display(r.get("updated_at"))])
         return _export_response(format, "shipments", "การจัดส่ง", headers, out)
+
+    @app.get("/api/admin/logistics/settings")
+    async def logistics_settings_get(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage")):
+            raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
+        cfg = await db.get_logistics_settings()
+        return JSONResponse({"ok": True, **cfg, "canEdit": user.get("role") == "admin",
+                             "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/logistics/settings")
+    async def logistics_settings_put(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        _check_admin_csrf(request)
+        body = await request.json()
+        if not isinstance(body, dict) or "bill_photo_required" not in body:
+            raise _admin_error(400, "กรุณาระบุว่าบังคับแนบรูปบิลจัดของหรือไม่")
+        cfg = await db.save_logistics_settings(bool(body.get("bill_photo_required")), user)
+        return JSONResponse({"ok": True, **cfg}, headers={"Cache-Control": "no-store"})
 
     # ---------------------------------------------------------- UO-19: public customer tracking (read-only)
     @app.get("/track/{token}", response_class=HTMLResponse)
@@ -4501,6 +4546,10 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await logistics_create_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "logi_status":
         return await logistics_status_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_boxes":
+        return await logistics_boxes_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_settings":
+        return await logistics_settings_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "logi_photo":
         return await logistics_photo_request_messages(cmd, text, user, line_user_id, s)
 
@@ -7687,12 +7736,16 @@ def _shipment_admin_item(state: dict[str, Any], s: Settings, detail: bool = Fals
         out["next_status_label"] = db.SHIPMENT_STATUS_TH.get(out["next_status"])
     for k in db.SHIPMENT_TEXT_FIELDS:
         out[k] = state.get(k)
-    for k in ("packing_photos", "pod_photos"):
-        out[k] = [{"url": p.get("url"), "path": p.get("path"), "index": i,
+    for k in ("bill_photos", "packing_photos", "pod_photos"):
+        out[k] = [{"url": p.get("url"), "path": p.get("path"), "index": i, "box_no": p.get("box_no"),
                    "uploaded_at": _shp_time_iso(p.get("uploaded_at")),
                    "uploaded_at_display": _shp_time_display(p.get("uploaded_at")),
                    "uploaded_by": p.get("uploaded_by")} for i, p in enumerate(state.get(k) or [])]
     out["show_pod_public"] = bool(state.get("show_pod_public"))
+    out["box_count"] = db.shipment_box_count(state)
+    out["boxes_received"] = state.get("boxes_received")
+    out["box_mismatch"] = db.shipment_box_mismatch(state)
+    out["box_labels"] = [f"กล่อง {i}/{out['box_count']}" for i in range(1, out["box_count"] + 1)]
     out["track_token"] = state.get("track_token")
     out["trackUrl"] = _track_url(s, state)
     out["created_at"] = _shp_time_iso(state.get("created_at"))
@@ -7752,8 +7805,48 @@ def _shipment_public_item(state: dict[str, Any]) -> dict[str, Any]:
         "timeline": timeline,
         "show_pod_public": show_pod,
         "pod_photos": [p.get("url") for p in (state.get("pod_photos") or []) if p.get("url")] if show_pod else [],
+        "bill_photos": [p.get("url") for p in (state.get("bill_photos") or []) if p.get("url")],
+        "packing_photos": [{"url": p.get("url"), "box_no": p.get("box_no")}
+                           for p in (state.get("packing_photos") or []) if p.get("url")],
+        "box_count": db.shipment_box_count(state),
+        "boxes_received": state.get("boxes_received"),
+        "box_mismatch": db.shipment_box_mismatch(state),
         "updated_at_display": _shp_time_display(state.get("updated_at")),
     }
+
+
+async def _prepare_logistics_photo(s: Settings, item: dict[str, Any]) -> tuple[str, str | None]:
+    """Decode/validate one logistics photo payload ({data_base64} or {image_url}); upload if bytes. Returns (url, path)."""
+    if not isinstance(item, dict):
+        raise _admin_error(400, "ข้อมูลรูปไม่ถูกต้อง")
+    if item.get("data_base64"):
+        if not s.storage_upload_enabled:
+            raise _admin_error(503, "ยังไม่ได้ตั้งค่า Supabase Storage (SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY) "
+                                    "จึงอัปโหลดรูปไม่ได้ — ใช้วิธีวางลิงก์รูป https:// แทนได้")
+        raw = str(item.get("data_base64") or "")
+        if len(raw) > (s.max_upload_bytes * 4) // 3 + 1024:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        data = _decode_base64_image(raw)
+        if not data:
+            raise _admin_error(400, "ไม่พบข้อมูลรูป")
+        if len(data) > s.max_upload_bytes:
+            raise _admin_error(413, f"ไฟล์รูปใหญ่เกิน {s.max_upload_mb} MB")
+        if storage.detect_image_type(data) is None:
+            raise _admin_error(400, "ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+        return "", None  # uploaded after the shipment id exists
+    if item.get("image_url"):
+        return _validate_https_url(str(item["image_url"])), None
+    raise _admin_error(400, "กรุณาเลือกรูปบิลจัดของหรือระบุลิงก์รูป")
+
+
+async def _upload_prepared_bill(s: Settings, sid: str, item: dict[str, Any]) -> tuple[str, str | None]:
+    if item.get("data_base64"):
+        data = _decode_base64_image(str(item["data_base64"]))
+        try:
+            return await storage.upload_logistics_image(s, sid, "bill", data)
+        except storage.StorageError as exc:
+            raise _admin_error(502, exc.message) from exc
+    return _validate_https_url(str(item.get("image_url") or "")), None
 
 
 def _logistics_fields(data: dict[str, Any], creating: bool) -> dict[str, Any]:
@@ -7777,6 +7870,17 @@ def _logistics_fields(data: dict[str, Any], creating: bool) -> dict[str, Any]:
         out["status"] = st
     if "show_pod_public" in data and data.get("show_pod_public") is not None:
         out["show_pod_public"] = bool(data["show_pod_public"])
+    if "box_count" in data and data.get("box_count") not in (None, ""):
+        try:
+            out["box_count"] = db._shp_box_count(data.get("box_count"), default=1)
+        except db.ShipmentError as exc:
+            raise _admin_error(400, exc.message) from exc
+    if "boxes_received" in data:
+        raw = data.get("boxes_received")
+        try:
+            out["boxes_received"] = None if raw in (None, "") else db._shp_box_count(raw)
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
     if "status_note" in data and data.get("status_note"):
         out["status_note"] = str(data["status_note"]).strip()[:500]
     return out
@@ -7810,18 +7914,22 @@ class LogisticsCreateRequest(BaseModel):
     carrier_or_driver: str | None = Field(default=None, max_length=400)
     tracking_no: str | None = Field(default=None, max_length=200)
     note: str | None = Field(default=None, max_length=2000)
+    box_count: Any = None
+    bill_photos: list[dict[str, Any]] | None = None
 
 
 class LogisticsUpdateRequest(LogisticsCreateRequest):
     status: str | None = Field(default=None, max_length=40)
     show_pod_public: bool | None = None
     status_note: str | None = Field(default=None, max_length=1000)
+    boxes_received: Any = None
 
 
 class LogisticsPhotoRequest(BaseModel):
     kind: str | None = Field(default=None, max_length=20)
     data_base64: str | None = None
     image_url: str | None = Field(default=None, max_length=2000)
+    box_no: Any = None
 
 
 # ---------------------------- UO-19 LINE handlers
@@ -7849,6 +7957,9 @@ async def _logi_buttons(sh: dict[str, Any], user: dict[str, Any], line_user_id: 
                      "action": {"type": "postback", "label": "⚠️ ติดปัญหา/เลื่อนส่ง",
                                 "data": logistics_postback(secret, "lgn", user["id"], sid, status, "issue"),
                                 "displayText": f"ติดปัญหา {sid}"}})
+    if not (sh.get("bill_photos") or []):
+        btns.append({"type": "button", "style": "secondary", "height": "sm",
+                     "action": {"type": "message", "label": "📄 แนบบิลจัดของ", "text": f"แนบบิลจัดของ {sid}"}})
     btns.append({"type": "button", "style": "secondary", "height": "sm",
                  "action": {"type": "message", "label": "📸 แนบรูปแพ็ก", "text": f"แนบรูปแพ็ก {sid}"}})
     btns.append({"type": "button", "style": "secondary", "height": "sm",
@@ -7900,6 +8011,13 @@ async def logistics_create_messages(cmd: Any, raw: str, user: dict[str, Any], li
         return [flex.text_message("⚠️ เลขที่เอกสารไม่ถูกต้อง")]
     fields: dict[str, Any] = {"ref_no": ref}
     label = (cmd.note or "").strip()
+    m_box = re.search(r"(\d+)\s*กล่อง", label)
+    if m_box:
+        try:
+            fields["box_count"] = db._shp_box_count(m_box.group(1), default=1)
+        except db.ShipmentError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        label = (label[:m_box.start()] + " " + label[m_box.end():]).strip()
     if label:
         fields["project_name"] = label[:200]
     try:
@@ -7915,7 +8033,21 @@ async def logistics_create_messages(cmd: Any, raw: str, user: dict[str, Any], li
     head = (f"✅ สร้างรายการจัดส่ง {state['shipment_id']} (รอแพ็ก) แล้ว" if created
             else f"ℹ️ เอกสาร {ref} มีรายการจัดส่ง {state['shipment_id']} อยู่แล้ว จึงไม่สร้างซ้ำ")
     btns = await _logi_buttons(state, user, line_user_id, s)
-    return [flex.logistics_shipment_card(state, btns, _logi_track_for_line(s, state, True), headline=head)]
+    msgs = [flex.logistics_shipment_card(state, btns, _logi_track_for_line(s, state, True), headline=head)]
+    if created and line_user_id and not (state.get("bill_photos") or []):
+        cfg = await db.get_logistics_settings()
+        if s.storage_upload_enabled:
+            await db.start_pending_logistics_photo(int(user["id"]), line_user_id, str(state["shipment_id"]), "bill")
+            req = "จำเป็นต้องแนบ" if cfg["bill_photo_required"] else "แนะนำให้แนบ"
+            msgs.append(flex.text_message(
+                f"📄 {req}รูปบิลจัดของ 1–3 รูปสำหรับ {state['shipment_id']} — ส่งรูปบิลจัดของมาได้เลยภายใน 10 นาที "
+                f"(ส่งได้สูงสุด 3 รูป พิมพ์ เสร็จ เพื่อจบ)\n"
+                f"ถ้ายังไม่ได้แนบตอนนี้ แนบภายหลังได้ด้วย: แนบบิลจัดของ {state['shipment_id']}"))
+        else:
+            msgs.append(flex.text_message(
+                f"📄 กรุณาแนบรูปบิลจัดของสำหรับ {state['shipment_id']} ที่หน้าเว็บ /admin/logistics "
+                "(ยังไม่ได้ตั้งค่า Supabase Storage จึงส่งรูปผ่าน LINE ไม่ได้)"))
+    return msgs
 
 
 async def logistics_status_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
@@ -7949,18 +8081,33 @@ async def logistics_photo_request_messages(cmd: Any, raw: str, user: dict[str, A
         return [flex.text_message("⚠️ " + cmd.error)]
     if not line_user_id:
         return [flex.text_message("ใช้คำสั่งนี้ได้เฉพาะในแชทกับบอทครับ")]
-    kind = cmd.query if cmd.query in ("packing", "pod") else "packing"
+    kind = cmd.query if cmd.query in db.SHIPMENT_PHOTO_KINDS else "packing"
     sh, _rows = await _logi_resolve(str(cmd.ref_no or ""))
     if not sh:
         return [flex.text_message(f"ไม่พบรายการจัดส่งของ \"{cmd.ref_no}\" 🔍")]
     if not s.storage_upload_enabled:
         return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage จึงแนบรูปผ่าน LINE ไม่ได้ "
                                   "(เพิ่มรูปจากลิงก์ได้ที่หน้าเว็บ /admin/logistics)")]
-    await db.start_pending_logistics_photo(int(user["id"]), line_user_id, str(sh["shipment_id"]), kind)
-    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ (POD)"
+    box_no = None
+    if kind == "packing":
+        m_box = re.search(r"กล่อง\s*(\d+)", raw or "")
+        if m_box:
+            box_no = int(m_box.group(1))
+            if box_no < 1 or box_no > db.shipment_box_count(sh):
+                return [flex.text_message(f"⚠️ กล่องที่ {box_no} เกินจำนวนกล่องของบิลนี้ ({db.shipment_box_count(sh)} กล่อง)")]
+    if kind == "bill" and len(sh.get("bill_photos") or []) >= db.MAX_BILL_PHOTOS:
+        return [flex.text_message(f"⚠️ {sh['shipment_id']} มีรูปบิลจัดของครบ {db.MAX_BILL_PHOTOS} รูปแล้ว")]
+    await db.start_pending_logistics_photo(int(user["id"]), line_user_id, str(sh["shipment_id"]), kind, box_no)
+    label = {"packing": "รูปแพ็ก", "pod": "รูปส่งของ (POD)", "bill": "รูปบิลจัดของ"}[kind]
+    if box_no:
+        label += f" กล่องที่ {box_no}/{db.shipment_box_count(sh)}"
+    extra = " (สูงสุด 3 รูป)" if kind == "bill" else " (ส่งได้หลายรูปต่อเนื่อง"
+    tail = " พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ)" if kind == "bill" else " พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ)"
+    if kind == "packing" and not box_no and db.shipment_box_count(sh) > 1:
+        tail += f"\nระบุกล่องได้ เช่น แนบรูปแพ็ก {sh['shipment_id']} กล่อง 2"
     await _log(raw, user, line_user_id, None, "logi_photo_pending")
-    return [flex.text_message(f"📸 พร้อมรับ{label}สำหรับ {sh['shipment_id']} แล้วครับ — ส่งรูปมาได้เลยภายใน 10 นาที "
-                              "(ส่งได้หลายรูปต่อเนื่อง พิมพ์ เสร็จ หรือ ยกเลิก เพื่อจบ)")]
+    return [flex.text_message(f"📸 พร้อมรับ{label}สำหรับ {sh['shipment_id']} แล้วครับ — ส่งรูปมาได้เลยภายใน 10 นาที"
+                              + extra + tail)]
 
 
 async def handle_logistics_image(pending: dict[str, Any], message: dict[str, Any], user: dict[str, Any],
@@ -7968,7 +8115,7 @@ async def handle_logistics_image(pending: dict[str, Any], message: dict[str, Any
     from app.line_client import LineApiError, LineContentTooLarge
 
     sid, kind = str(pending["shipment_id"]), str(pending["kind"])
-    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ"
+    label = {"packing": "รูปแพ็ก", "pod": "รูปส่งของ", "bill": "รูปบิลจัดของ"}.get(kind, "รูป")
     if not await _logi_allowed(user):
         await db.clear_pending_logistics_photo(int(user["id"]), line_user_id or "")
         await _log("[image]", user, line_user_id, None, "logi_forbidden")
@@ -7990,14 +8137,25 @@ async def handle_logistics_image(pending: dict[str, Any], message: dict[str, Any
     except storage.StorageError as exc:
         return [flex.text_message("⚠️ " + exc.message)]
     try:
-        state = await db.add_shipment_photo(sid, kind, {"url": url, "path": path}, user, source="line",
+        photo: dict[str, Any] = {"url": url, "path": path}
+        if kind == "packing" and pending.get("box_no"):
+            photo["box_no"] = pending.get("box_no")
+        state = await db.add_shipment_photo(sid, kind, photo, user, source="line",
                                             line_user_id=line_user_id)
     except db.ShipmentError as exc:
         await storage.delete_logistics_image(s, path)
         return [flex.text_message("⚠️ " + exc.message)]
-    await db.start_pending_logistics_photo(int(user["id"]), line_user_id or "", sid, kind)
+    if kind == "bill" and len(state.get("bill_photos") or []) >= db.MAX_BILL_PHOTOS:
+        await db.clear_pending_logistics_photo(int(user["id"]), line_user_id or "")
+    else:
+        await db.start_pending_logistics_photo(int(user["id"]), line_user_id or "", sid, kind, pending.get("box_no"))
     await _log("[image]", user, line_user_id, None, "logi_photo_uploaded")
-    return [flex.logistics_photo_added_card(state, kind, url, await _logi_buttons(state, user, line_user_id, s))]
+    msgs = [flex.logistics_photo_added_card(state, kind, url, await _logi_buttons(state, user, line_user_id, s))]
+    if kind == "bill":
+        n = len(state.get("bill_photos") or [])
+        msgs.append(flex.text_message(f"📄 แนบรูปบิลจัดของแล้ว {n}/{db.MAX_BILL_PHOTOS} รูป"
+                                      + (" — ครบจำนวนสูงสุดแล้ว" if n >= db.MAX_BILL_PHOTOS else " — ส่งรูปเพิ่มได้ หรือพิมพ์ เสร็จ")))
+    return msgs
 
 
 async def handle_logistics_postback(act: str, params: dict[str, list[str]], user: dict[str, Any],
@@ -8036,6 +8194,63 @@ async def handle_logistics_postback(act: str, params: dict[str, list[str]], user
     head = f"✅ อัปเดต {sid} เป็น \"{db.SHIPMENT_STATUS_TH.get(to, to)}\" แล้ว"
     return [flex.logistics_shipment_card(state, await _logi_buttons(state, user, line_user_id, s),
                                          _logi_track_for_line(s, state, True), headline=head)]
+
+
+async def logistics_boxes_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                   s: Settings) -> list[dict[str, Any]]:
+    if not await _logi_allowed(user):
+        await _log(raw, user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    sh, _rows = await _logi_resolve(str(cmd.ref_no or ""))
+    if not sh:
+        return [flex.text_message(f"ไม่พบรายการจัดส่งของ \"{cmd.ref_no}\" 🔍")]
+    num = str(cmd.note or "").translate(THAI_DIGITS).strip()
+    try:
+        n = db._shp_box_count(num)
+    except db.ShipmentError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    changes = {"boxes_received": n} if cmd.query == "boxrecv" else {"box_count": n}
+    try:
+        state = await db.update_shipment(str(sh["shipment_id"]), changes, user, source="line", line_user_id=line_user_id)
+    except db.ShipmentError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    if cmd.query == "boxrecv":
+        if db.shipment_box_mismatch(state):
+            head = (f"⚠️ บันทึกกล่องที่ได้รับ {n} กล่อง แต่บิลนี้มี {db.shipment_box_count(state)} กล่อง — จำนวนไม่ตรงกัน")
+        else:
+            head = f"✅ บันทึกกล่องที่ได้รับ {n} กล่อง ตรงกับจำนวนกล่องของบิล"
+    else:
+        head = f"✅ ตั้งจำนวนกล่องของ {state['shipment_id']} เป็น {db.shipment_box_count(state)} กล่องแล้ว"
+    await _log(raw, user, line_user_id, None, "logi_boxes_updated")
+    return [flex.logistics_shipment_card(state, await _logi_buttons(state, user, line_user_id, s),
+                                         _logi_track_for_line(s, state, True), headline=head)]
+
+
+async def logistics_settings_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                      s: Settings) -> list[dict[str, Any]]:
+    if user.get("role") != "admin":
+        return [flex.text_message("⛔ ตั้งค่าการจัดส่งได้เฉพาะผู้ดูแลระบบ (admin)")]
+    cfg = await db.get_logistics_settings()
+    rest = raw.strip()
+    for w in ("ตั้งค่าจัดส่ง", "ตั้งค่าการจัดส่ง", "ตั้งค่าบิลจัดของ"):
+        if rest.startswith(w):
+            rest = rest[len(w):].strip()
+            break
+    if rest:
+        if rest in ("บังคับบิลจัดของ", "บังคับ", "เปิดบังคับ"):
+            cfg = await db.save_logistics_settings(True, user)
+        elif rest in ("ไม่บังคับบิลจัดของ", "ไม่บังคับ", "ปิดบังคับ"):
+            cfg = await db.save_logistics_settings(False, user)
+        else:
+            return [flex.text_message("พิมพ์: ตั้งค่าจัดส่ง บังคับบิลจัดของ  หรือ  ตั้งค่าจัดส่ง ไม่บังคับบิลจัดของ")]
+    mode = "บังคับแนบ (ค่าเริ่มต้น)" if cfg["bill_photo_required"] else "ไม่บังคับ (แนบภายหลังได้)"
+    await _log(raw, user, line_user_id, None, "logi_settings")
+    return [flex.text_message(
+        f"⚙️ ตั้งค่าการจัดส่ง\nรูปบิลจัดของตอนสร้างเอกสาร: {mode}\n\n"
+        "เปลี่ยนได้โดยพิมพ์:\n• ตั้งค่าจัดส่ง บังคับบิลจัดของ\n• ตั้งค่าจัดส่ง ไม่บังคับบิลจัดของ\n"
+        "หรือตั้งที่หน้าเว็บ /admin/logistics")]
 
 
 async def _logistics_session_user(request: Request) -> dict[str, Any]:
@@ -14238,6 +14453,7 @@ _UO37_CMD_FEATURES = {
     "edit_product": "products.edit", "delete_product": "products.delete", "spec": "products.spec",
     "logi_list": "logistics.view", "logi_status": "logistics.view",
     "logi_create": "logistics.manage", "logi_photo": "logistics.manage",
+    "logi_boxes": "logistics.manage", "logi_settings": "logistics.manage",
     "ocr_start": "ocr.manage", "ocr_list": "ocr.manage", "accounting_summary": "ocr.manage",
     "acct_create": "ocr.manage",
     "expense_menu": "expenses.use", "expense_start": "expenses.use", "expense_list": "expenses.use",

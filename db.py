@@ -3654,6 +3654,9 @@ SHIPMENT_NEXT_STATUS = {"pending_pack": "packing", "packing": "ready_to_ship", "
 SHIPMENT_TEXT_FIELDS = ("ref_no", "project_name", "customer_name", "recipient_name", "recipient_phone",
                         "delivery_address", "items_summary", "carrier_or_driver", "tracking_no", "note")
 MAX_SHIPMENT_PHOTOS = 20
+MAX_BILL_PHOTOS = 3
+SHIPMENT_PHOTO_KINDS = ("packing", "pod", "bill")
+MAX_BOX_COUNT = 999
 _SHIPMENT_ID_ALPHABET = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789"
 
 
@@ -3811,7 +3814,9 @@ async def create_shipment(fields: dict[str, Any], actor: dict[str, Any], source:
                 v = fields.get(k)
                 state[k] = (str(v).strip() or None) if v is not None else None
             state.update({
-                "status": "pending_pack", "packing_photos": [], "pod_photos": [], "show_pod_public": False,
+                "status": "pending_pack", "packing_photos": [], "pod_photos": [], "bill_photos": [],
+                "box_count": _shp_box_count(fields.get("box_count"), default=1), "boxes_received": None,
+                "show_pod_public": False,
                 "track_token": token, "track_token_hash": _shp_token_hash(token),
                 "created_at": now, "updated_at": now, "created_by": actor.get("username"), "source": source,
                 "history": [{"at": now, "event": "create", "status": "pending_pack", "from_status": None,
@@ -3840,6 +3845,36 @@ async def _shp_mutate(shipment_id: str, actor: dict[str, Any], fn: Any, line_use
             new_state["updated_at"] = _shp_now_iso()
             await _shp_append(conn, new_state, actor, line_user_id)
             return new_state
+
+
+def _shp_box_count(v: Any, default: int | None = None) -> int | None:
+    if v is None or v == "":
+        return default
+    try:
+        n = int(str(v).strip())
+    except (TypeError, ValueError):
+        raise ShipmentError("จำนวนกล่องต้องเป็นจำนวนเต็ม") from None
+    if n < 1 or n > MAX_BOX_COUNT:
+        raise ShipmentError(f"จำนวนกล่องต้องอยู่ระหว่าง 1 ถึง {MAX_BOX_COUNT}")
+    return n
+
+
+def shipment_box_count(state: dict[str, Any]) -> int:
+    try:
+        n = int(state.get("box_count") or 1)
+    except (TypeError, ValueError):
+        n = 1
+    return max(1, n)
+
+
+def shipment_box_mismatch(state: dict[str, Any]) -> bool:
+    rec = state.get("boxes_received")
+    if rec is None or rec == "":
+        return False
+    try:
+        return int(rec) != shipment_box_count(state)
+    except (TypeError, ValueError):
+        return False
 
 
 def _shp_hist(state: dict[str, Any], entry: dict[str, Any]) -> None:
@@ -3871,6 +3906,17 @@ async def update_shipment(shipment_id: str, changes: dict[str, Any], actor: dict
             if v != bool(state.get("show_pod_public")):
                 diff["show_pod_public"] = [bool(state.get("show_pod_public")), v]
                 state["show_pod_public"] = v
+        if "box_count" in changes and changes["box_count"] is not None:
+            v = _shp_box_count(changes["box_count"], default=1)
+            if v != shipment_box_count(state):
+                diff["box_count"] = [shipment_box_count(state), v]
+                state["box_count"] = v
+        if "boxes_received" in changes:
+            raw = changes["boxes_received"]
+            v = None if raw in (None, "") else _shp_box_count(raw)
+            if v != state.get("boxes_received"):
+                diff["boxes_received"] = [state.get("boxes_received"), v]
+                state["boxes_received"] = v
         new_status = changes.get("status")
         status_changed = bool(new_status) and new_status != old_status
         if new_status and new_status not in SHIPMENT_STATUSES:
@@ -3894,16 +3940,23 @@ async def update_shipment(shipment_id: str, changes: dict[str, Any], actor: dict
 
 async def add_shipment_photo(shipment_id: str, kind: str, photo: dict[str, Any], actor: dict[str, Any],
                              source: str = "web", line_user_id: str | None = None) -> dict[str, Any]:
-    if kind not in ("packing", "pod"):
-        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+    if kind not in SHIPMENT_PHOTO_KINDS:
+        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing = รูปแพ็ก, pod = รูปส่งของ, bill = รูปบิลจัดของ)")
     key = f"{kind}_photos"
 
     def fn(state: dict[str, Any]) -> dict[str, Any]:
         photos = list(state.get(key) or [])
-        if len(photos) >= MAX_SHIPMENT_PHOTOS:
-            raise ShipmentError(f"แนบรูปได้ไม่เกิน {MAX_SHIPMENT_PHOTOS} รูปต่อประเภท")
-        photos.append({"url": photo["url"], "path": photo.get("path"), "uploaded_at": _shp_now_iso(),
-                       "uploaded_by": actor.get("username")})
+        limit = MAX_BILL_PHOTOS if kind == "bill" else MAX_SHIPMENT_PHOTOS
+        if len(photos) >= limit:
+            raise ShipmentError(f"แนบรูปได้ไม่เกิน {limit} รูปต่อประเภท")
+        entry = {"url": photo["url"], "path": photo.get("path"), "uploaded_at": _shp_now_iso(),
+                 "uploaded_by": actor.get("username")}
+        if kind == "packing" and photo.get("box_no") not in (None, ""):
+            box_no = _shp_box_count(photo.get("box_no"))
+            if box_no and box_no > shipment_box_count(state):
+                raise ShipmentError(f"กล่องที่ {box_no} เกินจำนวนกล่องของบิลนี้ ({shipment_box_count(state)} กล่อง)")
+            entry["box_no"] = box_no
+        photos.append(entry)
         state[key] = photos
         _shp_hist(state, {"at": _shp_now_iso(), "event": "photo_add", "kind": kind, "status": state.get("status"),
                           "from_status": state.get("status"), "source": source, **_shp_actor(actor)})
@@ -3916,8 +3969,8 @@ async def add_shipment_photo(shipment_id: str, kind: str, photo: dict[str, Any],
 
 async def delete_shipment_photo(shipment_id: str, kind: str, index: int | None, path: str | None,
                                 actor: dict[str, Any], source: str = "web") -> tuple[dict[str, Any], dict[str, Any]]:
-    if kind not in ("packing", "pod"):
-        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing หรือ pod)")
+    if kind not in SHIPMENT_PHOTO_KINDS:
+        raise ShipmentError("ประเภทรูปไม่ถูกต้อง (packing, pod หรือ bill)")
     key = f"{kind}_photos"
     removed: dict[str, Any] = {}
 
@@ -4024,12 +4077,16 @@ PENDING_LOGI_PHOTO = "pending_logi_photo"
 LOGI_PHOTO_CLEARED = "logi_photo_cleared"
 
 
-async def start_pending_logistics_photo(user_id: int, line_user_id: str, shipment_id: str, kind: str) -> int:
+async def start_pending_logistics_photo(user_id: int, line_user_id: str, shipment_id: str, kind: str,
+                                       box_no: int | None = None) -> int:
     import json
 
+    payload: dict[str, Any] = {"shipment_id": shipment_id, "kind": kind}
+    if box_no:
+        payload["box_no"] = int(box_no)
     row = await fetch_one(
         "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s) RETURNING id",
-        (user_id, line_user_id, json.dumps({"shipment_id": shipment_id, "kind": kind}), PENDING_LOGI_PHOTO),
+        (user_id, line_user_id, json.dumps(payload), PENDING_LOGI_PHOTO),
     )
     return int(row["id"]) if row else 0
 
@@ -4060,9 +4117,9 @@ async def get_pending_logistics_photo(line_user_id: str, user_id: int) -> dict[s
         d = json.loads(row["raw_query"] or "{}")
     except Exception:
         return None
-    if not d.get("shipment_id") or d.get("kind") not in ("packing", "pod"):
+    if not d.get("shipment_id") or d.get("kind") not in SHIPMENT_PHOTO_KINDS:
         return None
-    return {"id": int(row["id"]), "shipment_id": d["shipment_id"], "kind": d["kind"]}
+    return {"id": int(row["id"]), "shipment_id": d["shipment_id"], "kind": d["kind"], "box_no": d.get("box_no")}
 
 
 async def clear_pending_logistics_photo(user_id: int, line_user_id: str) -> None:
@@ -4070,6 +4127,38 @@ async def clear_pending_logistics_photo(user_id: int, line_user_id: str) -> None
         "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
         (user_id, line_user_id, "[logistics photo] cleared", LOGI_PHOTO_CLEARED),
     )
+
+
+LOGI_SETTINGS_EVENT = "logistics_settings"
+
+
+async def get_logistics_settings() -> dict[str, Any]:
+    import json
+
+    row = await fetch_one(
+        "SELECT raw_query FROM chatbot_logs WHERE response_type = %s ORDER BY id DESC LIMIT 1",
+        (LOGI_SETTINGS_EVENT,),
+    )
+    out = {"bill_photo_required": True}
+    if row:
+        try:
+            d = json.loads(row["raw_query"] or "{}")
+            if isinstance(d, dict) and "bill_photo_required" in d:
+                out["bill_photo_required"] = bool(d["bill_photo_required"])
+        except Exception:
+            pass
+    return out
+
+
+async def save_logistics_settings(bill_photo_required: bool, actor: dict[str, Any]) -> dict[str, Any]:
+    import json
+
+    data = {"bill_photo_required": bool(bill_photo_required), "by": actor.get("username"), "at": _shp_now_iso()}
+    await execute(
+        "INSERT INTO chatbot_logs (user_id, raw_query, response_type) VALUES (%s, %s, %s)",
+        (actor.get("id"), json.dumps(data, ensure_ascii=False), LOGI_SETTINGS_EVENT),
+    )
+    return {"bill_photo_required": bool(bill_photo_required)}
 
 
 # ------------------------------------------------------------------ UO-20: OCR / accounting permission (per user, chatbot_logs, latest row wins)

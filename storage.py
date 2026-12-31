@@ -393,11 +393,11 @@ async def delete_product_image_if_owned(settings: Any, image_url: str) -> None:
 
 # ------------------------------------------------------------------ UO-19: logistics packing / POD photos
 def logistics_storage_path(shipment_id: str, kind: str, ext: str) -> str:
-    """Object path inside the bucket: logistics/<shipment_id>/<packing|pod>/<name>.<ext>"""
+    """Object path inside the bucket: logistics/<shipment_id>/<packing|pod|bill>/<name>.<ext>"""
     ext = ext.lower().lstrip(".")
     if ext not in ("jpg", "png", "webp"):
         raise ValueError("unsupported extension")
-    if kind not in ("packing", "pod"):
+    if kind not in ("packing", "pod", "bill"):
         raise ValueError("unsupported kind")
     sid = _UNSAFE_RE.sub("-", (shipment_id or "").strip()).strip("-._")[:40] or "shipment"
     return f"logistics/{sid}/{kind}/{kind}-{int(time.time())}-{secrets.token_hex(4)}.{ext}"

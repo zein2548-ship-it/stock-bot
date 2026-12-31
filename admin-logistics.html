@@ -153,6 +153,10 @@
     </nav>
     <main class="page">
       <div id="pageError" class="banner" role="alert" hidden></div>
+      <div id="logiSettings" class="card" style="margin-bottom:12px;padding:10px 14px">
+        <label class="switch"><input id="billRequiredToggle" type="checkbox" checked /> 📄 บังคับแนบรูปบิลจัดของตอนสร้างเอกสารจัดส่ง</label>
+        <span class="hint" id="billRequiredHint">ค่าเริ่มต้น: บังคับ · เปลี่ยนได้เฉพาะผู้ดูแลระบบ · ถ้าไม่ได้แนบตอนสร้าง สามารถแนบภายหลังในหน้ารายละเอียดได้</span>
+      </div>
       <div id="storageNotice" class="banner info" hidden>📷 ยังไม่ได้ตั้งค่า Supabase Storage จึงอัปโหลดรูปจากมือถือไม่ได้ — ใช้วิธีวางลิงก์รูป https:// แทนได้</div>
       <div id="pills" class="pills" role="tablist"></div>
       <div class="toolbar">
@@ -189,6 +193,18 @@
         <div><label for="cTracking">ทะเบียนรถ/เลขพัสดุ</label><input id="cTracking" maxlength="100" /></div>
       </div>
       <label for="cNote">หมายเหตุ (ภายใน)</label><textarea id="cNote" maxlength="1000"></textarea>
+      <label for="cBoxes">📦 จำนวนกล่อง (ต่อบิล)</label>
+      <input id="cBoxes" type="number" min="1" max="999" step="1" value="1" inputmode="numeric" />
+      <div class="section-title" id="cBillTitle">📄 รูปบิลจัดของ (1–3 รูป)</div>
+      <p class="hint" id="cBillHint">ถ่ายหรือเลือกรูปบิลจัดของตั้งแต่ตอนสร้างเอกสาร ระบบจะย่อรูปอัตโนมัติก่อนเก็บ</p>
+      <div class="actions">
+        <button type="button" class="btn small" id="cBillCameraBtn">📷 ถ่ายรูปบิลจัดของ</button>
+        <button type="button" class="btn small" id="cBillGalleryBtn">🖼️ เลือกรูปบิลจัดของ</button>
+      </div>
+      <div class="row" style="margin-top:6px"><input id="cBillUrl" placeholder="หรือวางลิงก์รูปบิลจัดของ https://" /><button type="button" class="btn small" id="cBillUrlBtn">เพิ่มลิงก์</button></div>
+      <div id="cBillPreview" class="photos"></div>
+      <input id="cBillCamera" type="file" accept="image/*" capture="environment" hidden />
+      <input id="cBillGallery" type="file" accept="image/*" multiple hidden />
       <div class="modal-actions">
         <button type="button" class="btn" data-close="createDialog">ยกเลิก</button>
         <button id="createSaveBtn" data-perm="logistics.manage" type="submit" class="btn primary">สร้างรายการ (รอแพ็ก)</button>
@@ -215,6 +231,12 @@
       <label for="eAddress">ที่อยู่จัดส่ง (ภายใน)</label><textarea id="eAddress" maxlength="500"></textarea>
       <label for="eItems">รายการสินค้า</label><textarea id="eItems" maxlength="2000"></textarea>
       <label for="eNote">หมายเหตุ (ภายใน — ไม่แสดงให้ลูกค้า)</label><textarea id="eNote" maxlength="1000"></textarea>
+      <div class="grid2">
+        <div><label for="eBoxes">📦 จำนวนกล่อง</label><input id="eBoxes" type="number" min="1" max="999" step="1" inputmode="numeric" /></div>
+        <div><label for="eBoxesRecv">กล่องที่ได้รับ (POD — ไม่บังคับ)</label><input id="eBoxesRecv" type="number" min="1" max="999" step="1" inputmode="numeric" placeholder="เว้นว่างถ้ายังไม่ยืนยัน" /></div>
+      </div>
+      <p class="hint" id="boxMismatch" hidden style="color:#b91c1c;font-weight:700"></p>
+      <p class="hint" id="boxLabels"></p>
       <label class="switch"><input id="eShowPod" type="checkbox" /> แสดงรูปส่งของ (POD) ให้ลูกค้าเห็นในหน้าติดตาม</label>
       <div class="modal-actions">
         <button type="button" class="btn primary" id="editSaveBtn" data-perm="logistics.manage">💾 บันทึก</button>
@@ -228,7 +250,16 @@
       </div>
       <p class="hint">เมื่อเปลี่ยนลิงก์ ลิงก์เดิมที่ส่งให้ลูกค้าจะใช้ไม่ได้ทันที</p>
 
+      <div class="section-title">📄 รูปบิลจัดของ</div>
+      <div class="actions">
+        <button type="button" class="btn small" data-pick="bill-camera">📷 ถ่ายรูป</button>
+        <button type="button" class="btn small" data-pick="bill-gallery">🖼️ เลือกจากคลังภาพ</button>
+      </div>
+      <div class="row" style="margin-top:6px"><input id="billUrl" placeholder="หรือวางลิงก์รูป https://" /><button type="button" class="btn small" data-addurl="bill">เพิ่มลิงก์</button></div>
+      <div id="billPhotos" class="photos"></div>
+
       <div class="section-title">📦 รูปแพ็ก (Packing)</div>
+      <div class="row" style="margin-top:6px"><label for="packingBoxNo" style="margin:0">ติดป้ายกล่องที่</label><select id="packingBoxNo" style="width:auto"><option value="">ไม่ระบุกล่อง</option></select></div>
       <div class="actions">
         <button type="button" class="btn small" data-pick="packing-camera">📷 ถ่ายรูป</button>
         <button type="button" class="btn small" data-pick="packing-gallery">🖼️ เลือกจากคลังภาพ</button>
@@ -243,6 +274,8 @@
       </div>
       <div class="row" style="margin-top:6px"><input id="podUrl" placeholder="หรือวางลิงก์รูป https://" /><button type="button" class="btn small" data-addurl="pod">เพิ่มลิงก์</button></div>
       <div id="podPhotos" class="photos"></div>
+      <input id="billCamera" type="file" accept="image/*" capture="environment" hidden />
+      <input id="billGallery" type="file" accept="image/*" multiple hidden />
       <input id="packingCamera" type="file" accept="image/*" capture="environment" hidden />
       <input id="packingGallery" type="file" accept="image/*" multiple hidden />
       <input id="podCamera" type="file" accept="image/*" capture="environment" hidden />
@@ -337,7 +370,7 @@
         kv(c, "ผู้รับ", sh.recipient_name);
         kv(c, "ผู้ขนส่ง", [sh.carrier_or_driver, sh.tracking_no].filter(Boolean).join(" · "));
         kv(c, "สินค้า", sh.items_summary);
-        c.appendChild(el("div", "hint", "รูปแพ็ก " + (sh.packing_photos || []).length + " · รูปส่งของ " + (sh.pod_photos || []).length + " · อัปเดต " + (sh.updated_at_display || "-")));
+        c.appendChild(el("div", "hint", "กล่อง " + (sh.box_count || 1) + " · บิลจัดของ " + (sh.bill_photos || []).length + " · รูปแพ็ก " + (sh.packing_photos || []).length + " · รูปส่งของ " + (sh.pod_photos || []).length + (sh.box_mismatch ? " · ⚠️ กล่องไม่ตรง" : "") + " · อัปเดต " + (sh.updated_at_display || "-")));
         if (sh.status === "issue") c.appendChild(el("div", "issue-note", "⚠️ ติดปัญหา/เลื่อนส่ง" + (sh.note ? ": " + sh.note : "")));
         var acts = el("div", "actions");
         var nx = NEXT[sh.status];
@@ -393,6 +426,9 @@
       // create
       function openCreate() {
         ["cRef", "cProject", "cCustomer", "cRecipient", "cPhone", "cAddress", "cItems", "cCarrier", "cTracking", "cNote"].forEach(function (id) { $(id).value = ""; });
+        $("cBoxes").value = "1";
+        state.billDraft = [];
+        renderBillDraft();
         showBanner("createError", "");
         $("lookupHint").textContent = "กด \"ดึงข้อมูล\" เพื่อเติมรายการสินค้า/โครงการ/ลูกค้าจากประวัติสต็อกหรือการจองของเลขเอกสารนี้";
         $("createDialog").showModal();
@@ -418,8 +454,11 @@
           customer_name: $("cCustomer").value.trim() || null, recipient_name: $("cRecipient").value.trim() || null,
           recipient_phone: $("cPhone").value.trim() || null, delivery_address: $("cAddress").value.trim() || null,
           items_summary: $("cItems").value.trim() || null, carrier_or_driver: $("cCarrier").value.trim() || null,
-          tracking_no: $("cTracking").value.trim() || null, note: $("cNote").value.trim() || null };
+          tracking_no: $("cTracking").value.trim() || null, note: $("cNote").value.trim() || null,
+          box_count: Number($("cBoxes").value || 1), bill_photos: (state.billDraft || []).map(function (b) { return b.payload; }) };
         if (!body.ref_no && !body.customer_name && !body.project_name) { showBanner("createError", "กรุณากรอกเลขที่เอกสาร หรือชื่อลูกค้า/โครงการ"); return; }
+        if (!Number.isInteger(body.box_count) || body.box_count < 1) { showBanner("createError", "จำนวนกล่องต้องเป็นจำนวนเต็มตั้งแต่ 1 ขึ้นไป"); return; }
+        if (state.billRequired && !(state.billDraft || []).length) { showBanner("createError", "กรุณาแนบรูปบิลจัดของ 1–3 รูปก่อนสร้างเอกสารจัดส่ง"); return; }
         $("createSaveBtn").disabled = true;
         try {
           var d = await api("/api/admin/logistics/shipments", { method: "POST", body: body });
@@ -454,15 +493,24 @@
                     eCarrier: "carrier_or_driver", eTracking: "tracking_no", eAddress: "delivery_address", eItems: "items_summary", eNote: "note" };
         Object.keys(map).forEach(function (id) { $(id).value = sh[map[id]] || ""; });
         $("eShowPod").checked = !!sh.show_pod_public;
+        $("eBoxes").value = String(sh.box_count || 1);
+        $("eBoxesRecv").value = sh.boxes_received === null || sh.boxes_received === undefined ? "" : String(sh.boxes_received);
+        $("boxMismatch").hidden = !sh.box_mismatch;
+        $("boxMismatch").textContent = sh.box_mismatch ? ("⚠️ จำนวนกล่องที่ได้รับ (" + sh.boxes_received + ") ไม่ตรงกับจำนวนกล่องของบิล (" + (sh.box_count || 1) + ")") : "";
+        $("boxLabels").textContent = (sh.box_count || 1) > 1 ? ("ป้ายกล่อง: " + (sh.box_labels || []).join(" · ")) : "";
+        var bsel = $("packingBoxNo");
+        bsel.textContent = "";
+        var o0 = el("option", "", "ไม่ระบุกล่อง"); o0.value = ""; bsel.appendChild(o0);
+        for (var bi = 1; bi <= (sh.box_count || 1); bi++) { var ob = el("option", "", "กล่อง " + bi + "/" + (sh.box_count || 1)); ob.value = String(bi); bsel.appendChild(ob); }
         $("trackLink").value = trackUrl(sh);
-        renderPhotos("packing"); renderPhotos("pod");
+        renderPhotos("bill"); renderPhotos("packing"); renderPhotos("pod");
         var ul = $("historyList"); clear(ul);
         (sh.history || []).forEach(function (e) {
           var li = el("li");
           var txt = (e.at_display || "") + " · " + (EVENT_TH[e.event] || e.event);
           if (e.event === "status") txt += ": " + (STATUS_TH[e.from_status] || e.from_status || "-") + " → " + (e.status_label || "");
           else if (e.event === "create") txt += ": " + (e.status_label || "");
-          if (e.kind) txt += " (" + (e.kind === "packing" ? "รูปแพ็ก" : "รูปส่งของ") + ")";
+          if (e.kind) txt += " (" + (e.kind === "packing" ? "รูปแพ็ก" : (e.kind === "bill" ? "รูปบิลจัดของ" : "รูปส่งของ")) + ")";
           txt += " · โดย " + (e.by_name || e.by || "-") + (e.source === "line" ? " (LINE)" : "");
           li.textContent = txt;
           ul.appendChild(li);
@@ -473,12 +521,12 @@
         ((state.current && state.current[kind + "_photos"]) || []).forEach(function (p) {
           var d = el("div", "photo");
           var a = el("a"); a.href = p.url; a.target = "_blank"; a.rel = "noopener noreferrer";
-          var img = el("img"); img.src = p.url; img.alt = kind === "packing" ? "รูปแพ็ก" : "รูปส่งของ"; img.loading = "lazy";
+          var img = el("img"); img.src = p.url; img.alt = kind === "packing" ? "รูปแพ็ก" : (kind === "bill" ? "รูปบิลจัดของ" : "รูปส่งของ"); img.loading = "lazy";
           a.appendChild(img); d.appendChild(a);
           var del = el("button", "", "ลบ"); del.type = "button";
           del.addEventListener("click", function () { deletePhoto(kind, p); });
           d.appendChild(del);
-          d.appendChild(el("div", "meta", (p.uploaded_at_display || "") + (p.uploaded_by ? " · " + p.uploaded_by : "")));
+          d.appendChild(el("div", "meta", (p.box_no ? ("กล่อง " + p.box_no + "/" + ((state.current && state.current.box_count) || 1) + " · ") : "") + (p.uploaded_at_display || "") + (p.uploaded_by ? " · " + p.uploaded_by : "")));
           box.appendChild(d);
         });
       }
@@ -487,7 +535,8 @@
         var body = { status: $("eStatus").value, ref_no: $("eRef").value.trim(), project_name: $("eProject").value.trim(),
           customer_name: $("eCustomer").value.trim(), recipient_name: $("eRecipient").value.trim(), recipient_phone: $("ePhone").value.trim(),
           carrier_or_driver: $("eCarrier").value.trim(), tracking_no: $("eTracking").value.trim(), delivery_address: $("eAddress").value.trim(),
-          items_summary: $("eItems").value.trim(), note: $("eNote").value.trim(), show_pod_public: $("eShowPod").checked };
+          items_summary: $("eItems").value.trim(), note: $("eNote").value.trim(), show_pod_public: $("eShowPod").checked,
+          box_count: Number($("eBoxes").value || 1), boxes_received: $("eBoxesRecv").value.trim() === "" ? null : Number($("eBoxesRecv").value) };
         $("editSaveBtn").disabled = true;
         try {
           var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id), { method: "PATCH", body: body });
@@ -548,7 +597,9 @@
           try {
             var blob = await compressImage(files[i]);
             var b64 = await blobToBase64(blob);
-            var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/photos", { method: "POST", body: { kind: kind, data_base64: b64 } });
+            var bodyUp = { kind: kind, data_base64: b64 };
+            if (kind === "packing" && $("packingBoxNo").value) bodyUp.box_no = Number($("packingBoxNo").value);
+            var d = await api("/api/admin/logistics/shipments/" + encodeURIComponent(sh.shipment_id) + "/photos", { method: "POST", body: bodyUp });
             state.current = d.shipment; fillEdit();
           } catch (err) { handleErr(err, "editError"); break; }
         }
@@ -606,7 +657,7 @@
         if (pk) { var parts = pk.getAttribute("data-pick").split("-"); var inp2 = $(parts[0] + (parts[1] === "camera" ? "Camera" : "Gallery")); inp2.value = ""; inp2.click(); }
         var au = t.closest("[data-addurl]"); if (au) addUrl(au.getAttribute("data-addurl"));
       });
-      [["packingCamera", "packing"], ["packingGallery", "packing"], ["podCamera", "pod"], ["podGallery", "pod"]].forEach(function (pair) {
+      [["billCamera", "bill"], ["billGallery", "bill"], ["packingCamera", "packing"], ["packingGallery", "packing"], ["podCamera", "pod"], ["podGallery", "pod"]].forEach(function (pair) {
         $(pair[0]).addEventListener("change", function (ev) { uploadFiles(pair[1], ev.target.files); });
       });
       $("loginForm").addEventListener("submit", async function (ev) {
@@ -626,6 +677,60 @@
       $("searchBox").addEventListener("input", function () { clearTimeout(state.timer); state.timer = setTimeout(load, 300); });
       $("newBtn").addEventListener("click", openCreate);
       $("lookupBtn").addEventListener("click", lookupRef);
+      state.billDraft = [];
+      state.billRequired = true;
+      function renderBillDraft() {
+        var box = $("cBillPreview"); clear(box);
+        (state.billDraft || []).forEach(function (b, i) {
+          var d = el("div", "photo");
+          var img = el("img"); img.src = b.preview; img.alt = "รูปบิลจัดของ";
+          d.appendChild(img);
+          var del = el("button", "", "ลบ"); del.type = "button";
+          del.addEventListener("click", function () { state.billDraft.splice(i, 1); renderBillDraft(); });
+          d.appendChild(del);
+          box.appendChild(d);
+        });
+      }
+      async function addBillDraftFiles(files) {
+        files = Array.prototype.slice.call(files || []);
+        for (var i = 0; i < files.length; i++) {
+          if ((state.billDraft || []).length >= 3) { showBanner("createError", "แนบรูปบิลจัดของได้ไม่เกิน 3 รูป"); break; }
+          var blob = await compressImage(files[i]);
+          var b64 = await blobToBase64(blob);
+          state.billDraft.push({ payload: { data_base64: b64 }, preview: URL.createObjectURL(blob) });
+        }
+        renderBillDraft();
+      }
+      $("cBillCameraBtn").addEventListener("click", function () { $("cBillCamera").click(); });
+      $("cBillGalleryBtn").addEventListener("click", function () { $("cBillGallery").click(); });
+      $("cBillCamera").addEventListener("change", function () { addBillDraftFiles(this.files); this.value = ""; });
+      $("cBillGallery").addEventListener("change", function () { addBillDraftFiles(this.files); this.value = ""; });
+      $("cBillUrlBtn").addEventListener("click", function () {
+        var url = $("cBillUrl").value.trim();
+        if (!/^https:\/\/\S+$/i.test(url)) { showBanner("createError", "ลิงก์รูปต้องขึ้นต้นด้วย https:// และไม่มีช่องว่าง"); return; }
+        if ((state.billDraft || []).length >= 3) { showBanner("createError", "แนบรูปบิลจัดของได้ไม่เกิน 3 รูป"); return; }
+        state.billDraft.push({ payload: { image_url: url }, preview: url });
+        $("cBillUrl").value = "";
+        renderBillDraft();
+      });
+      async function loadLogiSettings() {
+        try {
+          var d = await api("/api/admin/logistics/settings");
+          state.billRequired = !!d.bill_photo_required;
+          $("billRequiredToggle").checked = state.billRequired;
+          $("billRequiredToggle").disabled = !d.canEdit;
+          $("cBillTitle").textContent = state.billRequired ? "📄 รูปบิลจัดของ (1–3 รูป) * จำเป็น" : "📄 รูปบิลจัดของ (1–3 รูป, ไม่บังคับ)";
+        } catch (e) {}
+      }
+      $("billRequiredToggle").addEventListener("change", async function () {
+        try {
+          var d = await api("/api/admin/logistics/settings", { method: "PUT", body: { bill_photo_required: $("billRequiredToggle").checked } });
+          state.billRequired = !!d.bill_photo_required;
+          toast(state.billRequired ? "ตั้งค่า: บังคับแนบรูปบิลจัดของตอนสร้างเอกสาร" : "ตั้งค่า: ไม่บังคับแนบรูปบิลจัดของ (แนบภายหลังได้)", "ok");
+        } catch (err) { $("billRequiredToggle").checked = state.billRequired; toast(err.message || "บันทึกการตั้งค่าไม่สำเร็จ", "err"); }
+      });
+      loadLogiSettings();
+
       $("createForm").addEventListener("submit", createShipment);
       $("editSaveBtn").addEventListener("click", saveEdit);
       $("copyLinkBtn").addEventListener("click", function () { copyText($("trackLink").value); });

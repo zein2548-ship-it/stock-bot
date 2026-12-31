@@ -65,14 +65,24 @@
         <div id="issueBox" class="issue-box" hidden>⚠️ การจัดส่งติดปัญหาหรือมีการเลื่อนส่ง กรุณาติดต่อเจ้าหน้าที่</div>
         <div id="carrier" class="kv"></div>
         <div id="tracking" class="kv"></div>
+        <div id="boxes" class="kv"></div>
+        <div id="boxesRecv" class="kv"></div>
         <div class="muted" id="updated" style="margin-top:8px"></div>
       </div>
       <div class="card">
         <h2>🕒 ประวัติสถานะ</h2>
         <ul id="timeline" class="timeline"></ul>
       </div>
+      <div class="card" id="billCard" hidden>
+        <h2>📄 รูปบิลจัดของ</h2>
+        <div id="billPhotos" class="photos"></div>
+      </div>
+      <div class="card" id="packCard" hidden>
+        <h2>📦 รูปแพ็ก (Packing)</h2>
+        <div id="packPhotos" class="photos"></div>
+      </div>
       <div class="card" id="podCard" hidden>
-        <h2>📬 รูปหลักฐานการส่งของ</h2>
+        <h2>🚚 รูปส่งของ (POD)</h2>
         <div id="podPhotos" class="photos"></div>
       </div>
     </section>
@@ -104,20 +114,33 @@
         $("issueBox").hidden = !sh.issue;
         kv("carrier", "ผู้ขนส่ง/คนขับ", sh.carrier_or_driver);
         kv("tracking", "ทะเบียนรถ/เลขพัสดุ", sh.tracking_no);
+        var boxes = Number(sh.box_count || 1);
+        kv("boxes", "จำนวนกล่อง", boxes + " กล่อง" + (boxes > 1 ? " (กล่อง 1/" + boxes + " – " + boxes + "/" + boxes + ")" : ""));
+        if (sh.boxes_received !== null && sh.boxes_received !== undefined && sh.boxes_received !== "") {
+          kv("boxesRecv", "กล่องที่ได้รับ", sh.boxes_received + " กล่อง" + (sh.box_mismatch ? " ⚠️ ไม่ตรงกับจำนวนกล่อง" : " ✅ ตรงกัน"));
+        }
         $("updated").textContent = "อัปเดตล่าสุด " + (sh.updated_at_display || "-");
         var ul = $("timeline"); while (ul.firstChild) ul.removeChild(ul.firstChild);
         (sh.timeline || []).forEach(function (t) {
           var li = el("li"); li.appendChild(el("strong", "", t.label || "")); li.appendChild(el("span", "t", t.at_display || "")); ul.appendChild(li);
         });
+        function fillPhotos(boxId, cardId, items, alt, boxesTotal) {
+          var box = $(boxId); while (box.firstChild) box.removeChild(box.firstChild);
+          (items || []).forEach(function (it) {
+            var u = typeof it === "string" ? it : (it && it.url);
+            if (!/^https:\/\//i.test(u || "")) return;
+            var a = el("a"); a.href = u; a.target = "_blank"; a.rel = "noopener noreferrer";
+            var img = el("img"); img.src = u; img.alt = alt; img.loading = "lazy";
+            a.appendChild(img);
+            if (it && typeof it === "object" && it.box_no) a.appendChild(el("div", "muted", "กล่อง " + it.box_no + "/" + boxesTotal));
+            box.appendChild(a);
+          });
+          $(cardId).hidden = !box.childNodes.length;
+        }
+        fillPhotos("billPhotos", "billCard", sh.bill_photos || [], "รูปบิลจัดของ", boxes);
+        fillPhotos("packPhotos", "packCard", sh.packing_photos || [], "รูปแพ็ก", boxes);
         var photos = sh.show_pod_public ? (sh.pod_photos || []) : [];
-        var box = $("podPhotos"); while (box.firstChild) box.removeChild(box.firstChild);
-        photos.forEach(function (u) {
-          if (!/^https:\/\//i.test(u)) return;
-          var a = el("a"); a.href = u; a.target = "_blank"; a.rel = "noopener noreferrer";
-          var img = el("img"); img.src = u; img.alt = "รูปหลักฐานการส่งของ"; img.loading = "lazy";
-          a.appendChild(img); box.appendChild(a);
-        });
-        $("podCard").hidden = !(sh.show_pod_public && box.childNodes.length);
+        fillPhotos("podPhotos", "podCard", photos, "รูปหลักฐานการส่งของ", boxes);
         $("loading").hidden = true; $("notFound").hidden = true; $("detail").hidden = false;
       }
 

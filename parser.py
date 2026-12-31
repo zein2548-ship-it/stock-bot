@@ -638,6 +638,10 @@ LOGI_CREATE_PREFIXES = ("สร้างส่ง", "สร้างจัดส
 LOGI_STATUS_PREFIXES = ("สถานะส่ง", "สถานะจัดส่ง", "สถานะแพ็ก")
 LOGI_PHOTO_PACK_PREFIXES = ("แนบรูปแพ็ก", "แนบรูปแพ็ค", "แนบรูปการแพ็ก")
 LOGI_PHOTO_POD_PREFIXES = ("แนบรูปส่ง", "แนบรูปส่งของ", "แนบรูปจัดส่ง", "แนบpod")
+LOGI_PHOTO_BILL_PREFIXES = ("แนบบิลจัดของ", "แนบรูปบิลจัดของ", "แนบรูปบิล", "เพิ่มบิลจัดของ")
+LOGI_BOX_PREFIXES = ("จำนวนกล่อง", "ตั้งจำนวนกล่อง")
+LOGI_BOX_RECV_PREFIXES = ("กล่องที่ได้รับ", "รับกล่อง", "ยืนยันจำนวนกล่อง")
+LOGI_SETTINGS_WORDS = {"ตั้งค่าจัดส่ง", "ตั้งค่าการจัดส่ง", "ตั้งค่าบิลจัดของ"}
 LOGI_CREATE_USAGE = "รูปแบบไม่ถูกต้อง พิมพ์เช่น: สร้างส่ง PO-001 โครงการบ้านคุณเอ"
 LOGI_STATUS_USAGE = "กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: สถานะส่ง PO-001 หรือ สถานะส่ง SHP-261224-AB12"
 
@@ -657,12 +661,22 @@ def _parse_logistics(cleaned: str, low: str) -> Command | None:
         if not toks:
             return Command("logi_status", error=LOGI_STATUS_USAGE)
         return Command("logi_status", query=toks[0])
-    for kind, prefixes in (("packing", LOGI_PHOTO_PACK_PREFIXES), ("pod", LOGI_PHOTO_POD_PREFIXES)):
+    if low in LOGI_SETTINGS_WORDS or any(low.startswith(w + " ") for w in LOGI_SETTINGS_WORDS):
+        return Command("logi_settings")
+    for kind, prefixes in (("box", LOGI_BOX_PREFIXES), ("boxrecv", LOGI_BOX_RECV_PREFIXES)):
+        rest = _starts_with_prefix(cleaned, prefixes)
+        if rest is not None:
+            toks = rest.split()
+            if len(toks) < 2:
+                return Command("logi_boxes", error="รูปแบบไม่ถูกต้อง พิมพ์เช่น: จำนวนกล่อง SHP-... 3", query=kind)
+            return Command("logi_boxes", query=kind, ref_no=toks[0], note=toks[1])
+    for kind, prefixes in (("packing", LOGI_PHOTO_PACK_PREFIXES), ("pod", LOGI_PHOTO_POD_PREFIXES),
+                           ("bill", LOGI_PHOTO_BILL_PREFIXES)):
         rest = _starts_with_prefix(cleaned, prefixes)
         if rest is not None:
             toks = rest.split()
             if not toks:
-                verb = "แนบรูปแพ็ก" if kind == "packing" else "แนบรูปส่ง"
+                verb = {"packing": "แนบรูปแพ็ก", "pod": "แนบรูปส่ง", "bill": "แนบบิลจัดของ"}[kind]
                 return Command("logi_photo", error=f"กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: {verb} PO-001",
                                query=kind)
             return Command("logi_photo", query=kind, ref_no=toks[0])

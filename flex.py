@@ -1563,9 +1563,74 @@ def _logi_lines(sh: dict[str, Any]) -> list[dict[str, Any]]:
     carrier = " · ".join(x for x in (sh.get("carrier_or_driver"), sh.get("tracking_no")) if x)
     if carrier:
         rows.append(_txt(f"ผู้ขนส่ง/ทะเบียน: {_short_text(carrier, 60)}", size="xs", margin="xs"))
-    rows.append(_txt(f"รูปแพ็ก {len(sh.get('packing_photos') or [])} รูป · รูปส่งของ {len(sh.get('pod_photos') or [])} รูป",
-                     size="xs", color=MUTED, margin="xs"))
+    boxes = _logi_box_count(sh)
+    box_line = f"📦 จำนวนกล่อง: {boxes} กล่อง"
+    if boxes > 1:
+        box_line += f" (กล่อง 1/{boxes} – {boxes}/{boxes})"
+    rows.append(_txt(box_line, size="xs", margin="xs", weight="bold"))
+    rec = sh.get("boxes_received")
+    if rec not in (None, ""):
+        try:
+            mismatch = int(rec) != boxes
+        except (TypeError, ValueError):
+            mismatch = False
+        rows.append(_txt(f"กล่องที่ได้รับ: {rec} กล่อง" + (" ⚠️ ไม่ตรงกับจำนวนกล่อง" if mismatch else " ✅ ตรงกัน"),
+                         size="xs", color="#DC2626" if mismatch else "#059669", margin="xs", wrap=True))
+    rows.append(_txt(
+        f"📄 บิลจัดของ {len(sh.get('bill_photos') or [])} รูป · 📦 รูปแพ็ก {len(sh.get('packing_photos') or [])} รูป · "
+        f"🚚 รูปส่งของ {len(sh.get('pod_photos') or [])} รูป",
+        size="xs", color=MUTED, margin="xs", wrap=True))
     return rows
+
+
+def _logi_box_count(sh: dict[str, Any]) -> int:
+    try:
+        return max(1, int(sh.get("box_count") or 1))
+    except (TypeError, ValueError):
+        return 1
+
+
+def _logi_photo_url(p: Any) -> str:
+    if isinstance(p, dict):
+        return str(p.get("url") or "")
+    return str(p or "")
+
+
+def _logi_photo_sections(sh: dict[str, Any]) -> list[dict[str, Any]]:
+    """Separate thumbnail rows: picking bill, packing, POD. URLs only, so the bubble stays small."""
+    out: list[dict[str, Any]] = []
+    sections = (
+        ("📄 รูปบิลจัดของ", sh.get("bill_photos") or [], False),
+        ("📦 รูปแพ็ก (Packing)", sh.get("packing_photos") or [], True),
+        ("🚚 รูปส่งของ (POD)", sh.get("pod_photos") or [], False),
+    )
+    for title, photos, show_box in sections:
+        out.append({"type": "separator", "margin": "md"})
+        out.append(_txt(f"{title} · {len(photos)} รูป", size="xs", weight="bold", margin="md"))
+        urls = []
+        for ph in photos:
+            u = _logi_photo_url(ph)
+            if u.startswith("https://"):
+                urls.append((u, ph.get("box_no") if isinstance(ph, dict) else None))
+        if not urls:
+            out.append(_txt("ยังไม่มีรูป", size="xxs", color=MUTED, margin="xs"))
+            continue
+        row: list[dict[str, Any]] = []
+        for u, box_no in urls[:3]:
+            img: dict[str, Any] = {"type": "image", "url": u, "size": "full", "aspectRatio": "1:1",
+                                   "aspectMode": "cover",
+                                   "action": {"type": "uri", "label": "ดูรูป", "uri": u}}
+            if show_box and box_no:
+                row.append({"type": "box", "layout": "vertical", "flex": 1, "contents": [
+                    img, _txt(f"กล่อง {box_no}/{_logi_box_count(sh)}", size="xxs", color=MUTED, align="center")]})
+            else:
+                row.append(img)
+        while len(row) < 3:
+            row.append({"type": "box", "layout": "vertical", "flex": 1, "contents": [_txt(" ", size="xxs")]})
+        out.append({"type": "box", "layout": "horizontal", "spacing": "sm", "margin": "sm", "contents": row})
+        if len(urls) > 3:
+            out.append(_txt(f"+ อีก {len(urls) - 3} รูป — กดลิงก์ติดตามเพื่อดูรูปทั้งหมด", size="xxs", color=MUTED, margin="xs"))
+    return out
 
 
 def _logi_footer(buttons: list[dict[str, Any]] | None, track_url: str | None) -> dict[str, Any] | None:
@@ -1603,7 +1668,9 @@ def logistics_shipment_bubble(sh: dict[str, Any], buttons: list[dict[str, Any]] 
                 if h.get("event") == "create":
                     line += " (สร้างรายการ)"
                 body.append(_txt(line, size="xs", color=MUTED, margin="xs"))
-    bubble: dict[str, Any] = {"type": "bubble", "size": "kilo",
+    if timeline:
+        body += _logi_photo_sections(sh)
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega" if timeline else "kilo",
                               "body": {"type": "box", "layout": "vertical", "contents": body}}
     footer = _logi_footer(buttons, track_url)
     if footer:
@@ -1642,7 +1709,7 @@ def logistics_list_carousel(items: list[dict[str, Any]], counts: dict[str, int],
 
 def logistics_photo_added_card(sh: dict[str, Any], kind: str, url: str | None,
                                buttons: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    label = "รูปแพ็ก" if kind == "packing" else "รูปส่งของ (POD)"
+    label = {"packing": "รูปแพ็ก", "pod": "รูปส่งของ (POD)", "bill": "รูปบิลจัดของ"}.get(kind, "รูป")
     bubble = logistics_shipment_bubble(sh, buttons, None)
     bubble["header"] = {"type": "box", "layout": "vertical", "contents": [
         _txt(f"📸 แนบ{label}ให้ {sh.get('shipment_id')} แล้ว", weight="bold", size="sm", color=BRAND, wrap=True)]}
