@@ -477,6 +477,280 @@ def shipping_kpi_export_rows(kpi_data: dict[str, Any]) -> tuple[list[str], list[
 # ==================================================================
 # C) DAILY SALES REPORT BY CATEGORY (UO-48)
 # ==================================================================
+
+# ==================================================================
+# UO-52: Sales report periods
+# ==================================================================
+TH_MONTHS_SHORT = ("", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.",
+                   "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.")
+TH_MONTHS_FULL = ("", "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+                  "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม")
+EN_MONTHS_FULL = ("", "january", "february", "march", "april", "may", "june",
+                  "july", "august", "september", "october", "november", "december")
+SALES_PERIOD_TH = {"day": "รายวัน", "week": "รายสัปดาห์", "month": "รายเดือน", "year": "รายปี", "custom": "กำหนดเอง"}
+
+_MONTH_LOOKUP: dict[str, int] = {}
+for _i in range(1, 13):
+    for _nm in (TH_MONTHS_SHORT[_i], TH_MONTHS_SHORT[_i].replace(".", ""), TH_MONTHS_FULL[_i],
+                EN_MONTHS_FULL[_i], EN_MONTHS_FULL[_i][:3]):
+        _MONTH_LOOKUP[_nm.lower()] = _i
+_MONTH_RE = "(?:" + "|".join(re.escape(n) for n in sorted(_MONTH_LOOKUP, key=len, reverse=True)) + ")"
+_YEAR_RE = r"(?:(?:พ\.?ศ\.?|ค\.?ศ\.?)\s*)?\d{2,4}"
+_SALES_DATE_RE = (
+    r"(?:\d{4}-\d{1,2}-\d{1,2}"
+    r"|\d{1,2}/\d{1,2}/\d{2,4}"
+    r"|\d{1,2}-\d{1,2}-\d{4}"
+    r"|\d{1,2}\s*" + _MONTH_RE + r"\s*" + _YEAR_RE + r")"
+)
+
+
+def _sales_year(raw: str | int) -> int:
+    t = str(raw).strip().lower()
+    t = re.sub(r"^(?:พ\.?ศ\.?|ค\.?ศ\.?)\s*", "", t)
+    if not t.isdigit():
+        raise ValueError("ปีไม่ถูกต้อง")
+    y = int(t)
+    if len(t) == 2:
+        y += 2500
+    if y > 2400:
+        y -= 543
+    if not 1900 <= y <= 2200:
+        raise ValueError("ปีไม่ถูกต้อง")
+    return y
+
+
+def _thai_digits(s: str) -> str:
+    return s.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+
+
+def parse_sales_date(raw: str | None, fallback: date | None = None) -> date:
+    base = fallback or today_bkk()
+    s = _thai_digits((raw or "").strip()).lower()
+    try:
+        if not s or s in ("today", "วันนี้"):
+            d = base
+        elif s in ("yesterday", "เมื่อวาน", "เมื่อวานนี้"):
+            d = base - timedelta(days=1)
+        elif (m := re.fullmatch(r"(\d{4})-(\d{1,2})-(\d{1,2})", s)):
+            d = date(_sales_year(m.group(1)), int(m.group(2)), int(m.group(3)))
+        elif (m := re.fullmatch(r"(\d{1,2})[/-](\d{1,2})[/-](\d{2,4})", s)):
+            d = date(_sales_year(m.group(3)), int(m.group(2)), int(m.group(1)))
+        elif (m := re.fullmatch(r"(\d{1,2})\s*(" + _MONTH_RE + r")\s*(" + _YEAR_RE + r")", s)):
+            d = date(_sales_year(m.group(3)), _MONTH_LOOKUP[m.group(2)], int(m.group(1)))
+        else:
+            raise ValueError("รูปแบบวันที่ไม่ถูกต้อง (ใช้ YYYY-MM-DD, วัน/เดือน/ปี หรือ 1 ม.ค. 2570)")
+    except ValueError as exc:
+        if any("ก" <= ch <= "๙" for ch in str(exc)):
+            raise
+        raise ValueError("วันที่ไม่ถูกต้อง: " + s) from None
+    if not 1900 <= d.year <= 2200:
+        raise ValueError("ปีไม่ถูกต้อง")
+    return d
+
+
+def _month_end(y: int, m: int) -> date:
+    import calendar
+    return date(y, m, calendar.monthrange(y, m)[1])
+
+
+def _shift_month(y: int, m: int, delta: int) -> tuple[int, int]:
+    idx = y * 12 + (m - 1) + delta
+    return idx // 12, idx % 12 + 1
+
+
+def _short_be(d: date) -> str:
+    return f"{d.day} {TH_MONTHS_SHORT[d.month]} {d.year + 543}"
+
+
+def _sales_label(p: str, d1: date, d2: date) -> str:
+    if p == "day":
+        return _short_be(d1)
+    if p == "month":
+        return f"{TH_MONTHS_FULL[d1.month]} {d1.year + 543}"
+    if p == "year":
+        return f"ปี พ.ศ. {d1.year + 543}"
+    if d1 == d2:
+        return _short_be(d1)
+    return f"{_short_be(d1)} – {_short_be(d2)}"
+
+
+def _sales_bounds(p: str, anchor: date) -> tuple[date, date]:
+    if p == "day":
+        return anchor, anchor
+    if p == "week":
+        mon = anchor - timedelta(days=anchor.weekday())
+        return mon, mon + timedelta(days=6)
+    if p == "month":
+        return anchor.replace(day=1), _month_end(anchor.year, anchor.month)
+    if p == "year":
+        return date(anchor.year, 1, 1), date(anchor.year, 12, 31)
+    raise ValueError("ประเภทยังไม่รองรับ")
+
+
+def resolve_sales_period(
+    period: str | None = "day",
+    report_date: str | None = None,
+    date_from: str | None = None,
+    date_to: str | None = None,
+) -> dict[str, Any]:
+    """Resolve a sales report period in Bangkok time. Weeks start on Monday."""
+    p = (period or "day").strip().lower()
+    if p not in SALES_PERIOD_TH:
+        raise ValueError("ช่วงเวลาไม่ถูกต้อง (ใช้ day, week, month, year หรือ custom)")
+    raw = _thai_digits((report_date or "").strip())
+    try:
+        if p == "custom":
+            if not date_from or not date_to:
+                raise ValueError("กรุณาระบุวันที่เริ่มต้นและวันที่สิ้นสุด")
+            d1 = parse_sales_date(date_from)
+            d2 = parse_sales_date(date_to)
+            if d2 < d1:
+                raise ValueError("วันที่สิ้นสุดต้องไม่ก่อนวันที่เริ่มต้น")
+            if (d2 - d1).days + 1 > 3660:
+                raise ValueError("เลือกช่วงเวลาได้ครั้งละไม่เกิน 10 ปี")
+        else:
+            if p in ("week", "month", "year") or raw:
+                if p == "week" and (m := re.fullmatch(r"(\d{4})-[wW](\d{1,2})", raw)):
+                    anchor = date.fromisocalendar(_sales_year(m.group(1)), int(m.group(2)), 1)
+                elif p == "month" and (m := re.fullmatch(r"(\d{4})-(\d{1,2})", raw)):
+                    anchor = date(_sales_year(m.group(1)), int(m.group(2)), 1)
+                elif p == "year" and re.fullmatch(r"\d{4}", raw):
+                    anchor = date(_sales_year(raw), 1, 1)
+                else:
+                    anchor = parse_sales_date(raw)
+            else:
+                anchor = today_bkk()
+            d1, d2 = _sales_bounds(p, anchor)
+
+        days = (d2 - d1).days + 1
+        if p == "month":
+            y, mth = _shift_month(d1.year, d1.month, -1)
+            prev = (date(y, mth, 1), _month_end(y, mth))
+            y, mth = _shift_month(d1.year, d1.month, 1)
+            nxt = (date(y, mth, 1), _month_end(y, mth))
+        elif p == "year":
+            prev = (date(d1.year - 1, 1, 1), date(d1.year - 1, 12, 31))
+            nxt = (date(d1.year + 1, 1, 1), date(d1.year + 1, 12, 31))
+        else:
+            prev = (d1 - timedelta(days=days), d1 - timedelta(days=1))
+            nxt = (d2 + timedelta(days=1), d2 + timedelta(days=days))
+    except (OverflowError, ValueError) as exc:
+        if isinstance(exc, ValueError) and any("ก" <= ch <= "๙" for ch in str(exc)):
+            raise
+        raise ValueError("ช่วงวันที่ไม่ถูกต้อง") from None
+
+    return {
+        "period": p,
+        "period_type_label": SALES_PERIOD_TH[p],
+        "date_from": d1.isoformat(),
+        "date_to": d2.isoformat(),
+        "days": days,
+        "period_label": _sales_label(p, d1, d2),
+        "prev_from": prev[0].isoformat(),
+        "prev_to": prev[1].isoformat(),
+        "next_from": nxt[0].isoformat(),
+        "next_to": nxt[1].isoformat(),
+        "prev_label": _sales_label(p, prev[0], prev[1]),
+    }
+
+
+def parse_sales_line_query(raw: str | None) -> dict[str, str]:
+    """Convert a LINE sales command argument into compute_daily_sales_report period arguments."""
+    today = today_bkk()
+    s = _thai_digits(" ".join((raw or "today").split())).lower().strip()
+    rel = {
+        "today": ("day", today), "วันนี้": ("day", today),
+        "yesterday": ("day", today - timedelta(days=1)), "เมื่อวาน": ("day", today - timedelta(days=1)),
+        "สัปดาห์นี้": ("week", today), "อาทิตย์นี้": ("week", today),
+        "สัปดาห์ก่อน": ("week", today - timedelta(days=7)), "สัปดาห์ที่แล้ว": ("week", today - timedelta(days=7)),
+        "อาทิตย์ก่อน": ("week", today - timedelta(days=7)),
+        "เดือนนี้": ("month", today),
+        "เดือนก่อน": ("month", (today.replace(day=1) - timedelta(days=1))),
+        "เดือนที่แล้ว": ("month", (today.replace(day=1) - timedelta(days=1))),
+        "ปีนี้": ("year", today),
+        "ปีก่อน": ("year", today.replace(year=today.year - 1, day=1)),
+        "ปีที่แล้ว": ("year", today.replace(year=today.year - 1, day=1)),
+    }
+    compact = s.replace(" ", "")
+    if compact in rel:
+        p, d = rel[compact]
+        return {"period": p, "report_date": d.isoformat()}
+
+    m = re.fullmatch("(" + _SALES_DATE_RE + r")\s*(?:–|—|ถึง|to|~|-)\s*(" + _SALES_DATE_RE + ")", s)
+    if m:
+        return {"period": "custom", "date_from": parse_sales_date(m.group(1)).isoformat(),
+                "date_to": parse_sales_date(m.group(2)).isoformat()}
+    if re.fullmatch(_SALES_DATE_RE, s):
+        return {"period": "day", "report_date": parse_sales_date(s).isoformat()}
+
+    m = re.fullmatch(r"(?:เดือน\s*)?(" + _MONTH_RE + r")[\s/]*(" + _YEAR_RE + r")?", s)
+    if m:
+        y = _sales_year(m.group(2)) if m.group(2) else today.year
+        return {"period": "month", "report_date": date(y, _MONTH_LOOKUP[m.group(1)], 1).isoformat()}
+    m = re.fullmatch(r"(?:เดือน\s*)?(\d{4})-(\d{1,2})", s)
+    if m:
+        return {
+            "period": "month", "report_date": _safe_month(m.group(1), m.group(2))}
+    m = re.fullmatch(r"(?:เดือน\s*)?(\d{1,2})/(\d{4})", s)
+    if m:
+        return {"period": "month", "report_date": _safe_month(m.group(2), m.group(1))}
+    m = re.fullmatch(r"(?:ปี\s*)?((?:พ\.?ศ\.?|ค\.?ศ\.?)\s*)?(\d{4})", s)
+    if m:
+        return {"period": "year", "report_date": date(_sales_year(m.group(2)), 1, 1).isoformat()}
+    m = re.fullmatch(r"สัปดาห์\s*(" + _SALES_DATE_RE + ")", s)
+    if m:
+        return {"period": "week", "report_date": parse_sales_date(m.group(1)).isoformat()}
+    raise ValueError(
+        "ไม่เข้าใจช่วงเวลาที่ระบุ ลองพิมพ์ เช่น ยอดขายวันนี้, ยอดขายสัปดาห์นี้, ยอดขายเดือนนี้, "
+        "ยอดขายปีนี้, ยอดขาย 01/01/2570, ยอดขาย 01/01/2570-15/01/2570 หรือ ยอดขาย ม.ค. 2570"
+    )
+
+
+def _safe_month(y: str, m: str) -> str:
+    try:
+        return date(_sales_year(y), int(m), 1).isoformat()
+    except ValueError:
+        raise ValueError("เดือนหรือปีไม่ถูกต้อง") from None
+
+
+def sales_change_pct(cur: float, prev: float) -> float | None:
+    if not prev:
+        return 0.0 if not cur else None
+    return round((float(cur) - float(prev)) / abs(float(prev)) * 100.0, 1)
+
+
+def _sales_trend_buckets(info: dict[str, Any]) -> tuple[str, dict[str, dict[str, Any]], Any]:
+    p = info["period"]
+    d1 = date.fromisoformat(info["date_from"])
+    d2 = date.fromisoformat(info["date_to"])
+    buckets: dict[str, dict[str, Any]] = {}
+
+    def add(key: str, label: str, full: str) -> None:
+        buckets[key] = {"key": key, "label": label, "full_label": full, "qty": 0, "amount": 0.0, "transactions": 0, "_cost": 0.0}
+
+    if p == "day":
+        for h in range(24):
+            add(f"{h:02d}", f"{h:02d}", f"{h:02d}:00–{h:02d}:59")
+        return "hour", buckets, lambda dt: f"{dt.hour:02d}"
+    if p == "year" or (p == "custom" and info["days"] > 62):
+        y, m = d1.year, d1.month
+        while (y, m) <= (d2.year, d2.month):
+            label = TH_MONTHS_SHORT[m]
+            if p == "custom" and (d1.year != d2.year):
+                label += f" {(y + 543) % 100:02d}"
+            add(f"{y:04d}-{m:02d}", label, f"{TH_MONTHS_FULL[m]} {y + 543}")
+            y, m = _shift_month(y, m, 1)
+        return "month", buckets, lambda dt: f"{dt.year:04d}-{dt.month:02d}"
+    weekdays = ("จ.", "อ.", "พ.", "พฤ.", "ศ.", "ส.", "อา.")
+    cur = d1
+    while cur <= d2:
+        label = f"{weekdays[cur.weekday()]} {cur.day}" if p == "week" else (
+            str(cur.day) if p == "month" else f"{cur.day}/{cur.month}")
+        add(cur.isoformat(), label, _short_be(cur))
+        cur += timedelta(days=1)
+    return "day", buckets, lambda dt: dt.date().isoformat()
+
+
 async def compute_daily_sales_report(
     *,
     report_date: str | None = None,
@@ -489,13 +763,27 @@ async def compute_daily_sales_report(
     branch_code: str | None = None,
     visible_branches: set[str] | None = None,
     can_view_cost: bool = False,
+    period: str | None = "day",
+    date_from: str | None = None,
+    date_to: str | None = None,
 ) -> dict[str, Any]:
     await permissions.ensure_loaded()
     await branches.ensure_loaded()
-    d_str = parse_thai_or_iso_date(report_date)
+    info = resolve_sales_period(period, report_date, date_from, date_to)
+    d_str = info["date_from"]
     d_obj = date.fromisoformat(d_str)
-    start_ts = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=BKK_TZ)
-    end_ts = start_ts + timedelta(days=1)
+
+    def _ts(iso: str) -> datetime:
+        d = date.fromisoformat(iso)
+        return datetime(d.year, d.month, d.day, tzinfo=BKK_TZ)
+
+    start_ts = _ts(info["date_from"])
+    end_ts = _ts(info["date_to"]) + timedelta(days=1)
+    prev_ts = _ts(info["prev_from"])
+    prev_total: dict[str, Any] = {"qty": 0, "amount": 0.0, "transactions": 0}
+    prev_cost = 0.0
+    prev_cats: dict[str, dict[str, Any]] = {}
+    trend_unit, trend, trend_key = _sales_trend_buckets(info)
 
     selected_group = (group or "").strip()
     if selected_group == "all":
@@ -506,7 +794,7 @@ async def compute_daily_sales_report(
             raise ValueError("ไม่พบกลุ่ม / ตำแหน่งที่เลือก")
 
     wh_filter = (warehouse_code or "").strip().upper()
-    params: list[Any] = [start_ts, end_ts]
+    params: list[Any] = [prev_ts, end_ts]
     where = ["m.movement_type = 'OUT'", "m.created_at >= %s", "m.created_at < %s"]
     if not can_view_all:
         where.append("m.created_by = %s")
@@ -521,28 +809,41 @@ async def compute_daily_sales_report(
             where.append("upper(w.code) = ANY(%s)")
             params.append(sorted(visible_warehouses))
     br_filter = branches._clean_code(branch_code) if branch_code and branch_code.lower() != "all" else ""
-    if br_filter:
-        br_whs = branches.warehouses_for_branch(br_filter)
-        if br_whs:
-            where.append("upper(w.code) = ANY(%s)")
-            params.append(sorted(br_whs))
-    elif visible_branches is not None:
-        if not visible_branches:
-            where.append("FALSE")
-        else:
-            linked: set[str] = set()
-            for _bc in visible_branches:
-                linked |= branches.warehouses_for_branch(_bc)
-            if linked:
-                where.append("upper(w.code) = ANY(%s)")
-                params.append(sorted(linked))
+    all_branches = branches.list_branches(include_inactive=True)
+
+    def apply_branches(codes: set[str]) -> None:
+        # Warehouses not assigned to another branch belong to the default HQ branch.
+        allowed = {c for c in codes if branches.get_branch(c)}
+        explicit: set[str] = set()
+        others: set[str] = set()
+        for bc in allowed:
+            explicit |= branches.warehouses_for_branch(bc)
+        conds: list[str] = []
+        if explicit:
+            conds.append("upper(w.code) = ANY(%s)")
+            params.append(sorted(explicit))
+        if branches.DEFAULT_BRANCH_CODE in allowed:
+            for br in all_branches:
+                if br["code"] != branches.DEFAULT_BRANCH_CODE:
+                    others |= branches.warehouses_for_branch(br["code"])
+            if others:
+                conds.append("NOT (upper(w.code) = ANY(%s))")
+                params.append(sorted(others))
+            else:
+                conds.append("TRUE")
+        where.append("(" + " OR ".join(conds) + ")" if conds else "FALSE")
+
+    if visible_branches is not None:
+        apply_branches(set(visible_branches))
+    if branch_code and branch_code.lower() != "all":
+        apply_branches({br_filter} if br_filter else set())
     if wh_filter:
         where.append("upper(w.code) = %s")
         params.append(wh_filter)
 
     rows = await db.fetch_all(
         f"""
-        SELECT m.id, m.created_by AS user_id, u.username, u.full_name, u.role,
+        SELECT m.id, m.created_at, m.created_by AS user_id, u.username, u.full_name, u.role,
                COALESCE(c.id, 0) AS category_id,
                COALESCE(c.name, 'ไม่ระบุหมวด') AS category_name,
                p.id AS product_id,
@@ -579,6 +880,25 @@ async def compute_daily_sales_report(
         amt = _r2(qty * float(r["sale_price"] or 0))
         cp = float((cost_map.get(int(r["product_id"])) or {}).get("cost_price") or 0) if can_view_cost else 0.0
         cost = _r2(qty * cp)
+        created = _parse_iso(r["created_at"])
+        if created is None:
+            raise ValueError("ไม่พบเวลาของรายการขาย")
+        if created < start_ts:
+            prev_total["qty"] += qty
+            prev_total["amount"] = _r2(prev_total["amount"] + amt)
+            prev_total["transactions"] += 1
+            prev_cost = _r2(prev_cost + cost)
+            pn = str(r["category_name"] or "ไม่ระบุหมวด")
+            pc0 = prev_cats.setdefault(pn, {"qty": 0, "amount": 0.0})
+            pc0["qty"] += qty
+            pc0["amount"] = _r2(pc0["amount"] + amt)
+            continue
+        tb = trend.get(trend_key(created.astimezone(BKK_TZ)))
+        if tb is not None:
+            tb["qty"] += qty
+            tb["amount"] = _r2(tb["amount"] + amt)
+            tb["transactions"] += 1
+            tb["_cost"] = _r2(tb["_cost"] + cost)
         cname = str(r["category_name"] or "ไม่ระบุหมวด")
         cid = int(r["category_id"] or 0)
 
@@ -646,7 +966,31 @@ async def compute_daily_sales_report(
         grand["cost_total"] = _r2(grand_cost)
         grand["profit"] = _r2(grand_amount - grand_cost)
 
+    if can_view_cost:
+        prev_total["cost_total"] = prev_cost
+        prev_total["profit"] = _r2(prev_total["amount"] - prev_cost)
+    change = {
+        k: sales_change_pct(grand.get(k, 0), prev_total.get(k, 0))
+        for k in prev_total
+    }
+    for c in by_category:
+        pc0 = prev_cats.get(c["category_name"], {"qty": 0, "amount": 0.0})
+        c["prev_amount"] = pc0["amount"]
+        c["prev_qty"] = pc0["qty"]
+        c["change_pct"] = sales_change_pct(c["amount"], pc0["amount"])
+
     return {
+        **info,
+        "trend_unit": trend_unit,
+        "trend": [_strip_cost(v) for v in trend.values()],
+        "comparison": {
+            "prev_from": info["prev_from"],
+            "prev_to": info["prev_to"],
+            "prev_label": info["prev_label"],
+            "previous": prev_total,
+            "diff_amount": _r2(grand["amount"] - prev_total["amount"]),
+            "change_pct": change,
+        },
         "date": d_str,
         "date_thai": sales_suite.format_thai_date(d_str),
         "can_view_all": can_view_all,
@@ -661,19 +1005,60 @@ async def compute_daily_sales_report(
     }
 
 
+def sales_export_basename(report: dict[str, Any]) -> str:
+    p = report.get("period") or "day"
+    d1 = report.get("date_from") or report.get("date") or ""
+    d2 = report.get("date_to") or d1
+    if p == "day":
+        return f"daily-sales-{d1}"
+    if p == "month":
+        return f"sales-month-{d1[:7]}"
+    if p == "year":
+        return f"sales-year-{d1[:4]}"
+    return f"sales-{p}-{d1}_to_{d2}"
+
+
 def daily_sales_export_rows(report: dict[str, Any], can_view_cost: bool = False) -> tuple[list[str], list[list[Any]]]:
-    headers = ["วันที่", "กลุ่ม / ตำแหน่ง", "พนักงานขาย", "หมวดสินค้า", "จำนวน (ชิ้น/กล่อง)", "ยอดขาย (บาท)"]
+    p = report.get("period") or "day"
+    d1 = report.get("date_from") or report.get("date") or ""
+    d2 = report.get("date_to") or d1
+    ptype = report.get("period_type_label") or "รายวัน"
+    label = report.get("period_label") or d1
+    d = d1 if d1 == d2 else f"{d1} ถึง {d2}"
+    headers = [f"ช่วงเวลา ({ptype}: {label})", "กลุ่ม / ตำแหน่ง", "พนักงานขาย", "หมวดสินค้า", "จำนวน (ชิ้น/กล่อง)", "ยอดขาย (บาท)"]
     if can_view_cost:
         headers += ["ต้นทุนรวม (บาท)", "กำไรขั้นต้น (บาท)"]
     rows: list[list[Any]] = []
-    d = report.get("date") or ""
+
+    def add(g: str, person: str, cat: str, item: dict[str, Any]) -> None:
+        row = [d, g, person, cat, item.get("qty", 0), item.get("amount", 0.0)]
+        if can_view_cost:
+            row += [item.get("cost_total", 0.0), item.get("profit", 0.0)]
+        rows.append(row)
+
     for grp in report.get("by_group") or []:
-        for p in grp.get("salespeople") or []:
-            for c in p.get("categories") or []:
-                row = [d, grp["group_name"], p["full_name"], c["category_name"], c["qty"], c["amount"]]
-                if can_view_cost:
-                    row += [c.get("cost_total", 0.0), c.get("profit", 0.0)]
-                rows.append(row)
+        for person in grp.get("salespeople") or []:
+            for c in person.get("categories") or []:
+                add(grp["group_name"], person["full_name"], c["category_name"], c)
+            add(grp["group_name"], person["full_name"], "รวมพนักงานขาย", person)
+        add(grp["group_name"], "", "รวมกลุ่ม", grp)
+    add("รวมทั้งหมด", "", "ทุกหมวด", report.get("grand_total") or {})
+    comp = report.get("comparison")
+    if comp:
+        prev = comp.get("previous") or {}
+        pd1, pd2 = comp.get("prev_from"), comp.get("prev_to")
+        add("ช่วงก่อนหน้า", "", "ทุกหมวด", prev)
+        rows[-1][0] = pd1 if pd1 == pd2 else f"{pd1} ถึง {pd2}"
+        ch = comp.get("change_pct") or {}
+
+        def fmt(k: str) -> Any:
+            v = ch.get(k)
+            return "ไม่มีข้อมูลช่วงก่อนหน้า" if v is None else f"{v:+.1f}%"
+
+        row = [d, "เปลี่ยนแปลงจากช่วงก่อนหน้า (%)", "", "ทุกหมวด", fmt("qty"), fmt("amount")]
+        if can_view_cost:
+            row += [fmt("cost_total"), fmt("profit")]
+        rows.append(row)
     return headers, rows
 
 

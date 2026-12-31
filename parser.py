@@ -1255,11 +1255,24 @@ def _parse_uo46_sales_suite(cleaned: str, low: str) -> Command | None:
         elif "ปี" in low or "year" in low:
             period = "year"
         return Command("kpi_summary", query=period)
-    if low in ("ยอดขายวันนี้", "รายงานยอดขายวันนี้", "รายงานยอดขาย"):
+    sales = re.sub(r"^📈\s*", "", cleaned).strip()
+    sales_low = sales.lower()
+    if sales_low in ("ยอดขายวันนี้", "รายงานยอดขายวันนี้", "รายงานยอดขาย", "ยอดขายรายวัน",
+                     "ยอดขายแยกหมวด", "ยอดขายรายวันแยกหมวด", "รายงานยอดขายแยกหมวด"):
         return Command("sales_daily_report", query="today")
-    if low in ("ยอดขายเมื่อวาน", "รายงานยอดขายเมื่อวาน"):
+    if sales_low in ("ยอดขายเมื่อวาน", "รายงานยอดขายเมื่อวาน"):
         return Command("sales_daily_report", query="yesterday")
-    for pref in ("ยอดขาย ", "รายงานยอดขาย "):
-        if cleaned.startswith(pref):
-            return Command("sales_daily_report", query=cleaned[len(pref):].strip()[:40])
+    m_sales = re.fullmatch(r"(?:รายงานยอดขาย|ยอดขาย)\s*(สัปดาห์นี้|สัปดาห์ก่อน|สัปดาห์ที่แล้ว|อาทิตย์นี้|อาทิตย์ก่อน|เดือนนี้|เดือนก่อน|เดือนที่แล้ว|ปีนี้|ปีก่อน|ปีที่แล้ว)", sales)
+    if m_sales:
+        return Command("sales_daily_report", query=m_sales.group(1))
+    for pref in ("รายงานยอดขาย", "ยอดขาย"):
+        if sales.startswith(pref):
+            arg = sales[len(pref):].strip()
+            if arg:
+                # Preserve compatibility: unspaced numeric dates and Thai month names are accepted too.
+                if sales.startswith(pref + " ") or re.match(r"[\d๐-๙]|เดือน|ปี|สัปดาห์", arg) or any(
+                    arg.startswith(mn) for mn in ("ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค.",
+                                                  "มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน", "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม")
+                ):
+                    return Command("sales_daily_report", query=arg[:160])
     return None

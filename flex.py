@@ -4427,17 +4427,33 @@ def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) 
     cats = report.get("by_category") or []
     groups = report.get("by_group") or []
     scope_txt = "ทุกกลุ่ม/พนักงานขาย" if report.get("can_view_all") else "ยอดขายของคุณ"
+    period = report.get("period") or "day"
+    ptype = report.get("period_type_label") or "รายวัน"
+    plabel = report.get("period_label") or f"วันที่ {report.get('date_thai') or report.get('date')}"
     body: list[dict[str, Any]] = [
-        _txt(f"📈 รายงานยอดขายรายวัน ({scope_txt})", size="md", weight="bold", color="#1E3A8A"),
-        _txt(f"วันที่ {report.get('date_thai') or report.get('date')}", size="xs", color=MUTED, margin="xs"),
+        _txt(f"📈 รายงานยอดขาย{ptype} ({scope_txt})", size="md", weight="bold", color="#1E3A8A"),
+        _txt((f"วันที่ {report.get('date_thai') or report.get('date')}" if period == "day" else f"{plabel}"), size="xs", color=MUTED, margin="xs"),
         {"type": "separator", "margin": "md"},
         _txt(f"ยอดรวม: {_fmt_baht_short(gt.get('amount'))} บาท ({gt.get('qty', 0):,} ชิ้น)", size="sm", weight="bold", color="#059669", margin="sm"),
     ]
+    comp = report.get("comparison") or {}
+    if comp:
+        prev = comp.get("previous") or {}
+        pct = (comp.get("change_pct") or {}).get("amount")
+        if pct is None:
+            chg = "ช่วงก่อนหน้าไม่มีรายการขาย"
+        else:
+            arrow = "▲" if pct > 0 else ("▼" if pct < 0 else "•")
+            chg = f"{arrow} {pct:+.1f}%"
+        color = "#059669" if (pct or 0) > 0 else ("#DC2626" if (pct or 0) < 0 else MUTED)
+        body.append(_txt(f"เทียบกับ {comp.get('prev_label')}: {_fmt_baht_short(prev.get('amount'))} บาท · {chg}",
+                         size="xs", color=color, margin="xs", wrap=True))
+
     if report.get("can_view_all") and groups:
         body.append({"type": "separator", "margin": "md"})
         body.append(_txt("👥 แยกตามกลุ่ม", size="xs", weight="bold", margin="sm"))
         for g in groups[:5]:
-            body.append(_txt(f"• {g['group_name']}: {_fmt_baht_short(g['amount'])} บาท ({g['qty']:,} ชิ้น)", size="xs", margin="xs", wrap=True))
+            body.append(_txt(f"• {str(g['group_name'])[:40]}: {_fmt_baht_short(g['amount'])} บาท ({g['qty']:,} ชิ้น)", size="xs", margin="xs", wrap=True))
     body.append({"type": "separator", "margin": "md"})
     body.append(_txt("🗂️ แยกตามหมวดสินค้า", size="xs", weight="bold", margin="sm"))
     if cats:
@@ -4446,7 +4462,28 @@ def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) 
         if len(cats) > 6:
             body.append(_txt(f"+ อีก {len(cats) - 6} หมวด — ดูทั้งหมดบนเว็บ", size="xxs", color=MUTED, margin="xs"))
     else:
-        body.append(_txt("ยังไม่มีรายการตัดสต็อกขายในวันนี้", size="xs", color=MUTED, margin="xs"))
+        body.append(_txt("ยังไม่มีรายการตัดสต็อกขายในวันนี้" if period == "day" else "ยังไม่มีรายการตัดสต็อกขายในช่วงเวลาที่เลือก", size="xs", color=MUTED, margin="xs"))
+    trend = report.get("trend") or []
+    if period != "day" and any(t.get("transactions") for t in trend):
+        body.append({"type": "separator", "margin": "md"})
+        unit = "รายเดือน" if report.get("trend_unit") == "month" else "รายวัน"
+        body.append(_txt(f"📊 แนวโน้มยอดขาย{unit}", size="xs", weight="bold", margin="sm"))
+        shown = trend
+        # Keep the LINE card compact; the web report contains every bar.
+        if len(shown) > 12:
+            shown = [t for t in shown if t.get("transactions")]
+            shown = sorted(shown, key=lambda t: -float(t.get("amount") or 0))[:10]
+            keys = {t["key"] for t in shown}
+            shown = [t for t in trend if t["key"] in keys]
+        for t in shown:
+            body.append(_txt(f"• {t['full_label'] if report.get('trend_unit') == 'month' else t['label']}: {_fmt_baht_short(t['amount'])} บาท",
+                             size="xxs", color="#334155", margin="xs"))
+        if len(shown) < len(trend):
+            body.append(_txt("แสดงเฉพาะบางส่วน — ดูแนวโน้มทั้งหมดบนเว็บ", size="xxs", color=MUTED, margin="xs"))
+
+    if report.get("can_view_cost") and "cost_total" in gt:
+        body.append(_txt(f"ต้นทุน {_fmt_baht_short(gt.get('cost_total'))} · กำไรขั้นต้น {_fmt_baht_short(gt.get('profit'))} บาท",
+                         size="xs", color=MUTED, margin="sm"))
     body.append(_txt("อ้างอิงจากรายการตัดสต็อกออก (OUT) × ราคาขาย", size="xxs", color=MUTED, margin="md", wrap=True))
 
     footer_btns: list[dict[str, Any]] = [
@@ -4456,6 +4493,13 @@ def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) 
         ]},
     ]
     if web_url and web_url.startswith("https://"):
+        from urllib.parse import urlencode
+        d1 = report.get("date_from") or report.get("date") or ""
+        d2 = report.get("date_to") or d1
+        q = {"period": period, "date": d1}
+        if period == "custom":
+            q.update({"date_from": d1, "date_to": d2})
+        web_url = web_url + ("&" if "?" in web_url else "?") + urlencode(q)
         footer_btns.append({"type": "button", "style": "primary", "color": "#1E3A8A", "height": "sm",
                             "action": {"type": "uri", "label": "🌐 ดูรายงานละเอียดบนเว็บ", "uri": web_url}})
     bubble: dict[str, Any] = {
@@ -4463,7 +4507,42 @@ def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) 
         "body": {"type": "box", "layout": "vertical", "contents": body},
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer_btns},
     }
-    return _flex(f"ยอดขายวันที่ {report.get('date')}: {_fmt_baht_short(gt.get('amount'))} บาท", bubble)
+
+    choices = [
+        ("วันนี้", "ยอดขายวันนี้"),
+        ("เมื่อวาน", "ยอดขายเมื่อวาน"),
+        ("สัปดาห์นี้", "ยอดขายสัปดาห์นี้"),
+        ("สัปดาห์ก่อน", "ยอดขายสัปดาห์ก่อน"),
+        ("เดือนนี้", "ยอดขายเดือนนี้"),
+        ("เดือนก่อน", "ยอดขายเดือนก่อน"),
+        ("ปีนี้", "ยอดขายปีนี้"),
+    ]
+
+    def period_cmd(a: str, b: str) -> str:
+        if period == "day":
+            return f"ยอดขาย {a}"
+        if period == "week":
+            return f"ยอดขาย สัปดาห์ {a}"
+        if period == "month":
+            return f"ยอดขาย {a[:7]}"
+        if period == "year":
+            return f"ยอดขาย ปี {a[:4]}"
+        return f"ยอดขาย {a}-{b}"
+
+    if report.get("prev_from") and report.get("next_from"):
+        choices.append(("◀ ช่วงก่อนหน้า", period_cmd(report["prev_from"], report["prev_to"])))
+        choices.append(("ช่วงถัดไป ▶", period_cmd(report["next_from"], report["next_to"])))
+
+    alt = f"ยอดขาย {plabel}: {_fmt_baht_short(gt.get('amount'))} บาท" if period != "day" else f"ยอดขายวันที่ {report.get('date')}: {_fmt_baht_short(gt.get('amount'))} บาท"
+    msg = _flex(alt, bubble)
+    msg["quickReply"] = {"items": [
+        {"type": "action", "action": {"type": "message", "label": label, "text": text}}
+        for label, text in choices[:13]
+    ]}
+    import json
+    while len(json.dumps(msg, ensure_ascii=False).encode("utf-8")) >= 29000 and len(body) > 6:
+        body.pop(-3)
+    return msg
 
 
 def branch_switch_card(

@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
-  <title>📈 รายงานยอดขายรายวันแยกหมวดสินค้า · บจก. เฮ้าส์ เซรามิก</title>
+  <title>📈 รายงานยอดขายแยกหมวดสินค้า · บจก. เฮ้าส์ เซรามิก</title>
   <style>
     :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --brand:#1e3a8a; --green:#059669; }
     * { box-sizing:border-box; } [hidden] { display:none !important; }
@@ -38,11 +38,31 @@
     .login-box label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
     .login-box input { width:100%; }
     .hint { font-size:12px; color:var(--muted); }
+    [hidden] { display:none !important; }
+    .period-tabs { display:flex; gap:6px; flex-wrap:wrap; margin-bottom:12px; }
+    .period-tabs .btn { flex:0 0 auto; min-width:72px; justify-content:center; }
+    .period-row, .filter-row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    .filter-row { margin-top:12px; padding-top:12px; border-top:1px solid #f1f5f9; }
+    .field { display:inline-flex; align-items:center; gap:6px; font-size:13px; color:#334155; }
+    .period-title { font-size:14px; font-weight:700; color:#1e3a8a; }
+    .change { font-size:12px; margin-top:4px; color:var(--muted); }
+    .up { color:#059669; } .down { color:#dc2626; }
+    .trend-wrap { overflow-x:auto; padding-bottom:4px; }
+    .trend { display:flex; align-items:stretch; gap:4px; min-width:100%; height:190px; }
+    .trend-col { flex:1 1 0; min-width:20px; display:flex; flex-direction:column; align-items:center; gap:4px; }
+    .trend-col.year { min-width:48px; }
+    .trend-plot { flex:1; width:100%; display:flex; align-items:flex-end; justify-content:center; border-bottom:1px solid #e2e8f0; }
+    .trend-bar { width:75%; max-width:48px; background:#2563eb; border-radius:4px 4px 0 0; }
+    .trend-label { font-size:11px; color:#475569; white-space:nowrap; }
+    .trend-value { font-size:10px; color:#334155; white-space:nowrap; height:14px; }
+    details { margin-top:8px; font-size:13px; }
+    details summary { cursor:pointer; color:#1d4ed8; }
+    @media (max-width:600px) { .trend-value { display:none; } }
   </style>
 </head>
 <body>
   <section id="loginView" class="login-box" hidden>
-    <h2 style="margin-top:0">📈 เข้าสู่ระบบรายงานยอดขายรายวัน</h2>
+    <h2 style="margin-top:0">📈 เข้าสู่ระบบรายงานยอดขายแยกหมวด</h2>
     <div id="loginErr" class="banner" hidden></div>
     <form id="loginForm">
       <label for="lUser">ชื่อผู้ใช้</label><input id="lUser" required autocomplete="username" />
@@ -54,7 +74,7 @@
   <section id="dashView" hidden>
     <header class="topbar">
       <div class="topbar-inner">
-        <h1>📈 รายงานยอดขายรายวันแยกตามหมวดสินค้า</h1>
+        <h1>📈 รายงานยอดขายแยกตามหมวดสินค้า</h1>
         <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
       </div>
     </header>
@@ -64,20 +84,63 @@
     <main class="page">
       <div id="msgBanner" class="banner" hidden></div>
 
-      <div class="card toolbar">
-        <button id="btnToday" type="button" class="btn small primary">วันนี้</button>
-        <button id="btnYesterday" type="button" class="btn small">เมื่อวาน</button>
-        <input id="datePicker" type="date" aria-label="เลือกวันที่" />
-        <span id="mgrFilters" hidden style="display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center">
-          <select id="groupFilter"><option value="">กลุ่ม: ทั้งหมด</option></select>
-          <select id="staffFilter"><option value="">พนักงาน: ทุกคน</option></select>
-          <select id="whFilter"><option value="">คลัง: ทั้งหมด</option></select>
-        </span>
-        <button id="expCsv" type="button" class="btn small">📥 CSV</button>
-        <button id="expXlsx" type="button" class="btn small">📊 Excel</button>
+      <div class="card">
+        <div class="period-tabs" role="tablist" aria-label="ช่วงเวลารายงาน">
+          <button type="button" role="tab" class="btn primary" data-period="day" aria-selected="true">วัน</button>
+          <button type="button" role="tab" class="btn" data-period="week" aria-selected="false">สัปดาห์</button>
+          <button type="button" role="tab" class="btn" data-period="month" aria-selected="false">เดือน</button>
+          <button type="button" role="tab" class="btn" data-period="year" aria-selected="false">ปี</button>
+          <button type="button" role="tab" class="btn" data-period="custom" aria-selected="false">กำหนดเอง</button>
+        </div>
+        <div class="period-row">
+          <button id="btnPrev" type="button" class="btn small" aria-label="ช่วงก่อนหน้า">◀ ก่อนหน้า</button>
+          <span id="pickDay" class="field">
+            <input id="datePicker" type="date" aria-label="เลือกวันที่" />
+            <button id="btnToday" type="button" class="btn small primary">วันนี้</button>
+            <button id="btnYesterday" type="button" class="btn small">เมื่อวาน</button>
+          </span>
+          <label id="pickWeek" class="field" hidden>สัปดาห์ (เริ่มวันจันทร์) <input id="weekPicker" type="week" aria-label="เลือกสัปดาห์ เริ่มวันจันทร์" /></label>
+          <label id="pickMonth" class="field" hidden>เดือน <input id="monthPicker" type="month" aria-label="เลือกเดือน" /></label>
+          <label id="pickYear" class="field" hidden>ปี <select id="yearPicker" aria-label="เลือกปี"></select></label>
+          <span id="pickCustom" class="field" hidden style="flex-wrap:wrap">
+            <label class="field">ตั้งแต่ <input id="fromPicker" type="date" /></label>
+            <label class="field">ถึง <input id="toPicker" type="date" /></label>
+            <button id="btnApplyCustom" type="button" class="btn small primary">แสดงรายงาน</button>
+          </span>
+          <button id="btnNext" type="button" class="btn small" aria-label="ช่วงถัดไป">ถัดไป ▶</button>
+          <button id="btnCurrent" type="button" class="btn small" hidden>ช่วงปัจจุบัน</button>
+        </div>
+        <div style="margin-top:10px"><span id="periodTitle" class="period-title"></span> <span id="compareNote" class="hint"></span></div>
+        <div class="filter-row">
+          <select id="branchFilter" aria-label="สาขา"><option value="">สาขา: ทั้งหมด</option></select>
+          <span id="mgrFilters" hidden style="display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center">
+            <select id="groupFilter" aria-label="กลุ่ม"><option value="">กลุ่ม: ทั้งหมด</option></select>
+            <select id="staffFilter" aria-label="พนักงาน"><option value="">พนักงาน: ทุกคน</option></select>
+          </span>
+          <select id="whFilter" aria-label="คลัง"><option value="">คลัง: ทั้งหมด</option></select>
+          <button id="expCsv" type="button" class="btn small">📥 CSV</button>
+          <button id="expXlsx" type="button" class="btn small">📊 Excel</button>
+        </div>
       </div>
 
       <div id="summaryCards" class="grid"></div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+          <h3 id="trendTitle" style="margin:0;font-size:15px">📊 แนวโน้มยอดขาย</h3>
+          <span id="trendNote" class="hint"></span>
+        </div>
+        <div class="trend-wrap"><div id="trendChart" class="trend"></div></div>
+        <details>
+          <summary>ดูตารางแนวโน้ม</summary>
+          <div style="overflow-x:auto;max-height:320px;overflow-y:auto">
+            <table>
+              <thead id="trendHead"></thead>
+              <tbody id="trendRows"></tbody>
+            </table>
+          </div>
+        </details>
+      </div>
 
       <div class="card">
         <h3 style="margin:0 0 8px;font-size:15px">🗂️ สรุปยอดขายแยกตามหมวดสินค้า (<span id="repDateLabel"></span>)</h3>
@@ -100,7 +163,75 @@
   <script src="/static/admin-nav.js"></script>
   <script>
   (function () {
-    var me = null;
+    var me = null, period = "day", current = null, seq = 0;
+    var TH_MONTHS = ["", "ม.ค.", "ก.พ.", "มี.ค.", "เม.ย.", "พ.ค.", "มิ.ย.", "ก.ค.", "ส.ค.", "ก.ย.", "ต.ค.", "พ.ย.", "ธ.ค."];
+    function pad(n) { return String(n).padStart(2, "0"); }
+    function parseD(iso) { var a = iso.split("-").map(Number); return new Date(Date.UTC(a[0], a[1] - 1, a[2])); }
+    function isoD(d) { return d.getUTCFullYear() + "-" + pad(d.getUTCMonth() + 1) + "-" + pad(d.getUTCDate()); }
+    function addDays(iso, n) { var d = parseD(iso); d.setUTCDate(d.getUTCDate() + n); return isoD(d); }
+    function monday(iso) { var d = parseD(iso); return addDays(iso, -((d.getUTCDay() + 6) % 7)); }
+    function weekValue(iso) {
+      var d = parseD(monday(iso)); d.setUTCDate(d.getUTCDate() + 3);
+      var y = d.getUTCFullYear();
+      var first = new Date(Date.UTC(y, 0, 4));
+      var firstMon = new Date(first.getTime()); firstMon.setUTCDate(first.getUTCDate() - ((first.getUTCDay() + 6) % 7));
+      var w = Math.round((d - firstMon) / 86400000) ;
+      w = Math.floor(w / 7) + 1;
+      return y + "-W" + pad(w);
+    }
+    function weekMonday(v) {
+      var m = /^(\d{4})-W(\d{2})$/.exec(v || "");
+      if (!m) return "";
+      var first = parseD(m[1] + "-01-04");
+      return addDays(isoD(first), -((first.getUTCDay() + 6) % 7) + (Number(m[2]) - 1) * 7);
+    }
+    function thaiShort(iso) { var d = parseD(iso); return d.getUTCDate() + " " + TH_MONTHS[d.getUTCMonth() + 1] + " " + (d.getUTCFullYear() + 543); }
+    function setYear(y) {
+      var sel = $("yearPicker"), nowY = Number((me ? me.today : isoD(new Date())).slice(0, 4));
+      var years = [];
+      for (var i = Math.max(nowY + 1, y); i >= Math.min(nowY - 10, y); i--) years.push(i);
+      sel.textContent = "";
+      years.forEach(function (v) { var o = el("option", "", (v + 543) + " (" + v + ")"); o.value = String(v); sel.appendChild(o); });
+      sel.value = String(y);
+    }
+    function syncPickers(anchor) {
+      $("datePicker").value = anchor;
+      $("weekPicker").value = weekValue(anchor);
+      $("monthPicker").value = anchor.slice(0, 7);
+      setYear(Number(anchor.slice(0, 4)));
+      $("btnToday").classList.toggle("primary", !!me && anchor === me.today);
+      $("btnYesterday").classList.toggle("primary", !!me && anchor === me.yesterday);
+    }
+    function showPeriodControls() {
+      document.querySelectorAll("[data-period]").forEach(function (b) {
+        var on = b.getAttribute("data-period") === period;
+        b.classList.toggle("primary", on); b.setAttribute("aria-selected", on ? "true" : "false");
+      });
+      $("pickDay").hidden = period !== "day";
+      $("pickWeek").hidden = period !== "week";
+      $("pickMonth").hidden = period !== "month";
+      $("pickYear").hidden = period !== "year";
+      $("pickCustom").hidden = period !== "custom";
+      $("btnCurrent").hidden = period === "day";
+    }
+    function changeEl(pct, suffix) {
+      var n = el("div", "change");
+      if (pct === null || pct === undefined) {
+        n.textContent = "ไม่มีข้อมูลช่วงก่อนหน้า" + (suffix ? " · " + suffix : "");
+      } else {
+        var b = el("span", pct > 0 ? "up" : (pct < 0 ? "down" : ""), (pct > 0 ? "▲ +" : (pct < 0 ? "▼ " : "")) + Number(pct).toLocaleString("th-TH", {maximumFractionDigits:1}) + "%");
+        n.appendChild(b);
+        if (suffix) n.appendChild(document.createTextNode(" " + suffix));
+      }
+      return n;
+    }
+    function shortMoney(v) {
+      v = Number(v || 0);
+      if (!v) return "";
+      if (Math.abs(v) >= 1000000) return (v / 1000000).toFixed(1).replace(/\.0$/, "") + "M";
+      if (Math.abs(v) >= 1000) return (v / 1000).toFixed(1).replace(/\.0$/, "") + "k";
+      return String(Math.round(v));
+    }
     function $(id) { return document.getElementById(id); }
     function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined && txt !== null) n.textContent = String(txt); return n; }
     function money(v) { return Number(v || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
@@ -116,7 +247,15 @@
     }
 
     function queryStr() {
-      var qs = "date=" + encodeURIComponent($("datePicker").value || "");
+      var q = new URLSearchParams();
+      q.set("period", period);
+      if (period === "week") q.set("date", $("weekPicker").value || "");
+      else if (period === "month") q.set("date", $("monthPicker").value || "");
+      else if (period === "year") q.set("date", $("yearPicker").value || "");
+      else if (period === "custom") { q.set("date_from", $("fromPicker").value || ""); q.set("date_to", $("toPicker").value || ""); }
+      else q.set("date", $("datePicker").value || "");
+      if ($("branchFilter").value) q.set("branch", $("branchFilter").value);
+      var qs = q.toString();
       if (me && me.canViewAll) {
         if ($("groupFilter").value) qs += "&group=" + encodeURIComponent($("groupFilter").value);
         if ($("staffFilter").value) qs += "&user_id=" + encodeURIComponent($("staffFilter").value);
@@ -138,31 +277,39 @@
     }
 
     function render(d) {
-      $("repDateLabel").textContent = d.date_thai || d.date || "";
+      current = d;
+      $("repDateLabel").textContent = d.period_label || d.date_thai || d.date || "";
+      $("periodTitle").textContent = (d.period_type_label || "") + ": " + (d.period_label || d.date || "") +
+        (d.date_from !== d.date_to ? " (" + d.date_from + " ถึง " + d.date_to + ")" : "");
+      var comp = d.comparison || {}, prev = comp.previous || {}, ch = comp.change_pct || {};
+      $("compareNote").textContent = comp.prev_label ? "· เปรียบเทียบกับช่วงก่อนหน้า " + comp.prev_label : "";
       $("attrNote").textContent = "ℹ️ " + (d.attribution_note || "");
       var gt = d.grand_total || {}, showCost = !!d.can_view_cost;
       var sc = $("summaryCards"); sc.textContent = "";
       var cards = [
-        ["ยอดขายรวม", money(gt.amount) + " ฿"],
-        ["จำนวนสินค้ารวม", Number(gt.qty || 0).toLocaleString("th-TH") + " ชิ้น/กล่อง"],
-        ["จำนวนรายการตัดสต็อก", String(gt.transactions || 0) + " รายการ"],
-        ["จำนวนหมวดที่มียอดขาย", String((d.by_category || []).length) + " หมวด"],
+        ["ยอดขายรวม", money(gt.amount) + " ฿", "amount", "จาก " + money(prev.amount) + " ฿"],
+        ["จำนวนสินค้ารวม", Number(gt.qty || 0).toLocaleString("th-TH") + " ชิ้น/กล่อง", "qty", "จาก " + Number(prev.qty || 0).toLocaleString("th-TH")],
+        ["จำนวนรายการตัดสต็อก", String(gt.transactions || 0) + " รายการ", "transactions", "จาก " + Number(prev.transactions || 0).toLocaleString("th-TH")],
+        ["จำนวนหมวดที่มียอดขาย", String((d.by_category || []).length) + " หมวด", "", ""],
       ];
       if (showCost) {
-        cards.push(["ต้นทุนรวม", money(gt.cost_total) + " ฿"]);
-        cards.push(["กำไรขั้นต้น", money(gt.profit) + " ฿"]);
+        cards.push(["ต้นทุนรวม", money(gt.cost_total) + " ฿", "cost_total", "จาก " + money(prev.cost_total) + " ฿"]);
+        cards.push(["กำไรขั้นต้น", money(gt.profit) + " ฿", "profit", "จาก " + money(prev.profit) + " ฿"]);
       }
       cards.forEach(function (it) {
         var c = el("div", "kpi");
         c.appendChild(el("div", "lbl", it[0]));
         c.appendChild(el("div", "val", it[1]));
+        if (it[2]) c.appendChild(changeEl(ch[it[2]], it[3]));
         sc.appendChild(c);
       });
+
+      renderTrend(d);
 
       var cb = $("catBars"); cb.textContent = "";
       var cats = d.by_category || [];
       if (!cats.length) {
-        cb.appendChild(el("div", "hint", "ยังไม่มีรายการขาย (ตัดสต็อกออก) ในวันที่เลือก"));
+        cb.appendChild(el("div", "hint", "ยังไม่มีรายการขาย (ตัดสต็อกออก) ในช่วงเวลาที่เลือก"));
       } else {
         var maxAmt = Math.max.apply(null, cats.map(function (x) { return Number(x.amount || 0); }).concat([1]));
         cats.forEach(function (c) {
@@ -171,7 +318,9 @@
           var track = el("div"); track.style.cssText = "flex:1;height:14px;background:#f1f5f9;border-radius:7px;overflow:hidden";
           var bar = el("div"); bar.style.cssText = "height:100%;background:#2563eb;width:" + Math.max(3, Math.round((Number(c.amount || 0) / maxAmt) * 100)) + "%";
           track.appendChild(bar);
-          var val = el("span", "", money(c.amount) + " ฿ (" + Number(c.qty || 0).toLocaleString("th-TH") + ")"); val.style.cssText = "min-width:140px;text-align:right;font-variant-numeric:tabular-nums";
+          var cpct = c.change_pct;
+          var ctext = money(c.amount) + " ฿ (" + Number(c.qty || 0).toLocaleString("th-TH") + ")" + (cpct === null || cpct === undefined ? " · ใหม่" : " · " + (cpct > 0 ? "+" : "") + cpct + "%");
+          var val = el("span", "", ctext); val.style.cssText = "min-width:140px;text-align:right;font-variant-numeric:tabular-nums";
           row.appendChild(lb); row.appendChild(track); row.appendChild(val); cb.appendChild(row);
         });
       }
@@ -190,7 +339,7 @@
       var tbody = $("detailRows"); tbody.textContent = "";
       var groups = d.by_group || [];
       if (!groups.length) {
-        var r0 = el("tr"), td0 = el("td", "hint", "ไม่มีข้อมูลยอดขายในวันที่เลือก"); td0.colSpan = showCost ? 6 : 4; td0.style.textAlign = "center"; r0.appendChild(td0); tbody.appendChild(r0);
+        var r0 = el("tr"), td0 = el("td", "hint", "ไม่มีข้อมูลยอดขายในช่วงเวลาที่เลือก"); td0.colSpan = showCost ? 6 : 4; td0.style.textAlign = "center"; r0.appendChild(td0); tbody.appendChild(r0);
         return;
       }
       groups.forEach(function (grp) {
@@ -229,17 +378,107 @@
       tbody.appendChild(tot);
     }
 
-    async function load() {
-      showMsg("");
-      try {
-        var d = await api("/api/admin/sales-report?" + queryStr());
-        render(d);
-      } catch (err) { showMsg(err.message); }
+    function renderTrend(d) {
+      var trend = d.trend || [], showCost = !!d.can_view_cost;
+      var unit = d.trend_unit === "month" ? "รายเดือน" : (d.trend_unit === "hour" ? "รายชั่วโมง" : "รายวัน");
+      $("trendTitle").textContent = "📊 แนวโน้มยอดขาย" + unit + " (" + (d.period_label || "") + ")";
+      var active = trend.filter(function (t) { return Number(t.transactions || 0) > 0; }).length;
+      $("trendNote").textContent = "มียอดขาย " + active + " จาก " + trend.length + (d.trend_unit === "month" ? " เดือน" : (d.trend_unit === "hour" ? " ชั่วโมง" : " วัน"));
+      var chart = $("trendChart"); chart.textContent = "";
+      var max = Math.max.apply(null, trend.map(function (t) { return Number(t.amount || 0); }).concat([1]));
+      var head = $("trendHead"); head.textContent = "";
+      var hr = el("tr");
+      var hs = ["ช่วงเวลา", "จำนวน", "ยอดขาย (บาท)"].concat(showCost ? ["ต้นทุน (บาท)", "กำไรขั้นต้น (บาท)"] : []);
+      hs.forEach(function (h, i) { hr.appendChild(el("th", i ? "num" : "", h)); });
+      head.appendChild(hr);
+      var tb = $("trendRows"); tb.textContent = "";
+      trend.forEach(function (t, i) {
+        var col = el("div", "trend-col" + (d.trend_unit === "month" ? " year" : ""));
+        var tip = t.full_label + ": " + money(t.amount) + " ฿ (" + Number(t.qty || 0).toLocaleString("th-TH") + " ชิ้น/กล่อง)";
+        col.title = tip; col.setAttribute("aria-label", tip);
+        col.appendChild(el("div", "trend-value", trend.length <= 31 ? shortMoney(t.amount) : ""));
+        var plot = el("div", "trend-plot"), bar = el("div", "trend-bar");
+        bar.style.height = Number(t.amount || 0) > 0 ? Math.max(2, Number(t.amount) / max * 100) + "%" : "0";
+        plot.appendChild(bar); col.appendChild(plot);
+        var showLabel = trend.length <= 31 || i % Math.ceil(trend.length / 15) === 0;
+        col.appendChild(el("div", "trend-label", showLabel ? t.label : " "));
+        chart.appendChild(col);
+        var tr = el("tr");
+        var vals = [t.full_label, Number(t.qty || 0).toLocaleString("th-TH"), money(t.amount)];
+        if (showCost) vals.push(money(t.cost_total), money(t.profit));
+        vals.forEach(function (v, j) { tr.appendChild(el("td", j ? "num" : "", v)); });
+        tb.appendChild(tr);
+      });
     }
 
-    $("btnToday").addEventListener("click", function () { $("datePicker").value = me.today; $("btnToday").classList.add("primary"); $("btnYesterday").classList.remove("primary"); load(); });
-    $("btnYesterday").addEventListener("click", function () { $("datePicker").value = me.yesterday; $("btnYesterday").classList.add("primary"); $("btnToday").classList.remove("primary"); load(); });
-    $("datePicker").addEventListener("change", function () { $("btnToday").classList.remove("primary"); $("btnYesterday").classList.remove("primary"); load(); });
+    async function load() {
+      showMsg("");
+      var my = ++seq;
+      if (period === "custom") {
+        var f = $("fromPicker").value, t = $("toPicker").value;
+        if (!f || !t) { showMsg("กรุณาระบุวันที่เริ่มต้นและวันที่สิ้นสุด"); return; }
+        if (t < f) { showMsg("วันที่สิ้นสุดต้องไม่ก่อนวันที่เริ่มต้น"); return; }
+      }
+      try {
+        var d = await api("/api/admin/sales-report?" + queryStr());
+        if (my !== seq) return;
+        render(d);
+      } catch (err) { if (my === seq) showMsg(err.message); }
+    }
+
+    function anchorNow() {
+      if (period === "week" && $("weekPicker").value) return weekMonday($("weekPicker").value) || me.today;
+      if (period === "month" && $("monthPicker").value) return $("monthPicker").value + "-01";
+      if (period === "year" && $("yearPicker").value) return $("yearPicker").value + "-01-01";
+      if (period === "custom" && $("fromPicker").value) return $("fromPicker").value;
+      return $("datePicker").value || me.today;
+    }
+
+    document.querySelectorAll("[data-period]").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var next = b.getAttribute("data-period");
+        if (next === period) return;
+        var anchor = anchorNow();
+        // When switching from a larger period that contains today, keep today as the anchor.
+        var end = current && current.period === period ? current.date_to : anchor;
+        if (me.today >= anchor && me.today <= end) anchor = me.today;
+        var oldFrom = current ? current.date_from : anchor, oldTo = current ? current.date_to : anchor;
+        period = next;
+        syncPickers(anchor);
+        if (period === "custom") { $("fromPicker").value = oldFrom; $("toPicker").value = oldTo; }
+        showPeriodControls();
+        load();
+      });
+    });
+
+    function navigate(dir) {
+      if (!current || current.period !== period) return;
+      var a = dir < 0 ? current.prev_from : current.next_from;
+      var b = dir < 0 ? current.prev_to : current.next_to;
+      syncPickers(a);
+      if (period === "custom") { $("fromPicker").value = a; $("toPicker").value = b; }
+      load();
+    }
+    $("btnPrev").addEventListener("click", function () { navigate(-1); });
+    $("btnNext").addEventListener("click", function () { navigate(1); });
+    $("btnCurrent").addEventListener("click", function () {
+      syncPickers(me.today);
+      if (period === "custom") {
+        var a = current ? parseD(current.date_from) : parseD(me.today);
+        var b = current ? parseD(current.date_to) : parseD(me.today);
+        var n = Math.max(0, Math.round((b - a) / 86400000));
+        $("fromPicker").value = addDays(me.today, -n); $("toPicker").value = me.today;
+      }
+      load();
+    });
+    $("btnToday").addEventListener("click", function () { syncPickers(me.today); load(); });
+    $("btnYesterday").addEventListener("click", function () { syncPickers(me.yesterday); load(); });
+    $("datePicker").addEventListener("change", function () { if ($("datePicker").value) { syncPickers($("datePicker").value); load(); } });
+    $("weekPicker").addEventListener("change", function () { var a = weekMonday($("weekPicker").value); if (a) { syncPickers(a); load(); } });
+    $("monthPicker").addEventListener("change", function () { if ($("monthPicker").value) { syncPickers($("monthPicker").value + "-01"); load(); } });
+    $("yearPicker").addEventListener("change", function () { if ($("yearPicker").value) { syncPickers($("yearPicker").value + "-01-01"); load(); } });
+    $("btnApplyCustom").addEventListener("click", load);
+    $("branchFilter").addEventListener("change", load);
     $("groupFilter").addEventListener("change", function () { populateStaff(); load(); });
     $("staffFilter").addEventListener("change", load);
     $("whFilter").addEventListener("change", load);
@@ -260,7 +499,20 @@
       catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; return; }
       $("loginView").hidden = true; $("dashView").hidden = false;
       $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
-      $("datePicker").value = me.today;
+      syncPickers(me.today);
+      $("fromPicker").value = me.today; $("toPicker").value = me.today;
+      var url = new URLSearchParams(window.location.search);
+      var up = url.get("period");
+      if (["day", "week", "month", "year", "custom"].indexOf(up) !== -1) {
+        period = up;
+        var ud = url.get("date") || me.today;
+        if (/^\d{4}-\d{2}-\d{2}$/.test(ud)) syncPickers(ud);
+        if (period === "custom") {
+          $("fromPicker").value = url.get("date_from") || me.today;
+          $("toPicker").value = url.get("date_to") || me.today;
+        }
+      }
+      showPeriodControls();
       $("mgrFilters").hidden = !me.canViewAll;
       if (me.canViewAll) {
         var gs = $("groupFilter"); gs.textContent = ""; gs.appendChild(el("option", "", "กลุ่ม: ทั้งหมด")); gs.firstChild.value = "";
@@ -269,6 +521,8 @@
       }
       var ws = $("whFilter"); ws.textContent = ""; ws.appendChild(el("option", "", "คลัง: ทั้งหมด")); ws.firstChild.value = "";
       (me.warehouses || []).forEach(function (w) { var o = el("option", "", w.code + " · " + w.name); o.value = w.code; ws.appendChild(o); });
+      var bs = $("branchFilter"); bs.textContent = ""; bs.appendChild(el("option", "", "สาขา: ทั้งหมด")); bs.firstChild.value = "";
+      (me.branches || []).forEach(function (b) { var o = el("option", "", b.name + " (" + b.code + ")"); o.value = b.code; bs.appendChild(o); });
       if (window.refreshAdminNav) window.refreshAdminNav();
       await load();
     }

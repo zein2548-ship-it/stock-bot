@@ -921,7 +921,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่นและแจ้งเตือนผ่าน LINE", ("promo.view", "promo.manage")),
             ("/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
             ("/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
-            ("/admin/sales-report", "📈 ยอดขายรายวันแยกหมวด", "รายงานยอดขายรายวันของฝ่ายขายและเถ้าแก่น้อย แยกตามหมวดสินค้า", ("sales.daily_report", "kpi.view_all")),
+            ("/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดของฝ่ายขายและเถ้าแก่น้อย รายวัน สัปดาห์ เดือน ปี หรือกำหนดเอง", ("sales.daily_report", "kpi.view_all")),
             ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
@@ -3295,8 +3295,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for w in wh_rows if vis_wh is None or str(w["code"]).upper() in vis_wh
         ]
         today = kpi.today_bkk()
+        await branches.ensure_loaded()
         return JSONResponse({
             "ok": True,
+            "branches": [{"code": b["code"], "name": b["name"]} for b in branches.user_visible_branches(user)],
             "user": {"id": int(user["id"]), "username": user["username"],
                      "fullName": user.get("full_name") or user["username"], "role": user["role"]},
             "canViewAll": can_all,
@@ -3315,6 +3317,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         group: str | None = None,
         user_id: int | None = None,
         warehouse: str | None = None,
+        period: str | None = "day",
+        date_from: str | None = None,
+        date_to: str | None = None,
     ) -> JSONResponse:
         user = await _logistics_session_user(request)
         await permissions.ensure_loaded()
@@ -3329,6 +3334,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         vis_wh = permissions.visible_warehouse_codes(user)
         vis_br = branches.visible_branch_codes(user)
         br_q = request.query_params.get("branch")
+        requested_br = (br_q or "").strip()
+        if requested_br and requested_br.lower() != "all":
+            visible_br = branches.visible_branch_codes(user)
+            if visible_br is not None and branches._clean_code(requested_br) not in visible_br:
+                raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าถึงสาขานี้")
         try:
             rep = await kpi.compute_daily_sales_report(
                 report_date=date, user=user, can_view_all=can_all,
@@ -3337,6 +3347,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 warehouse_code=warehouse, visible_warehouses=vis_wh,
                 branch_code=br_q, visible_branches=vis_br,
                 can_view_cost=can_cost,
+                period=period, date_from=date_from, date_to=date_to,
             )
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
@@ -3350,6 +3361,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         group: str | None = None,
         user_id: int | None = None,
         warehouse: str | None = None,
+        period: str | None = "day",
+        date_from: str | None = None,
+        date_to: str | None = None,
     ) -> Any:
         user = await _logistics_session_user(request)
         await permissions.ensure_loaded()
@@ -3357,17 +3371,32 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         can_all = permissions.can(user, "kpi.view_all")
         if not (can_rep or can_all):
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ส่งออกรายงานยอดขายรายวัน")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not can_all and ((group or "").strip() not in ("", "all") or (user_id is not None and int(user_id) != int(user["id"]))):
+            raise _admin_error(403, "พนักงานขายดูได้เฉพาะยอดขายของตนเอง")
+        await branches.ensure_loaded()
         can_cost = permissions.can(user, "cost.view")
         vis_wh = permissions.visible_warehouse_codes(user)
-        rep = await kpi.compute_daily_sales_report(
-            report_date=date, user=user, can_view_all=can_all,
-            group=group if can_all else None,
-            filter_user_id=user_id if can_all else int(user["id"]),
-            warehouse_code=warehouse, visible_warehouses=vis_wh,
-            can_view_cost=can_cost,
-        )
+        requested_br = (request.query_params.get("branch") or "").strip()
+        if requested_br and requested_br.lower() != "all":
+            visible_br = branches.visible_branch_codes(user)
+            if visible_br is not None and branches._clean_code(requested_br) not in visible_br:
+                raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เข้าถึงสาขานี้")
+        try:
+            rep = await kpi.compute_daily_sales_report(
+                report_date=date, user=user, can_view_all=can_all,
+                group=group if can_all else None,
+                filter_user_id=user_id if can_all else int(user["id"]),
+                warehouse_code=warehouse, visible_warehouses=vis_wh,
+                branch_code=request.query_params.get("branch"),
+                visible_branches=branches.visible_branch_codes(user),
+                can_view_cost=can_cost,
+                period=period, date_from=date_from, date_to=date_to,
+            )
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
         headers, rows = kpi.daily_sales_export_rows(rep, can_view_cost=can_cost)
-        return _export_response(format, f"daily-sales-{rep['date']}", "DailySales", headers, rows)
+        return _export_response(format, kpi.sales_export_basename(rep), "Sales", headers, rows)
 
 
     # ---------------------------------------------------------- UO-19: public customer tracking (read-only)
@@ -5933,8 +5962,8 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         })
     if can_feat("sales.daily_report") or can_feat("kpi.view_all"):
         stock_items.append({
-            "label": "📈 ยอดขายรายวัน",
-            "desc": "สรุปยอดขายรายวันแยกตามหมวดสินค้าและกลุ่มพนักงานขาย",
+            "label": "📈 ยอดขายแยกหมวด",
+            "desc": "ดูยอดขายแยกหมวดและกลุ่มพนักงานขาย รายวัน สัปดาห์ เดือน ปี หรือกำหนดช่วงเอง",
             "text": "ยอดขายวันนี้",
         })
     if can_feat("kpi.own") or can_feat("kpi.view_all"):
@@ -15777,10 +15806,12 @@ async def sales_daily_report_messages(cmd: Any, raw: str, user: dict[str, Any], 
     vis_br = branches.visible_branch_codes(user)
     can_cost = permissions.can(user, "cost.view")
     try:
+        period_args = kpi.parse_sales_line_query(cmd.query or "today")
         rep = await kpi.compute_daily_sales_report(
-            report_date=cmd.query or "today", user=user, can_view_all=can_all,
+            user=user, can_view_all=can_all,
             filter_user_id=None if can_all else int(user["id"]),
             visible_warehouses=vis_wh, visible_branches=vis_br, can_view_cost=can_cost,
+            **period_args,
         )
     except ValueError as exc:
         return [flex.text_message("⚠️ " + str(exc))]
