@@ -229,6 +229,7 @@
             <h2 id="cTitle">➕ เพิ่มลูกค้าโครงการ</h2>
             <div id="cError" class="banner" role="alert" hidden></div>
             <div class="grid2">
+              <div><label for="cBranch">สาขา *</label><select id="cBranch"></select></div>
               <div><label for="cCompany">ชื่อบริษัท / ลูกค้า *</label><input id="cCompany" maxlength="200" /></div>
               <div><label for="cProject">ชื่อโครงการ</label><input id="cProject" maxlength="200" /></div>
               <div><label for="cContact">ผู้ติดต่อ</label><input id="cContact" maxlength="200" /></div>
@@ -838,7 +839,59 @@
       $("expCsv").addEventListener("click", function () { download("csv"); });
       $("expXlsx").addEventListener("click", function () { download("xlsx"); });
       boot();
+    
+    (function initArBranches() {
+      var visBr = [], edBr = [], defBr = "HQ";
+      var topBar = document.querySelector(".tabs") || document.querySelector(".toolbar");
+      var fSel = document.createElement("select");
+      fSel.id = "arBranchFilter";
+      fSel.setAttribute("aria-label", "กรองตามสาขา");
+      fSel.style.cssText = "padding:6px 10px;border:1px solid #cbd5e1;border-radius:8px;font-size:13px;background:#fff;margin-left:auto";
+      if (topBar) topBar.appendChild(fSel);
+      function fillArBranches() {
+        fSel.textContent = "";
+        var o0 = document.createElement("option"); o0.value = ""; o0.textContent = "🏢 ทุกสาขา"; fSel.appendChild(o0);
+        visBr.forEach(function (b) { var o = document.createElement("option"); o.value = b.code; o.textContent = "🏢 " + b.name + " (" + b.code + ")"; fSel.appendChild(o); });
+        var cb = document.getElementById("cBranch");
+        if (cb) {
+          cb.textContent = "";
+          edBr.forEach(function (b) { var o = document.createElement("option"); o.value = b.code; o.textContent = b.name + " (" + b.code + ")"; cb.appendChild(o); });
+          cb.value = defBr || (edBr[0] ? edBr[0].code : "HQ");
+        }
+      }
+      fetch("/api/admin/branches", { credentials: "same-origin", cache: "no-store" })
+        .then(function (r) { return r.ok ? r.json() : null; })
+        .then(function (bd) {
+          if (!bd) return;
+          visBr = bd.visibleBranches || []; edBr = bd.editableBranches || []; defBr = bd.defaultBranch || "HQ";
+          fillArBranches();
+        }).catch(function () {});
+      fSel.addEventListener("change", function () {
+        var rbtn = document.getElementById("refreshBtn");
+        if (rbtn) rbtn.click();
+      });
+      var origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          var u = typeof input === "string" ? input : (input && input.url) || "";
+          if (u.indexOf("/api/admin/ar/") === 0) {
+            var method = (init && init.method ? init.method : "GET").toUpperCase();
+            if (method === "GET" && fSel.value && u.indexOf("branch=") === -1) {
+              input = u + (u.indexOf("?") === -1 ? "?" : "&") + "branch=" + encodeURIComponent(fSel.value);
+            } else if ((method === "POST" || method === "PUT") && init && typeof init.body === "string") {
+              var cb = document.getElementById("cBranch");
+              var parsed = JSON.parse(init.body);
+              if (parsed && typeof parsed === "object" && !parsed.branch_code && cb && cb.value) {
+                parsed.branch_code = cb.value;
+                init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+              }
+            }
+          }
+        } catch (_) {}
+        return origFetch.call(this, input, init);
+      };
     })();
+})();
   </script>
   <script src="/static/admin-nav.js"></script>
 </body>

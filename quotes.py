@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from . import db, promptpay
+from . import branches, db, promptpay
 
 QUOTE_EVENT = "quote_event"
 QUOTE_PROFILE_EVENT = "quote_profile"
@@ -281,6 +281,8 @@ def view(q: dict[str, Any]) -> dict[str, Any]:
     st = effective_status(q)
     out["status"] = st
     out["stored_status"] = q.get("status") or "draft"
+    out["branch_code"] = branches.normalize_branch_code(q.get("branch_code"))
+    out["branch_name"] = branches.branch_label(out["branch_code"])
     out["status_label"] = QUOTE_STATUS_TH.get(st, st)
     out["vat_mode_label"] = VAT_MODE_TH.get(q.get("vat_mode"), q.get("vat_mode"))
     tok = q.get("share_token")
@@ -289,7 +291,7 @@ def view(q: dict[str, Any]) -> dict[str, Any]:
     return out
 
 
-PUBLIC_FIELDS = ("quote_no", "issue_date", "valid_until", "reference", "payment_terms", "delivery_time",
+PUBLIC_FIELDS = ("quote_no", "branch_code", "issue_date", "valid_until", "reference", "payment_terms", "delivery_time",
                  "notes", "totals", "signatory_prepared", "signatory_approved", "signatory_customer")
 PUBLIC_ITEM_FIELDS = ("sku", "name", "brand", "description", "unit", "qty", "unit_price", "discount_type",
                       "discount_value", "discount_amount", "line_total", "image_url")
@@ -380,6 +382,10 @@ async def public_view(
     out["items"] = [{k: it.get(k) for k in PUBLIC_ITEM_FIELDS} for it in v.get("items") or []]
     out["customer"] = {k: (v.get("customer") or {}).get(k) for k in PUBLIC_CUSTOMER_FIELDS}
     prof = await get_profile()
+    await branches.ensure_loaded()
+    bc = branches.normalize_branch_code(q.get("branch_code"))
+    out["branch_code"] = bc
+    out["branch"] = branches.branch_print_info(bc, prof)
     out["profile"] = {k: prof.get(k) for k in PROFILE_PUBLIC}
     out["status"] = v["status"]
     out["status_label"] = v["status_label"]
@@ -523,6 +529,10 @@ async def _build(fields: dict[str, Any], base: dict[str, Any] | None) -> dict[st
     dval = fields.get("overall_discount_value", old_t.get("overall_discount_value", 0))
     vat_mode = fields.get("vat_mode") or base.get("vat_mode") or prof.get("default_vat_mode") or "exclude"
     base["vat_mode"] = vat_mode
+    if "branch_code" in fields:
+        base["branch_code"] = branches.normalize_branch_code(fields.get("branch_code"))
+    elif not base.get("branch_code"):
+        base["branch_code"] = branches.DEFAULT_BRANCH_CODE
     base["totals"] = compute_totals(items, dtype, dval, str(vat_mode))
     return base
 

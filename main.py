@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import attendance, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
+from app import attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -96,6 +96,41 @@ admin_ip_limiter = LoginRateLimiter(max_attempts=30, window_seconds=300)
 
 
 # ------------------------------------------------------------------ app factory
+async def _require_branch(user: dict[str, Any], branch_code: Any, action: str = "view") -> str:
+    await branches.ensure_loaded()
+    code = branches.normalize_branch_code(branch_code)
+    if not branches.can_branch(user, code, action):
+        act_th = {"view": "ดู", "edit": "แก้ไข/เพิ่ม", "delete": "ลบ"}.get(action, action)
+        raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์{act_th}ข้อมูลของสาขา {branches.branch_label(code)}")
+    return code
+
+
+async def _require_branch_move(user: dict[str, Any], old_code: Any, new_code: Any) -> str:
+    await branches.ensure_loaded()
+    oc = branches.normalize_branch_code(old_code)
+    nc = branches.normalize_branch_code(new_code) if new_code else oc
+    if not branches.can_move_branch(user, oc, nc):
+        if oc != nc:
+            raise _admin_error(403, "การย้ายรายการไปสาขาอื่นต้องมีสิทธิ์แก้ไขทั้งสาขาต้นทางและสาขาปลายทาง")
+        raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์แก้ไขข้อมูลของสาขา {branches.branch_label(oc)}")
+    return nc
+
+
+async def _resolve_create_branch(user: dict[str, Any], requested: Any = None) -> str:
+    await branches.ensure_loaded()
+    if requested is not None and str(requested).strip():
+        code = branches.normalize_branch_code(requested)
+        if not branches.get_branch(code):
+            raise _admin_error(400, f"ไม่พบสาขา {code}")
+        if not branches.can_branch(user, code, "edit"):
+            raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์สร้างหรือแก้ไขข้อมูลในสาขา {branches.branch_label(code)}")
+        return code
+    default_code = branches.default_branch_for_user(user, require_edit=True)
+    if not default_code:
+        raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไข/เพิ่มข้อมูลในสาขาใดเลย กรุณาติดต่อผู้ดูแลระบบ")
+    return default_code
+
+
 def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI):
@@ -453,6 +488,173 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(400, "ข้อมูลที่ส่งมาไม่ถูกต้อง")
         return body
 
+    # ---------------------------------------------------------- UO-49: Company Branches & Branch Access Control
+    async def _require_branch(user: dict[str, Any], branch_code: Any, action: str = "view") -> str:
+        await branches.ensure_loaded()
+        code = branches.normalize_branch_code(branch_code)
+        if not branches.can_branch(user, code, action):
+            act_th = {"view": "ดู", "edit": "แก้ไข/เพิ่ม", "delete": "ลบ"}.get(action, action)
+            raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์{act_th}ข้อมูลของสาขา {branches.branch_label(code)}")
+        return code
+
+    async def _require_branch_move(user: dict[str, Any], old_code: Any, new_code: Any) -> str:
+        await branches.ensure_loaded()
+        oc = branches.normalize_branch_code(old_code)
+        nc = branches.normalize_branch_code(new_code) if new_code else oc
+        if not branches.can_move_branch(user, oc, nc):
+            if oc != nc:
+                raise _admin_error(403, "การย้ายรายการไปสาขาอื่นต้องมีสิทธิ์แก้ไขทั้งสาขาต้นทางและสาขาปลายทาง")
+            raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์แก้ไขข้อมูลของสาขา {branches.branch_label(oc)}")
+        return nc
+
+    async def _resolve_create_branch(user: dict[str, Any], requested: Any = None) -> str:
+        await branches.ensure_loaded()
+        if requested is not None and str(requested).strip():
+            code = branches.normalize_branch_code(requested)
+            if not branches.get_branch(code):
+                raise _admin_error(400, f"ไม่พบสาขา {code}")
+            if not branches.can_branch(user, code, "edit"):
+                raise _admin_error(403, f"บัญชีนี้ไม่มีสิทธิ์สร้างหรือแก้ไขข้อมูลในสาขา {branches.branch_label(code)}")
+            return code
+        default_code = branches.default_branch_for_user(user, require_edit=True)
+        if not default_code:
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไข/เพิ่มข้อมูลในสาขาใดเลย กรุณาติดต่อผู้ดูแลระบบ")
+        return default_code
+
+    @app.get("/admin/branches", response_class=HTMLResponse)
+    async def admin_branches_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-branches.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/branches")
+    async def admin_branches_list(request: Request, include_inactive: bool = False) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await branches.ensure_loaded()
+        is_admin = user.get("role") == "admin"
+        all_items = branches.list_branches(include_inactive=bool(include_inactive and is_admin)) if is_admin else branches.user_visible_branches(user)
+        vis = branches.user_visible_branches(user)
+        ed = branches.user_editable_branches(user)
+        wh_rows = await db.fetch_all("SELECT code, name FROM warehouses WHERE is_active ORDER BY id")
+        return JSONResponse({
+            "ok": True,
+            "isAdmin": is_admin,
+            "branches": all_items,
+            "visibleBranches": vis,
+            "editableBranches": ed,
+            "defaultBranch": branches.default_branch_for_user(user, require_edit=True),
+            "activeBranch": branches.get_active_line_branch(user),
+            "warehouses": [{"code": w["code"], "name": w["name"]} for w in wh_rows],
+            "actions": list(branches.BRANCH_ACTIONS),
+            "actionLabels": dict(branches.BRANCH_ACTION_LABELS),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/branches")
+    async def admin_branches_create(request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        try:
+            br = await branches.create_branch(body, int(me["id"]))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "branch": br, "branches": branches.list_branches(include_inactive=True)},
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/branches/{code}")
+    async def admin_branches_update(code: str, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        try:
+            br = await branches.update_branch(code, body, int(me["id"]))
+        except LookupError as exc:
+            raise _admin_error(404, str(exc)) from None
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "branch": br, "branches": branches.list_branches(include_inactive=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/branches/{code}")
+    async def admin_branches_delete(code: str, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        try:
+            removed = await branches.delete_branch(code, int(me["id"]))
+        except LookupError as exc:
+            raise _admin_error(404, str(exc)) from None
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "deleted": removed, "branches": branches.list_branches(include_inactive=True)},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/branches/permissions")
+    async def admin_branches_permissions_get(request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        await branches.ensure_loaded(force=True)
+        groups = [
+            {"key": r, "name": permissions.role_label(r), "builtin": True}
+            for r in permissions.EDITABLE_ROLES
+        ] + [
+            {"key": g["id"], "name": g["name"], "builtin": False}
+            for g in permissions.groups_public()
+        ]
+        return JSONResponse({
+            "ok": True,
+            "branches": branches.list_branches(),
+            "groups": groups,
+            "groupPermissions": branches.all_group_branch_configs(),
+            "actions": list(branches.BRANCH_ACTIONS),
+            "actionLabels": dict(branches.BRANCH_ACTION_LABELS),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/branches/groups/{group_key}")
+    async def admin_branches_group_put(group_key: str, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        try:
+            cfg = await branches.save_group_branch_config(group_key, body.get("branches") or {}, int(me["id"]))
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "group": group_key, "branches": cfg}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/branches/users/{user_id}")
+    async def admin_branches_user_get(user_id: int, request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        await branches.ensure_loaded(force=True)
+        return JSONResponse({
+            "ok": True,
+            "userId": user_id,
+            "role": target["role"],
+            "branches": branches.list_branches(),
+            "override": branches.user_branch_override(user_id),
+            "effective": branches.effective_branch_matrix(target),
+            "actions": list(branches.BRANCH_ACTIONS),
+            "actionLabels": dict(branches.BRANCH_ACTION_LABELS),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/branches/users/{user_id}")
+    async def admin_branches_user_put(user_id: int, request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        target = await db.get_admin_user(user_id)
+        if not target:
+            raise _admin_error(404, "ไม่พบผู้ใช้นี้")
+        if target["role"] == "admin":
+            raise _admin_error(400, "ผู้ดูแลระบบ (admin) มีสิทธิ์ทุกสาขาเสมอ")
+        body = await _uo38_body(request)
+        mode = "custom" if body.get("mode") == "custom" else "inherit"
+        ov = await branches.save_user_branch_override(user_id, mode, body.get("branches") or {}, int(me["id"]))
+        return JSONResponse({
+            "ok": True,
+            "userId": user_id,
+            "override": ov,
+            "effective": branches.effective_branch_matrix(target),
+        }, headers={"Cache-Control": "no-store"})
+
     @app.get("/api/admin/permissions/groups")
     async def uo38_groups_get(request: Request) -> JSONResponse:
         await _uo37_admin(request)
@@ -720,6 +922,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
             ("/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
             ("/admin/sales-report", "📈 ยอดขายรายวันแยกหมวด", "รายงานยอดขายรายวันของฝ่ายขายและเถ้าแก่น้อย แยกตามหมวดสินค้า", ("sales.daily_report", "kpi.view_all")),
+            ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -1074,10 +1277,20 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.post("/api/admin/categories")
     async def admin_create_category(payload: AdminCategoryRequest, request: Request) -> JSONResponse:
-        await require_product_edit(request)
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        need_cat_only = bool(payload.reject_duplicate)
+        if not (permissions.can(user, "products.categories") or (not need_cat_only and permissions.can(user, "products.edit"))):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์เพิ่มหมวดหมู่สินค้า")
         _check_admin_csrf(request)
         name = _clean_text(payload.name, "ชื่อหมวดหมู่", 150, required=True) or ""
-        cat = await db.create_category(name)
+        try:
+            try:
+                cat = await db.create_category(name, actor=user, reject_duplicate=bool(payload.reject_duplicate))
+            except TypeError:
+                cat = await db.create_category(name)
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
         return JSONResponse({"ok": True, "category": {"id": cat["id"], "name": cat["name"]},
                              "created": bool(cat.get("created"))},
                             status_code=201 if cat.get("created") else 200, headers={"Cache-Control": "no-store"})
@@ -2675,12 +2888,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/logistics/shipments")
-    async def logistics_list(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
-        await require_logistics(request)
+    async def logistics_list(request: Request, status: str | None = None, q: str | None = None, branch: str | None = None) -> JSONResponse:
+        user = await require_logistics(request)
+        await branches.ensure_loaded()
         s: Settings = request.app.state.settings
         if status and status != "all" and status not in db.SHIPMENT_STATUSES:
             raise _admin_error(400, "สถานะไม่ถูกต้อง")
-        rows, counts = await db.list_shipments(status, (q or "")[:100])
+        rows, _counts = await db.list_shipments(status, (q or "")[:100])
+        rows = branches.filter_records_by_branch(rows, user, branch)
+        all_rows, _ = await db.list_shipments()
+        all_vis = branches.filter_records_by_branch(all_rows, user, branch)
+        counts: dict[str, int] = {k: 0 for k in db.SHIPMENT_STATUS_TH}
+        for r in all_vis:
+            counts[r["status"]] = counts.get(r["status"], 0) + 1
         return JSONResponse({"ok": True, "items": [_shipment_admin_item(r, s) for r in rows[:500]],
                              "counts": counts, "statuses": db.SHIPMENT_STATUS_TH,
                              "total": len(rows)}, headers={"Cache-Control": "no-store"})
@@ -2711,6 +2931,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                                     "(ผู้ดูแลระบบตั้งค่าให้ไม่บังคับได้ที่หน้าแพ็กและจัดส่ง)")
         for item in bill_items:
             await _prepare_logistics_photo(s, item)  # validate before creating anything
+        fields["branch_code"] = await _resolve_create_branch(user, getattr(payload, "branch_code", None))
         state, created = await db.create_shipment(fields, user, source="web")
         if created:
             for item in bill_items:
@@ -2727,11 +2948,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/logistics/shipments/{shipment_id}")
     async def logistics_get(shipment_id: str, request: Request) -> JSONResponse:
-        await require_logistics(request)
+        user = await require_logistics(request)
         s: Settings = request.app.state.settings
         state = await db.get_shipment(shipment_id)
         if not state:
             raise _admin_error(404, "ไม่พบรายการจัดส่งนี้")
+        await _require_branch(user, state.get("branch_code"), "view")
         return JSONResponse({"ok": True, "shipment": _shipment_admin_item(state, s, detail=True)},
                             headers={"Cache-Control": "no-store"})
 
@@ -2740,7 +2962,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user = await require_logistics(request)
         _check_admin_csrf(request)
         s: Settings = request.app.state.settings
-        changes = _logistics_fields(payload.model_dump(exclude_unset=True), creating=False)
+        existing_sh = await db.get_shipment(shipment_id)
+        if not existing_sh:
+            raise _admin_error(404, "ไม่พบรายการจัดส่งนี้")
+        raw_ch = payload.model_dump(exclude_unset=True)
+        changes = _logistics_fields(raw_ch, creating=False)
+        new_bc = await _require_branch_move(user, existing_sh.get("branch_code"), raw_ch.get("branch_code"))
+        if "branch_code" in raw_ch:
+            changes["branch_code"] = new_bc
         try:
             state = await db.update_shipment(shipment_id, changes, user, source="web")
         except db.ShipmentError as exc:
@@ -2878,11 +3107,15 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await permissions.ensure_loaded()
         if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or permissions.can(user, "kpi.view_all")):
             raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
+        await branches.ensure_loaded()
         vis_wh = permissions.visible_warehouse_codes(user)
+        vis_br = branches.visible_branch_codes(user)
+        br_q = request.query_params.get("branch")
         try:
             data = await kpi.compute_shipping_kpi(
                 period=period, date_from=date_from, date_to=date_to,
                 warehouse_code=warehouse, visible_warehouses=vis_wh,
+                branch_code=br_q, visible_branches=vis_br,
             )
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
@@ -2972,7 +3205,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงาน KPI")
         if not can_all and ((group or "").strip() not in ("", "all") or (user_id is not None and int(user_id) != int(user["id"]))):
             raise _admin_error(403, "บัญชีนี้ดูได้เฉพาะ KPI ของตนเอง")
+        await branches.ensure_loaded()
         vis_wh = permissions.visible_warehouse_codes(user)
+        vis_br = branches.visible_branch_codes(user)
+        br_q = request.query_params.get("branch")
         try:
             data = await kpi.compute_all_kpi(
                 period=period, date_from=date_from, date_to=date_to,
@@ -2980,6 +3216,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 filter_user_id=user_id if can_all else int(user["id"]),
                 group=group if can_all else None,
                 warehouse_code=warehouse, visible_warehouses=vis_wh,
+                branch_code=br_q, visible_branches=vis_br,
             )
         except ValueError as exc:
             raise _admin_error(400, str(exc)) from None
@@ -3087,14 +3324,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงานยอดขายรายวัน")
         if not can_all and ((group or "").strip() not in ("", "all") or (user_id is not None and int(user_id) != int(user["id"]))):
             raise _admin_error(403, "พนักงานขายดูได้เฉพาะยอดขายของตนเอง")
+        await branches.ensure_loaded()
         can_cost = permissions.can(user, "cost.view")
         vis_wh = permissions.visible_warehouse_codes(user)
+        vis_br = branches.visible_branch_codes(user)
+        br_q = request.query_params.get("branch")
         try:
             rep = await kpi.compute_daily_sales_report(
                 report_date=date, user=user, can_view_all=can_all,
                 group=group if can_all else None,
                 filter_user_id=user_id if can_all else int(user["id"]),
                 warehouse_code=warehouse, visible_warehouses=vis_wh,
+                branch_code=br_q, visible_branches=vis_br,
                 can_view_cost=can_cost,
             )
         except ValueError as exc:
@@ -3212,7 +3453,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         _check_admin_csrf(request)
         fields = payload.model_dump(exclude_unset=True) if hasattr(payload, "model_dump") else payload.dict(exclude_unset=True)
         wh = fields.pop("warehouse_code", None)
+        bc = await _resolve_create_branch(user, fields.pop("branch_code", None))
         ex = ocr.normalize_extracted({**ocr.empty_extracted(), **fields, "confidence": "high"})
+        ex["branch_code"] = bc
         ex["warnings"] = [w for w in ex["warnings"] if "ความมั่นใจ" not in w]
         ex["warnings"] = ["กรอกข้อมูลเอง (ไม่ได้ใช้ AI อ่านเอกสาร)"] + ex["warnings"]
         await _ocr_match_products(ex)
@@ -3225,12 +3468,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @app.get("/api/admin/ocr/scans")
     async def ocr_list_scans(request: Request, status: str | None = None, doc_type: str | None = None,
                              direction: str | None = None, date_from: str | None = None,
-                             date_to: str | None = None, q: str | None = None) -> JSONResponse:
-        await require_ocr(request)
+                             date_to: str | None = None, q: str | None = None, branch: str | None = None) -> JSONResponse:
+        user = await require_ocr(request)
+        await branches.ensure_loaded()
         if status and status != "all" and status not in db.OCR_STATUSES:
             raise _admin_error(400, "สถานะไม่ถูกต้อง")
         rows = await db.list_ocr_scans(status, doc_type, direction, _ocr_day(date_from), _ocr_day(date_to),
                                        (q or "")[:100])
+        rows = branches.filter_records_by_branch(rows, user, branch)
         counts = {st: 0 for st in db.OCR_STATUSES}
         for d in await db.list_ocr_scans():
             if d.get("status") in counts:
@@ -3240,10 +3485,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/api/admin/ocr/scans/{scan_id}")
     async def ocr_get_scan(scan_id: str, request: Request) -> JSONResponse:
-        await require_ocr(request)
+        user = await require_ocr(request)
         state = await db.get_ocr_scan(scan_id)
         if not state:
             raise _admin_error(404, "ไม่พบรายการสแกนนี้")
+        await _require_branch(user, state.get("branch_code"), "view")
         return JSONResponse({"ok": True, "scan": _ocr_scan_item(state)}, headers={"Cache-Control": "no-store"})
 
     @app.patch("/api/admin/ocr/scans/{scan_id}")
@@ -3253,6 +3499,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         state = await db.get_ocr_scan(scan_id)
         if not state:
             raise _admin_error(404, "ไม่พบรายการสแกนนี้")
+        await _require_branch(user, state.get("branch_code"), "edit")
         fields = payload.model_dump(exclude_unset=True) if hasattr(payload, "model_dump") else payload.dict(exclude_unset=True)
         changes = await _ocr_edit_changes(state, fields)
         try:
@@ -4778,6 +5025,10 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await promotions_line_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "sales_push_settings":
         return await sales_push_settings_line_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "category_add":
+        return await category_add_messages(user, cmd.query or "")
+    if cmd.kind == "branch_switch":
+        return await branch_switch_messages(user, cmd.query or "")
     if cmd.kind in ("category_list", "category_rename", "category_delete"):
         return await category_manage_line_messages(cmd, text, user, line_user_id, s)
 
@@ -5376,6 +5627,7 @@ class AdminAdjustRequest(BaseModel):
 
 class AdminCategoryRequest(BaseModel):
     name: str = Field(default="", max_length=300)
+    reject_duplicate: bool = False
 
 
 class AdminProductRequest(BaseModel):
@@ -8047,6 +8299,8 @@ def _shipment_admin_item(state: dict[str, Any], s: Settings, detail: bool = Fals
     out["box_count"] = db.shipment_box_count(state)
     out["boxes_received"] = state.get("boxes_received")
     out["bill_amount"] = state.get("bill_amount")
+    out["branch_code"] = branches.normalize_branch_code(state.get("branch_code"))
+    out["branch_name"] = branches.branch_label(state.get("branch_code"))
     out["warehouse_code"] = state.get("warehouse_code")
     out["expected_date"] = state.get("expected_date")
     out["box_mismatch"] = db.shipment_box_mismatch(state)
@@ -8629,6 +8883,7 @@ class OcrScanRequest(BaseModel):
 
 
 class OcrManualRequest(BaseModel):
+    branch_code: str | None = None
     doc_type: str | None = Field(default=None, max_length=30)
     ref_no: str | None = Field(default=None, max_length=100)
     doc_date: str | None = Field(default=None, max_length=40)
@@ -9992,6 +10247,7 @@ class PoItemRequest(BaseModel):
 
 
 class PoRequest(BaseModel):
+    branch_code: str | None = None
     supplier_id: str | None = Field(default=None, max_length=32)
     supplier_name: str | None = Field(default=None, max_length=300)
     warehouse_code: str | None = Field(default=None, max_length=32)
@@ -10108,12 +10364,14 @@ def _register_uo22(app: FastAPI) -> None:
         return JSONResponse({"ok": True, "supplier": _supplier_out(st)}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/po")
-    async def po_list_api(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+    async def po_list_api(request: Request, status: str | None = None, q: str | None = None, branch: str | None = None) -> JSONResponse:
         user = await _uo22_session_user(request)
+        await branches.ensure_loaded()
         if status and status not in ("all", "incoming") and status not in db.PO_STATUSES:
             raise _admin_error(400, "สถานะไม่ถูกต้อง")
         cc = await db.can_view_cost(user)
         rows, counts = await db.list_pos(status, (q or "")[:100])
+        rows = branches.filter_records_by_branch(rows, user, branch)
         _, wh_codes = await _sales_warehouse_scope(user)
         if wh_codes is not None:
             rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
@@ -10132,8 +10390,10 @@ def _register_uo22(app: FastAPI) -> None:
     async def po_create_api(payload: PoRequest, request: Request) -> JSONResponse:
         me = await _uo22_require_admin(request)
         _check_admin_csrf(request)
+        po_data = _po_fields(payload, True)
+        po_data["branch_code"] = await _resolve_create_branch(me, getattr(payload, "branch_code", None))
         try:
-            st = await db.create_po(_po_fields(payload, True), me)
+            st = await db.create_po(po_data, me)
         except db.PoError as exc:
             raise _admin_error(exc.status, exc.message) from None
         return JSONResponse({"ok": True, "po": _po_item_out(st, True)}, status_code=201,
@@ -10175,6 +10435,7 @@ def _register_uo22(app: FastAPI) -> None:
         po = await db.get_po(po_id)
         if not po:
             raise _admin_error(404, "ไม่พบใบสั่งซื้อนี้")
+        await _require_branch(user, po.get("branch_code"), "view")
         cc = await db.can_view_cost(user)
         return JSONResponse({"ok": True, "po": _po_item_out(po, cc), "caps": po_caps(user, cc), "canViewCost": cc},
                             headers={"Cache-Control": "no-store"})
@@ -10401,16 +10662,20 @@ async def _ar_manage_user(request: Request) -> dict[str, Any]:
 
 
 def _ar_customer_out(c: dict[str, Any]) -> dict[str, Any]:
+    bc = branches.normalize_branch_code(c.get("branch_code"))
     out = {k: c.get(k) for k in ("customer_id", "company_name", "project_name", "contact_name", "phone", "email",
                                  "tax_id", "address", "credit_limit", "payment_terms_days", "note", "is_active",
                                  "outstanding_balance", "credit_available", "over_credit", "invoice_count",
                                  "created_at", "updated_at", "updated_by")}
     out["created_at_display"] = _uo21_time(c.get("created_at"))
+    out["branch_code"] = bc
+    out["branch_name"] = branches.branch_label(bc)
     out["updated_at_display"] = _uo21_time(c.get("updated_at"))
     return out
 
 
 def _ar_invoice_out(v: dict[str, Any]) -> dict[str, Any]:
+    bc = branches.normalize_branch_code(v.get("branch_code"))
     out = {k: v.get(k) for k in ("invoice_id", "customer_id", "company_name", "project_name", "ref_no", "invoice_no",
                                  "installment_label", "issue_date", "due_date", "amount", "paid_amount", "remaining",
                                  "status", "status_label", "aging_bucket", "aging_label", "days_overdue", "note",
@@ -10424,6 +10689,9 @@ def _ar_invoice_out(v: dict[str, Any]) -> dict[str, Any]:
     out["payments"] = pays
     if "_credit" in v:
         out["credit"] = v["_credit"]
+    out["branch_code"] = bc
+    out["branch_name"] = branches.branch_label(bc)
+    out["branch"] = branches.branch_print_info(bc)
     if "_payment" in v:
         out["payment"] = v["_payment"]
     return out
@@ -10454,6 +10722,7 @@ def _ar_filter_invoices(rows: list[dict[str, Any]], status: str | None, bucket: 
 
 
 class CustomerRequest(BaseModel):
+    branch_code: str | None = None
     company_name: str | None = Field(default=None, max_length=300)
     project_name: str | None = Field(default=None, max_length=300)
     contact_name: str | None = Field(default=None, max_length=300)
@@ -10468,6 +10737,7 @@ class CustomerRequest(BaseModel):
 
 
 class ArInvoiceRequest(BaseModel):
+    branch_code: str | None = None
     customer_id: str | None = Field(default=None, max_length=32)
     ref_no: str | None = Field(default=None, max_length=150)
     invoice_no: str | None = Field(default=None, max_length=150)
@@ -10627,16 +10897,33 @@ def _register_uo23(app: FastAPI) -> None:
         }, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/ar/summary")
-    async def ar_summary(request: Request) -> JSONResponse:
-        await _ar_view_user(request)
+    async def ar_summary(request: Request, branch: str | None = None) -> JSONResponse:
+        user = await _ar_view_user(request)
+        await branches.ensure_loaded()
         snap = await db.ar_snapshot()
-        return JSONResponse({"ok": True, "summary": snap["summary"]}, headers={"Cache-Control": "no-store"})
+        invs = branches.filter_records_by_branch(snap["invoices"], user, branch)
+        custs = branches.filter_records_by_branch(snap["customers"], user, branch)
+        outstanding = round(sum(float(i.get("remaining") or 0) for i in invs if i.get("status") in ("unpaid", "partial")), 2)
+        overdue = round(sum(float(i.get("remaining") or 0) for i in invs if i.get("status") in ("unpaid", "partial") and (i.get("days_overdue") or 0) > 0), 2)
+        due_soon = round(sum(float(i.get("remaining") or 0) for i in invs if i.get("status") in ("unpaid", "partial") and i.get("bucket") == "due_soon"), 2)
+        summary = dict(snap["summary"])
+        summary.update({
+            "customer_count": len(custs),
+            "invoice_count": len(invs),
+            "open_invoice_count": sum(1 for i in invs if i.get("status") in ("unpaid", "partial")),
+            "total_outstanding": outstanding,
+            "total_overdue": overdue,
+            "total_due_soon": due_soon,
+            "overdue_count": sum(1 for i in invs if i.get("status") in ("unpaid", "partial") and (i.get("days_overdue") or 0) > 0),
+        })
+        return JSONResponse({"ok": True, "summary": summary}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/ar/customers")
-    async def ar_customers(request: Request, q: str | None = None, include_inactive: bool = True) -> JSONResponse:
+    async def ar_customers(request: Request, q: str | None = None, include_inactive: bool = True, branch: str | None = None) -> JSONResponse:
         user = await _ar_view_user(request)
+        await branches.ensure_loaded()
         snap = await db.ar_snapshot()
-        rows = snap["customers"]
+        rows = branches.filter_records_by_branch(snap["customers"], user, branch)
         if not include_inactive:
             rows = [c for c in rows if c.get("is_active", True)]
         if q and q.strip():
@@ -10649,8 +10936,10 @@ def _register_uo23(app: FastAPI) -> None:
     @app.post("/api/admin/ar/customers")
     async def ar_customer_create(payload: CustomerRequest, request: Request) -> JSONResponse:
         me = await _ar_manage_user(request)
+        data = payload.model_dump(exclude_unset=True)
+        data["branch_code"] = await _resolve_create_branch(me, data.get("branch_code"))
         try:
-            st = await db.save_customer(payload.model_dump(exclude_unset=True), me)
+            st = await db.save_customer(data, me)
         except db.ArError as exc:
             raise _admin_error(exc.status, exc.message) from None
         snap = await db.ar_snapshot()
@@ -10661,8 +10950,16 @@ def _register_uo23(app: FastAPI) -> None:
     @app.put("/api/admin/ar/customers/{customer_id}")
     async def ar_customer_update(customer_id: str, payload: CustomerRequest, request: Request) -> JSONResponse:
         me = await _ar_manage_user(request)
+        snap0 = await db.ar_snapshot()
+        existing = next((x for x in snap0["customers"] if x["customer_id"] == customer_id.strip().upper()), None)
+        if not existing:
+            raise _admin_error(404, "ไม่พบลูกค้าโครงการนี้")
+        data = payload.model_dump(exclude_unset=True)
+        new_bc = await _require_branch_move(me, existing.get("branch_code"), data.get("branch_code"))
+        if "branch_code" in data:
+            data["branch_code"] = new_bc
         try:
-            st = await db.save_customer(payload.model_dump(exclude_unset=True), me, customer_id=customer_id)
+            st = await db.save_customer(data, me, customer_id=customer_id)
         except db.ArError as exc:
             raise _admin_error(exc.status, exc.message) from None
         snap = await db.ar_snapshot()
@@ -10671,26 +10968,29 @@ def _register_uo23(app: FastAPI) -> None:
 
     @app.get("/api/admin/ar/customers/{customer_id}")
     async def ar_customer_get(customer_id: str, request: Request) -> JSONResponse:
-        await _ar_view_user(request)
+        user = await _ar_view_user(request)
         snap = await db.ar_snapshot()
         cid = customer_id.strip().upper()
         c = next((x for x in snap["customers"] if x["customer_id"] == cid), None)
         if not c:
             raise _admin_error(404, "ไม่พบลูกค้าโครงการนี้")
+        await _require_branch(user, c.get("branch_code"), "view")
         invs = [v for v in snap["invoices"] if v["customer_id"] == cid]
         return JSONResponse({"ok": True, "customer": _ar_customer_out(c),
                              "invoices": [_ar_invoice_out(v) for v in invs]}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/ar/invoices")
     async def ar_invoices(request: Request, status: str | None = None, bucket: str | None = None,
-                          customer_id: str | None = None, q: str | None = None) -> JSONResponse:
+                          customer_id: str | None = None, q: str | None = None, branch: str | None = None) -> JSONResponse:
         user = await _ar_view_user(request)
+        await branches.ensure_loaded()
         if status and status not in ("all", "open") and status not in db.AR_STATUSES:
             raise _admin_error(400, "สถานะไม่ถูกต้อง")
         if bucket and bucket not in ("all", "overdue") and bucket not in db.AR_BUCKETS:
             raise _admin_error(400, "ช่วงอายุหนี้ไม่ถูกต้อง")
         snap = await db.ar_snapshot()
-        rows = _ar_filter_invoices(snap["invoices"], status, bucket, customer_id, (q or "")[:100])
+        vis_invs = branches.filter_records_by_branch(snap["invoices"], user, branch)
+        rows = _ar_filter_invoices(vis_invs, status, bucket, customer_id, (q or "")[:100])
         return JSONResponse({"ok": True, "items": [_ar_invoice_out(v) for v in rows[:1000]],
                              "summary": snap["summary"], "caps": ar_caps(user)},
                             headers={"Cache-Control": "no-store"})
@@ -10698,8 +10998,15 @@ def _register_uo23(app: FastAPI) -> None:
     @app.post("/api/admin/ar/invoices")
     async def ar_invoice_create(payload: ArInvoiceRequest, request: Request) -> JSONResponse:
         me = await _ar_manage_user(request)
+        data = payload.model_dump()
+        snap0 = await db.ar_snapshot()
+        cid0 = str(data.get("customer_id") or "").strip().upper()
+        cust0 = next((x for x in snap0["customers"] if x["customer_id"] == cid0), None)
+        if cust0:
+            await _require_branch(me, cust0.get("branch_code"), "view")
+        data["branch_code"] = await _resolve_create_branch(me, data.get("branch_code") or (cust0.get("branch_code") if cust0 else None))
         try:
-            inv = await db.create_ar_invoice(payload.model_dump(), me)
+            inv = await db.create_ar_invoice(data, me)
         except db.ArError as exc:
             raise _admin_error(exc.status, exc.message) from None
         out = _ar_invoice_out(inv)
@@ -10712,23 +11019,31 @@ def _register_uo23(app: FastAPI) -> None:
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/ar/ocr-candidates")
-    async def ar_ocr_candidates(request: Request) -> JSONResponse:
-        await _ar_view_user(request)
-        return JSONResponse({"ok": True, "items": await db.ar_ocr_candidates()}, headers={"Cache-Control": "no-store"})
+    async def ar_ocr_candidates(request: Request, branch: str | None = None) -> JSONResponse:
+        user = await _ar_view_user(request)
+        await branches.ensure_loaded()
+        items = branches.filter_records_by_branch(await db.ar_ocr_candidates(), user, branch)
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/ar/invoices/{invoice_id}")
     async def ar_invoice_get(invoice_id: str, request: Request) -> JSONResponse:
-        await _ar_view_user(request)
+        user = await _ar_view_user(request)
         snap = await db.ar_snapshot()
         iid = invoice_id.strip().upper()
         v = next((x for x in snap["invoices"] if x["invoice_id"] == iid), None)
         if not v:
             raise _admin_error(404, "ไม่พบบิลนี้")
+        await _require_branch(user, v.get("branch_code"), "view")
         return JSONResponse({"ok": True, "invoice": _ar_invoice_out(v)}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/ar/invoices/{invoice_id}/payments")
     async def ar_payment_create(invoice_id: str, payload: ArPaymentRequest, request: Request) -> JSONResponse:
         me = await _ar_manage_user(request)
+        snap0 = await db.ar_snapshot()
+        inv0 = next((x for x in snap0["invoices"] if x["invoice_id"] == invoice_id.strip().upper()), None)
+        if not inv0:
+            raise _admin_error(404, "ไม่พบบิลนี้")
+        await _require_branch(me, inv0.get("branch_code"), "edit")
         if not payload.confirm:
             raise _admin_error(400, "กรุณายืนยันการบันทึกรับชำระก่อน")
         try:
@@ -10742,6 +11057,11 @@ def _register_uo23(app: FastAPI) -> None:
     async def ar_invoice_cancel(invoice_id: str, request: Request,
                                 payload: ArCancelRequest | None = None) -> JSONResponse:
         me = await _ar_manage_user(request)
+        snap0 = await db.ar_snapshot()
+        inv0 = next((x for x in snap0["invoices"] if x["invoice_id"] == invoice_id.strip().upper()), None)
+        if not inv0:
+            raise _admin_error(404, "ไม่พบบิลนี้")
+        await _require_branch(me, inv0.get("branch_code"), "delete")
         try:
             inv = await db.cancel_ar_invoice(invoice_id, me, payload.note if payload else None)
         except db.ArError as exc:
@@ -10754,12 +11074,20 @@ def _register_uo23(app: FastAPI) -> None:
         overdue_only: bool = False,
         q: str | None = None,
         format: str | None = "json",
+        branch: str | None = None,
     ) -> Response:
-        await _ar_view_user(request)
+        user = await _ar_view_user(request)
+        await branches.ensure_loaded()
         fmt = (format or "json").strip().lower()
         if fmt not in ("json", "csv", "xlsx"):
             raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ json, csv หรือ xlsx)")
-        report = await db.ar_outstanding_report(overdue_only=overdue_only, q=(q or "").strip()[:100] or None)
+        snap = await db.ar_snapshot()
+        snap = {
+            **snap,
+            "customers": branches.filter_records_by_branch(snap["customers"], user, branch),
+            "invoices": branches.filter_records_by_branch(snap["invoices"], user, branch),
+        }
+        report = db.build_ar_outstanding_report(snap, overdue_only=overdue_only, q=(q or "").strip()[:100] or None)
         if fmt == "json":
             return JSONResponse({"ok": True, "report": report}, headers={"Cache-Control": "no-store"})
         headers = [
@@ -10971,7 +11299,15 @@ async def ar_outstanding_line_messages(
         q = raw_q.split("|", 1)[1].strip() or None
         if q:
             filter_parts.append(q)
-    report = await db.ar_outstanding_report(overdue_only=overdue_only, q=q)
+    await branches.ensure_loaded()
+    _snap_line = await db.ar_snapshot()
+    _active_br = branches.get_active_line_branch(user) if len(branches.user_visible_branches(user)) > 1 else None
+    _snap_line = {
+        **_snap_line,
+        "customers": branches.filter_records_by_branch(_snap_line["customers"], user, _active_br),
+        "invoices": branches.filter_records_by_branch(_snap_line["invoices"], user, _active_br),
+    }
+    report = db.build_ar_outstanding_report(_snap_line, overdue_only=overdue_only, q=q)
     await _log(text, user, line_user_id, None, "ar_outstanding_report")
     return [flex.ar_outstanding_report_card(
         report,
@@ -11133,11 +11469,13 @@ def _register_uo24(app: FastAPI) -> None:
         return JSONResponse({"ok": True, "items": out}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/quotes")
-    async def quotes_list(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
-        await _quote_user(request)
-        rows = await quotes.list_quotes(status, (q or "")[:100])
-        counts: dict[str, int] = {s: 0 for s in quotes.QUOTE_STATUSES}
-        for r in await quotes.list_quotes():
+    async def quotes_list(request: Request, status: str | None = None, q: str | None = None, branch: str | None = None) -> JSONResponse:
+        user = await _quote_user(request)
+        await branches.ensure_loaded()
+        rows = branches.filter_records_by_branch(await quotes.list_quotes(status, (q or "")[:100]), user, branch)
+        all_vis = branches.filter_records_by_branch(await quotes.list_quotes(), user, branch)
+        counts: dict[str, int] = {st: 0 for st in quotes.QUOTE_STATUSES}
+        for r in all_vis:
             counts[r["status"]] = counts.get(r["status"], 0) + 1
         return JSONResponse({"ok": True, "items": rows, "counts": counts, "total": sum(counts.values())},
                             headers={"Cache-Control": "no-store"})
@@ -11146,6 +11484,7 @@ def _register_uo24(app: FastAPI) -> None:
     async def quotes_create(request: Request) -> JSONResponse:
         user = await _quote_writer(request)
         body = await _quote_body(request)
+        body["branch_code"] = await _resolve_create_branch(user, body.get("branch_code"))
         try:
             q = await quotes.create_quote(body, user)
         except quotes.QuoteError as exc:
@@ -11155,9 +11494,10 @@ def _register_uo24(app: FastAPI) -> None:
     # export routes before /{quote_id}
     @app.get("/api/admin/export/quotes")
     async def quotes_export(request: Request, format: str | None = "csv", status: str | None = None,
-                            q: str | None = None) -> Any:
-        await _quote_user(request)
-        rows = await quotes.list_quotes(status, (q or "")[:100])
+                            q: str | None = None, branch: str | None = None) -> Any:
+        user = await _quote_user(request)
+        await branches.ensure_loaded()
+        rows = branches.filter_records_by_branch(await quotes.list_quotes(status, (q or "")[:100]), user, branch)
         headers = ["เลขที่ใบเสนอราคา", "วันที่ออก", "ยืนราคาถึง", "บริษัท/ลูกค้า", "โครงการ", "ผู้ติดต่อ", "อ้างอิง",
                    "จำนวนรายการ", "รวมเป็นเงิน", "ส่วนลดท้ายบิล", "รูปแบบ VAT", "VAT 7%", "ยอดสุทธิ", "สถานะ",
                    "สร้างโดย", "สร้างเมื่อ (UTC)"]
@@ -11174,11 +11514,12 @@ def _register_uo24(app: FastAPI) -> None:
 
     @app.get("/api/admin/quotes/{quote_id}/export")
     async def quote_export_one(quote_id: str, request: Request, format: str | None = "csv") -> Any:
-        await _quote_user(request)
+        user = await _quote_user(request)
         try:
             q = quotes.view(await quotes.get_quote(quote_id))
         except quotes.QuoteError as exc:
             raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, q.get("branch_code"), "view")
         headers = ["ลำดับ", "รหัสสินค้า", "รายการ", "แบรนด์", "รายละเอียด", "จำนวน", "หน่วย", "ราคา/หน่วย",
                    "ส่วนลด", "รวมเงิน", "ลิงก์รูปสินค้า"]
         out = []
@@ -11199,11 +11540,12 @@ def _register_uo24(app: FastAPI) -> None:
 
     @app.get("/api/admin/quotes/{quote_id}")
     async def quote_get(quote_id: str, request: Request) -> JSONResponse:
-        await _quote_user(request)
+        user = await _quote_user(request)
         try:
             q = await quotes.get_quote(quote_id)
         except quotes.QuoteError as exc:
             raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, q.get("branch_code"), "view")
         return JSONResponse({"ok": True, "quote": _quote_out(q), "profile": await quotes.get_profile()},
                             headers={"Cache-Control": "no-store"})
 
@@ -11211,6 +11553,13 @@ def _register_uo24(app: FastAPI) -> None:
     async def quote_update(quote_id: str, request: Request) -> JSONResponse:
         user = await _quote_writer(request)
         body = await _quote_body(request)
+        try:
+            existing = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        new_bc = await _require_branch_move(user, existing.get("branch_code"), body.get("branch_code"))
+        if "branch_code" in body:
+            body["branch_code"] = new_bc
         try:
             q = await quotes.update_quote(quote_id, body, user)
         except quotes.QuoteError as exc:
@@ -11222,6 +11571,11 @@ def _register_uo24(app: FastAPI) -> None:
         user = await _quote_writer(request)
         body = await _quote_body(request)
         try:
+            existing = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, existing.get("branch_code"), "edit")
+        try:
             q = await quotes.set_status(quote_id, str(body.get("status") or ""), user)
         except quotes.QuoteError as exc:
             raise _admin_error(exc.status, exc.message) from exc
@@ -11230,6 +11584,11 @@ def _register_uo24(app: FastAPI) -> None:
     @app.post("/api/admin/quotes/{quote_id}/duplicate")
     async def quote_duplicate(quote_id: str, request: Request) -> JSONResponse:
         user = await _quote_writer(request)
+        try:
+            existing = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, existing.get("branch_code"), "edit")
         try:
             q = await quotes.duplicate_quote(quote_id, user)
         except quotes.QuoteError as exc:
@@ -11240,6 +11599,11 @@ def _register_uo24(app: FastAPI) -> None:
     async def quote_delete(quote_id: str, request: Request) -> JSONResponse:
         user = await _quote_writer(request)
         try:
+            existing = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, existing.get("branch_code"), "delete")
+        try:
             await quotes.delete_quote(quote_id, user)
         except quotes.QuoteError as exc:
             raise _admin_error(exc.status, exc.message) from exc
@@ -11249,6 +11613,11 @@ def _register_uo24(app: FastAPI) -> None:
     async def quote_share(quote_id: str, request: Request) -> JSONResponse:
         user = await _quote_writer(request)
         body = await _quote_body(request)
+        try:
+            existing = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        await _require_branch(user, existing.get("branch_code"), "edit")
         try:
             q = await quotes.share_quote(quote_id, str(body.get("action") or "create"), user)
         except quotes.QuoteError as exc:
@@ -11582,6 +11951,7 @@ async def handle_expense_postback(pact: str, params: dict[str, list[str]], user:
 
 
 class ExpenseCreateRequest(BaseModel):
+    branch_code: str | None = None
     user_id: int | None = None
     expense_date: str | None = Field(default=None, max_length=20)
     category: str = Field(default="other", max_length=30)
@@ -11598,6 +11968,7 @@ class ExpenseCreateRequest(BaseModel):
 
 
 class ExpenseUpdateRequest(BaseModel):
+    branch_code: str | None = None
     expense_date: str | None = Field(default=None, max_length=20)
     category: str | None = Field(default=None, max_length=30)
     merchant: str | None = Field(default=None, max_length=200)
@@ -11693,7 +12064,8 @@ def _register_uo26(app: FastAPI) -> None:
         me = await _exp_admin_user(request)
         s: Settings = request.app.state.settings
         flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
-        all_claims = await db.list_expense_claims()
+        await branches.ensure_loaded()
+        all_claims = branches.filter_records_by_branch(await db.list_expense_claims(), me, request.query_params.get("branch"))
         summary = db.summarize_expenses(all_claims, user_id=user_id, **flt)
         users_raw = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users ORDER BY id ASC")
         users = [{"id": u["id"], "username": u["username"], "full_name": u.get("full_name") or u["username"],
@@ -11724,10 +12096,11 @@ def _register_uo26(app: FastAPI) -> None:
         search: str | None = None,
         include_before_start: bool = False,
     ) -> JSONResponse:
-        await _exp_admin_user(request)
+        me = await _exp_admin_user(request)
+        await branches.ensure_loaded()
         s: Settings = request.app.state.settings
         flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
-        all_claims = await db.list_expense_claims()
+        all_claims = branches.filter_records_by_branch(await db.list_expense_claims(), me, request.query_params.get("branch"))
         items = db.filter_expense_claims(all_claims, user_id=user_id, **flt)
         summary = db.summarize_expenses(all_claims, user_id=user_id, **flt)
         return JSONResponse({
@@ -11746,8 +12119,10 @@ def _register_uo26(app: FastAPI) -> None:
             target_user = await db.get_user_by_id(int(body.user_id))
             if not target_user:
                 raise _admin_error(404, "ไม่พบผู้ใช้ที่ระบุ")
+        exp_data = body.model_dump(exclude={"user_id"})
+        exp_data["branch_code"] = await _resolve_create_branch(me, exp_data.get("branch_code"))
         try:
-            claim = await db.create_expense_claim(body.model_dump(exclude={"user_id"}), me, target_user=target_user)
+            claim = await db.create_expense_claim(exp_data, me, target_user=target_user)
         except db.ExpenseClaimError as exc:
             raise _admin_error(exc.status, exc.message) from exc
         s: Settings = request.app.state.settings
@@ -14807,6 +15182,7 @@ _UO37_CMD_FEATURES = {
     "promotions_list": "promo.view",
     "sales_push_settings": "admin.sales_push",
     "category_list": "products.categories",
+    "category_add": "products.categories",
     "category_rename": "products.categories",
     "category_delete": "products.categories",
 }
@@ -15248,6 +15624,42 @@ async def sales_push_settings_line_messages(
     return [flex.sales_push_settings_card(cfg, usage, web_url=web_url)]
 
 
+async def category_add_messages(user: dict[str, Any], name: str) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "products.categories"):
+        return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์จัดการหมวดหมู่สินค้าครับ")]
+    clean = " ".join((name or "").split())[:150]
+    if not clean:
+        return [flex.text_message("กรุณาระบุชื่อหมวดหมู่ เช่น: เพิ่มหมวด กระเบื้องยาง")]
+    try:
+        cat = await db.create_category(clean, actor=user, reject_duplicate=True)
+    except ValueError as exc:
+        return [flex.text_message(f"⚠️ {exc}")]
+    return [flex.text_message(f'✅ เพิ่มหมวดหมู่ "{cat["name"]}" เรียบร้อยแล้วครับ')]
+
+
+async def branch_switch_messages(user: dict[str, Any], query: str) -> list[dict[str, Any]]:
+    await branches.ensure_loaded()
+    vis = branches.user_visible_branches(user)
+    if not vis:
+        return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้กำหนดสิทธิ์เข้าถึงสาขาใดเลย กรุณาติดต่อผู้ดูแลระบบครับ")]
+    q = (query or "").strip()
+    if q:
+        target = branches.find_branch_by_query(q)
+        if not target:
+            names = ", ".join(f"{b['name']} ({b['code']})" for b in vis)
+            return [flex.text_message(f'ไม่พบสาขา "{q}" ครับ\nสาขาที่คุณเข้าถึงได้: {names}')]
+        try:
+            chosen = await branches.set_active_line_branch(user, target["code"])
+        except PermissionError as exc:
+            return [flex.text_message(f"⛔ {exc}")]
+        except ValueError as exc:
+            return [flex.text_message(f"⚠️ {exc}")]
+        return [flex.text_message(f"✅ เปลี่ยนสาขาปัจจุบันเป็น {chosen['name']} ({chosen['code']}) แล้วครับ")]
+    active = branches.get_active_line_branch(user)
+    return [flex.branch_switch_card(active, vis)]
+
+
 async def category_manage_line_messages(
     cmd: Command, text: str, user: dict[str, Any], line_user_id: str | None, s: Settings
 ) -> list[dict[str, Any]]:
@@ -15326,8 +15738,10 @@ async def logistics_kpi_messages(cmd: Any, raw: str, user: dict[str, Any], line_
     await permissions.ensure_loaded()
     if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or permissions.can(user, "kpi.view_all")):
         return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูสรุปการจัดส่ง")]
+    await branches.ensure_loaded()
     vis_wh = permissions.visible_warehouse_codes(user)
-    data = await kpi.compute_shipping_kpi(period=cmd.query or "week", visible_warehouses=vis_wh)
+    vis_br = branches.visible_branch_codes(user)
+    data = await kpi.compute_shipping_kpi(period=cmd.query or "week", visible_warehouses=vis_wh, visible_branches=vis_br)
     await _log(raw, user, line_user_id, None, "logi_kpi_view")
     return [flex.shipping_kpi_card(data, web_url=_web_url(s, "/admin/logistics"))]
 
@@ -15339,11 +15753,13 @@ async def kpi_summary_messages(cmd: Any, raw: str, user: dict[str, Any], line_us
     can_all = permissions.can(user, "kpi.view_all")
     if not (can_own or can_all):
         return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูรายงาน KPI")]
+    await branches.ensure_loaded()
     vis_wh = permissions.visible_warehouse_codes(user)
+    vis_br = branches.visible_branch_codes(user)
     data = await kpi.compute_all_kpi(
         period=cmd.query or "month", user=user, can_view_all=can_all,
         filter_user_id=None if can_all else int(user["id"]),
-        visible_warehouses=vis_wh,
+        visible_warehouses=vis_wh, visible_branches=vis_br,
     )
     await _log(raw, user, line_user_id, None, "kpi_summary_view")
     return [flex.kpi_summary_card(data, web_url=_web_url(s, "/admin/kpi"))]
@@ -15356,13 +15772,15 @@ async def sales_daily_report_messages(cmd: Any, raw: str, user: dict[str, Any], 
     can_all = permissions.can(user, "kpi.view_all")
     if not (can_rep or can_all):
         return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูรายงานยอดขายรายวัน")]
+    await branches.ensure_loaded()
     vis_wh = permissions.visible_warehouse_codes(user)
+    vis_br = branches.visible_branch_codes(user)
     can_cost = permissions.can(user, "cost.view")
     try:
         rep = await kpi.compute_daily_sales_report(
             report_date=cmd.query or "today", user=user, can_view_all=can_all,
             filter_user_id=None if can_all else int(user["id"]),
-            visible_warehouses=vis_wh, can_view_cost=can_cost,
+            visible_warehouses=vis_wh, visible_branches=vis_br, can_view_cost=can_cost,
         )
     except ValueError as exc:
         return [flex.text_message("⚠️ " + str(exc))]

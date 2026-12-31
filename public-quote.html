@@ -207,12 +207,14 @@
     }
     function render(q) {
       var p = q.profile || {};
-      $("coName").textContent = p.company_name || "";
+      var br = q.branch || {};
+      $("coName").textContent = (p.company_name || "") + (br.display_title ? (" — " + br.display_title) : "");
       $("coEn").textContent = p.company_name_en || "";
-      $("coAddr").textContent = p.address || "";
+      $("coAddr").textContent = br.address || p.address || "";
       var bits = [];
       if (p.tax_id) bits.push("เลขประจำตัวผู้เสียภาษี " + p.tax_id);
-      if (p.phone) bits.push("โทร. " + p.phone);
+      if (br.tax_branch_no) bits.push("สาขาที่ " + br.tax_branch_no);
+      if (br.phone || p.phone) bits.push("โทร. " + (br.phone || p.phone));
       if (p.email) bits.push("อีเมล " + p.email);
       if (p.website) bits.push(p.website);
       $("coContact").textContent = bits.join(" · ");

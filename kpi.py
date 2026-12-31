@@ -4,6 +4,7 @@ All new settings/targets are stored in chatbot_logs (no SQL migrations):
   * kpi_settings  latest row wins (work start time, sales targets by user/group, visit & photo targets)
 """
 from __future__ import annotations
+from . import branches
 
 import json
 import re
@@ -239,10 +240,14 @@ async def compute_shipping_kpi(
     date_to: str | None = None,
     warehouse_code: str | None = None,
     visible_warehouses: set[str] | None = None,
+    branch_code: str | None = None,
+    visible_branches: set[str] | None = None,
     now_dt: datetime | None = None,
 ) -> dict[str, Any]:
+    await branches.ensure_loaded()
     pkey, d1, d2, label = resolve_period(period, date_from, date_to, now_dt=now_dt)
     wh_filter = (warehouse_code or "").strip().upper()
+    br_filter = branches._clean_code(branch_code) if branch_code and branch_code.lower() != "all" else ""
     rows, _ = await db.list_shipments()
 
     matched: list[dict[str, Any]] = []
@@ -254,6 +259,11 @@ async def compute_shipping_kpi(
         if visible_warehouses is not None and wh and wh not in visible_warehouses:
             continue
         if wh_filter and wh != wh_filter:
+            continue
+        bc = branches.normalize_branch_code(sh.get("branch_code"))
+        if visible_branches is not None and bc not in visible_branches:
+            continue
+        if br_filter and bc != br_filter:
             continue
         matched.append(sh)
 
@@ -476,9 +486,12 @@ async def compute_daily_sales_report(
     filter_user_id: int | None = None,
     warehouse_code: str | None = None,
     visible_warehouses: set[str] | None = None,
+    branch_code: str | None = None,
+    visible_branches: set[str] | None = None,
     can_view_cost: bool = False,
 ) -> dict[str, Any]:
     await permissions.ensure_loaded()
+    await branches.ensure_loaded()
     d_str = parse_thai_or_iso_date(report_date)
     d_obj = date.fromisoformat(d_str)
     start_ts = datetime(d_obj.year, d_obj.month, d_obj.day, tzinfo=BKK_TZ)
@@ -507,6 +520,22 @@ async def compute_daily_sales_report(
         else:
             where.append("upper(w.code) = ANY(%s)")
             params.append(sorted(visible_warehouses))
+    br_filter = branches._clean_code(branch_code) if branch_code and branch_code.lower() != "all" else ""
+    if br_filter:
+        br_whs = branches.warehouses_for_branch(br_filter)
+        if br_whs:
+            where.append("upper(w.code) = ANY(%s)")
+            params.append(sorted(br_whs))
+    elif visible_branches is not None:
+        if not visible_branches:
+            where.append("FALSE")
+        else:
+            linked: set[str] = set()
+            for _bc in visible_branches:
+                linked |= branches.warehouses_for_branch(_bc)
+            if linked:
+                where.append("upper(w.code) = ANY(%s)")
+                params.append(sorted(linked))
     if wh_filter:
         where.append("upper(w.code) = %s")
         params.append(wh_filter)
@@ -685,9 +714,12 @@ async def compute_all_kpi(
     group: str | None = None,
     warehouse_code: str | None = None,
     visible_warehouses: set[str] | None = None,
+    branch_code: str | None = None,
+    visible_branches: set[str] | None = None,
     now_dt: datetime | None = None,
 ) -> dict[str, Any]:
     await permissions.ensure_loaded()
+    await branches.ensure_loaded()
     pkey, d1, d2, label = resolve_period(period, date_from, date_to, now_dt=now_dt)
     cfg = await get_kpi_settings()
 
@@ -882,7 +914,8 @@ async def compute_all_kpi(
     # 4. Shipping KPI
     ship_kpi = await compute_shipping_kpi(
         period=pkey, date_from=d1, date_to=d2,
-        warehouse_code=warehouse_code, visible_warehouses=visible_warehouses, now_dt=now_dt,
+        warehouse_code=warehouse_code, visible_warehouses=visible_warehouses,
+        branch_code=branch_code, visible_branches=visible_branches, now_dt=now_dt,
     )
     username_to_uid = {u["username"]: uid for uid, u in user_map.items()}
     for b in ship_kpi.get("bills") or []:

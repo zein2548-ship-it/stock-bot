@@ -1169,9 +1169,16 @@ async def list_categories() -> list[dict[str, Any]]:
     )
 
 
-async def create_category(name: str) -> dict[str, Any]:
-    """Create a category, or return the existing one with the same name (case-insensitive)."""
-    name = " ".join((name or "").split())
+async def create_category(
+    name: str,
+    *,
+    actor: dict[str, Any] | None = None,
+    reject_duplicate: bool = False,
+) -> dict[str, Any]:
+    """Create a category, or return the existing one (or raise ValueError if reject_duplicate=True)."""
+    name = " ".join((name or "").split())[:150]
+    if not name:
+        raise ValueError("กรุณาระบุชื่อหมวดหมู่")
     async with _get_pool().connection() as conn:
         async with conn.transaction():
             await conn.execute("SELECT pg_advisory_xact_lock(hashtext('categories:' || lower(%s)))", (name,))
@@ -1180,11 +1187,23 @@ async def create_category(name: str) -> dict[str, Any]:
             )
             row = await cur.fetchone()
             if row:
+                if reject_duplicate:
+                    raise ValueError(f'มีหมวดหมู่ชื่อ "{row["name"]}" อยู่แล้ว')
                 return {**row, "created": False}
             cur = await conn.execute(
                 "INSERT INTO categories (name) VALUES (%s) RETURNING id, name, parent_id", (name,)
             )
             row = await cur.fetchone()
+            if actor is not None:
+                await conn.execute(
+                    "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+                    (
+                        actor.get("id"),
+                        actor.get("line_user_id"),
+                        json.dumps({"action": "category_create", "category_id": int(row["id"]), "name": row["name"]}, ensure_ascii=False),
+                        "category_audit",
+                    ),
+                )
             return {**row, "created": True}
 
 
@@ -3949,6 +3968,11 @@ async def update_shipment(shipment_id: str, changes: dict[str, Any], actor: dict
             if v != state.get("bill_amount"):
                 diff["bill_amount"] = [state.get("bill_amount"), v]
                 state["bill_amount"] = v
+        if "branch_code" in changes:
+            nbc = _norm_branch_code(changes.get("branch_code"))
+            if state.get("branch_code") != nbc:
+                state["branch_code"] = nbc
+                changed.append("สาขา")
         if "warehouse_code" in changes:
             raw_wh = changes["warehouse_code"]
             v = (str(raw_wh).strip().upper()[:32] or None) if raw_wh not in (None, "") else None
@@ -6502,10 +6526,23 @@ async def _ar_lock(conn: Any) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo23:ar",))
 
 
+
+def _norm_branch_code(raw: Any) -> str:
+    s = re.sub(r"[^A-Za-z0-9_-]", "", str(raw or "").strip().upper())[:24]
+    return s or "HQ"
+
 def _customer_fields(fields: dict[str, Any], partial: bool) -> dict[str, Any]:
     limits = {"company_name": 200, "project_name": 200, "contact_name": 200, "phone": 50, "email": 200,
               "tax_id": 30, "address": 500, "note": 500}
+    if "branch_code" in fields:
+        fields = dict(fields)
+        fields["branch_code"] = _norm_branch_code(fields.get("branch_code"))
+    elif not partial:
+        fields = dict(fields)
+        fields["branch_code"] = "HQ"
     out: dict[str, Any] = {}
+    if "branch_code" in fields:
+        out["branch_code"] = fields["branch_code"]
     for k, lim in limits.items():
         if partial and k not in fields:
             continue
@@ -6826,7 +6863,7 @@ async def ar_outstanding_report(
 def _invoice_fields(fields: dict[str, Any], customer: dict[str, Any]) -> dict[str, Any]:
     from datetime import date, timedelta
 
-    out: dict[str, Any] = {}
+    out: dict[str, Any] = {"branch_code": _norm_branch_code(fields.get("branch_code") or customer.get("branch_code"))}
     for k, lim in (("ref_no", 100), ("invoice_no", 100), ("installment_label", 200), ("note", 500)):
         v = " ".join(str(fields.get(k) or "").split())
         if len(v) > lim:

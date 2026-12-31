@@ -1,0 +1,403 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>🏢 จัดการสาขาบริษัทและสิทธิ์สาขา · บจก. เฮ้าส์ เซรามิก</title>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --brand:#1e3a8a; --green:#059669; --red:#dc2626; }
+    * { box-sizing:border-box; } [hidden] { display:none !important; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1180px; margin:0 auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1180px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#eff6ff; color:#1d4ed8; }
+    .page { max-width:1180px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:16px; margin-bottom:14px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+    .btn.green { background:var(--green); color:#fff; border-color:var(--green); }
+    .btn.red { background:var(--red); color:#fff; border-color:var(--red); }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .tabs { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:14px; }
+    .form-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(200px,1fr)); gap:10px; margin-bottom:10px; }
+    label.fld { display:flex; flex-direction:column; gap:4px; font-size:13px; font-weight:600; }
+    input, select, textarea { padding:7px 9px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; font-family:inherit; background:#fff; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:8px; border-bottom:1px solid #f1f5f9; text-align:left; vertical-align:middle; }
+    th { background:#f8fafc; font-weight:700; color:#334155; }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:11px; font-weight:700; background:#eff6ff; color:#1d4ed8; }
+    .badge.hq { background:#ecfdf5; color:#047857; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+    .login-box { max-width:380px; margin:60px auto; background:#fff; border:1px solid var(--border); border-radius:14px; padding:20px; }
+    .login-box label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
+    .login-box input { width:100%; }
+    .hint { font-size:12px; color:var(--muted); }
+    .chk-row { display:flex; gap:12px; flex-wrap:wrap; align-items:center; }
+    .chk-row label { display:inline-flex; align-items:center; gap:5px; font-size:13px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box" hidden>
+    <h2 style="margin-top:0">🏢 เข้าสู่ระบบจัดการสาขา</h2>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label for="lUser">ชื่อผู้ใช้</label><input id="lUser" required autocomplete="username" />
+      <label for="lPass">รหัสผ่าน</label><input id="lPass" type="password" required autocomplete="current-password" />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:14px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>🏢 จัดการสาขาบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา</h1>
+        <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแลระบบ">
+      <div class="adminnav-inner" id="adminNav"></div>
+    </nav>
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+
+      <div class="tabs">
+        <button type="button" class="btn primary tab-btn" data-tab="branches">🏢 รายชื่อสาขา (CRUD)</button>
+        <button type="button" class="btn tab-btn" data-tab="groups">👥 สิทธิ์สาขาตามกลุ่ม</button>
+        <button type="button" class="btn tab-btn" data-tab="users">👤 สิทธิ์สาขารายบุคคล</button>
+      </div>
+
+      <!-- TAB 1: BRANCH CRUD -->
+      <section id="tabBranches">
+        <div class="card">
+          <h3 id="brFormTitle" style="margin:0 0 10px;font-size:15px">➕ เพิ่มสาขาใหม่</h3>
+          <form id="brForm">
+            <div class="form-grid">
+              <label class="fld">รหัสสาขา (เช่น BR01) <input id="fCode" required maxlength="24" placeholder="BR01" /></label>
+              <label class="fld">ชื่อสาขา <input id="fName" required maxlength="120" placeholder="สาขาเชียงใหม่" /></label>
+              <label class="fld">เลขที่สาขาภาษี (เช่น 00000 / 00001) <input id="fTax" maxlength="20" placeholder="00001" /></label>
+              <label class="fld">เบอร์โทรศัพท์ <input id="fPhone" maxlength="60" placeholder="053-xxx-xxx" /></label>
+            </div>
+            <label class="fld" style="margin-bottom:10px">ที่อยู่สาขา (แสดงบนใบเสนอราคา / ใบแจ้งหนี้) <input id="fAddr" maxlength="400" placeholder="ที่อยู่สำหรับหัวเอกสาร..." /></label>
+            <div style="margin-bottom:12px">
+              <div style="font-size:13px;font-weight:600;margin-bottom:6px">คลังสินค้าที่ผูกกับสาขา (ไม่บังคับ)</div>
+              <div id="fWhBoxes" class="chk-row"></div>
+            </div>
+            <div style="display:flex;gap:8px;flex-wrap:wrap">
+              <button type="submit" class="btn green" id="brSaveBtn">💾 บันทึกสาขา</button>
+              <button type="button" class="btn" id="brCancelBtn" hidden>ยกเลิกการแก้ไข</button>
+            </div>
+          </form>
+        </div>
+
+        <div class="card">
+          <h3 style="margin:0 0 8px;font-size:15px">📋 รายการสาขาทั้งหมด</h3>
+          <p class="hint" style="margin:0 0 10px">ข้อมูลเดิมที่ยังไม่ได้ระบุสาขาจะถูกผูกกับ "สำนักงานใหญ่ (HQ / 00000)" โดยอัตโนมัติ</p>
+          <div style="overflow-x:auto">
+            <table>
+              <thead>
+                <tr><th>รหัส</th><th>ชื่อสาขา</th><th>สาขาภาษี</th><th>ที่อยู่ / โทร</th><th>คลังที่ผูก</th><th style="text-align:right">จัดการ</th></tr>
+              </thead>
+              <tbody id="brRows"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 2: GROUP BRANCH ACCESS -->
+      <section id="tabGroups" hidden>
+        <div class="card">
+          <h3 style="margin:0 0 8px;font-size:15px">👥 กำหนดสิทธิ์สาขาเริ่มต้นตามกลุ่ม / ตำแหน่ง</h3>
+          <p class="hint" style="margin:0 0 10px">เลือกกลุ่มแล้วติ๊กสิทธิ์ ดู / แก้ไข (รวมสร้าง) / ลบ ในแต่ละสาขา · ผู้ดูแลระบบ (admin) มีสิทธิ์ทุกสาขาเสมอ</p>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <select id="grpSelect"></select>
+            <button type="button" class="btn green" id="grpSaveBtn">💾 บันทึกสิทธิ์กลุ่ม</button>
+          </div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th>สาขา</th><th>ดู</th><th>แก้ไข / เพิ่ม</th><th>ลบ</th></tr></thead>
+              <tbody id="grpMatrix"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- TAB 3: PER-USER BRANCH ACCESS -->
+      <section id="tabUsers" hidden>
+        <div class="card">
+          <h3 style="margin:0 0 8px;font-size:15px">👤 กำหนดสิทธิ์สาขารายบุคคล</h3>
+          <p class="hint" style="margin:0 0 10px">การกำหนดเองรายบุคคลจะแทนที่ค่าเริ่มต้นของกลุ่ม · หากเลือก "กำหนดเอง" และไม่ติ๊กสาขาใด ผู้ใช้จะไม่เห็นข้อมูลสาขาใดเลย</p>
+          <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:12px">
+            <select id="usrSelect"></select>
+            <select id="usrMode">
+              <option value="inherit">ใช้สิทธิ์ตามกลุ่ม</option>
+              <option value="custom">กำหนดสิทธิ์สาขาเอง</option>
+            </select>
+            <button type="button" class="btn green" id="usrSaveBtn">💾 บันทึกสิทธิ์ผู้ใช้</button>
+          </div>
+          <div style="overflow-x:auto">
+            <table>
+              <thead><tr><th>สาขา</th><th>ดู</th><th>แก้ไข / เพิ่ม</th><th>ลบ</th></tr></thead>
+              <tbody id="usrMatrix"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </section>
+
+  <script src="/static/admin-nav.js"></script>
+  <script>
+  (function () {
+    var branches = [];
+    var warehouses = [];
+    var groups = [];
+    var groupPerms = {};
+    var usersList = [];
+    var editingCode = null;
+
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined && txt !== null) n.textContent = String(txt); return n; }
+    function showMsg(msg, ok) { var b = $("msgBanner"); if (!msg) { b.hidden = true; return; } b.hidden = false; b.className = "banner" + (ok ? " ok" : ""); b.textContent = msg; }
+
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) { var e = new Error(d.detail || "เกิดข้อผิดพลาด (" + r.status + ")"); e.status = r.status; throw e; }
+      return d;
+    }
+
+    function renderWhCheckboxes(selected) {
+      var box = $("fWhBoxes"); box.textContent = "";
+      var set = {}; (selected || []).forEach(function (w) { set[String(w).toUpperCase()] = true; });
+      if (!warehouses.length) { box.appendChild(el("span", "hint", "ยังไม่มีคลังสินค้า")); return; }
+      warehouses.forEach(function (w) {
+        var lb = el("label");
+        var cb = el("input"); cb.type = "checkbox"; cb.value = w.code; cb.checked = !!set[String(w.code).toUpperCase()];
+        lb.appendChild(cb); lb.appendChild(document.createTextNode(" " + w.code + " · " + w.name));
+        box.appendChild(lb);
+      });
+    }
+
+    function resetForm() {
+      editingCode = null;
+      $("brFormTitle").textContent = "➕ เพิ่มสาขาใหม่";
+      $("fCode").disabled = false; $("fCode").value = "";
+      $("fName").value = ""; $("fTax").value = ""; $("fPhone").value = ""; $("fAddr").value = "";
+      renderWhCheckboxes([]);
+      $("brCancelBtn").hidden = true;
+    }
+
+    function renderBranches() {
+      var tb = $("brRows"); tb.textContent = "";
+      branches.forEach(function (b) {
+        var tr = el("tr");
+        var tdCode = el("td");
+        tdCode.appendChild(el("span", "badge" + (b.is_default ? " hq" : ""), b.code));
+        tr.appendChild(tdCode);
+        tr.appendChild(el("td", "", b.name));
+        tr.appendChild(el("td", "", b.tax_branch_no || "-"));
+        tr.appendChild(el("td", "", [b.address, b.phone].filter(Boolean).join(" · ") || "-"));
+        tr.appendChild(el("td", "", (b.warehouse_codes || []).join(", ") || "-"));
+        var tdAct = el("td"); tdAct.style.textAlign = "right"; tdAct.style.whiteSpace = "nowrap";
+        var bEdit = el("button", "btn small", "✏️ แก้ไข"); bEdit.type = "button";
+        bEdit.addEventListener("click", function () {
+          editingCode = b.code;
+          $("brFormTitle").textContent = "✏️ แก้ไขสาขา: " + b.code;
+          $("fCode").value = b.code; $("fCode").disabled = true;
+          $("fName").value = b.name || ""; $("fTax").value = b.tax_branch_no || "";
+          $("fPhone").value = b.phone || ""; $("fAddr").value = b.address || "";
+          renderWhCheckboxes(b.warehouse_codes || []);
+          $("brCancelBtn").hidden = false;
+        });
+        tdAct.appendChild(bEdit);
+        if (!b.is_default) {
+          var bDel = el("button", "btn small red", "🗑️ ลบ"); bDel.type = "button"; bDel.style.marginLeft = "6px";
+          bDel.addEventListener("click", async function () {
+            if (!window.confirm("ยืนยันลบสาขา " + b.name + " (" + b.code + ") ?")) return;
+            try {
+              await api("/api/admin/branches/" + encodeURIComponent(b.code), { method: "DELETE" });
+              showMsg("✅ ลบสาขาเรียบร้อย", true);
+              await loadAll();
+            } catch (err) { showMsg(err.message, false); }
+          });
+          tdAct.appendChild(bDel);
+        }
+        tr.appendChild(tdAct);
+        tb.appendChild(tr);
+      });
+    }
+
+    function renderMatrix(tbody, map, disabled) {
+      tbody.textContent = "";
+      branches.forEach(function (b) {
+        var acts = (map && map[b.code]) || { view: false, edit: false, delete: false };
+        var tr = el("tr"); tr.setAttribute("data-bcode", b.code);
+        tr.appendChild(el("td", "", b.name + " (" + b.code + (b.tax_branch_no ? " · " + b.tax_branch_no : "") + ")"));
+        ["view", "edit", "delete"].forEach(function (act) {
+          var td = el("td");
+          var cb = el("input"); cb.type = "checkbox"; cb.setAttribute("data-act", act); cb.checked = !!acts[act]; cb.disabled = !!disabled;
+          cb.addEventListener("change", function () {
+            var vCb = tr.querySelector('[data-act="view"]');
+            var eCb = tr.querySelector('[data-act="edit"]');
+            var dCb = tr.querySelector('[data-act="delete"]');
+            if (act === "delete" && cb.checked) { eCb.checked = true; vCb.checked = true; }
+            if (act === "edit" && cb.checked) { vCb.checked = true; }
+            if (act === "view" && !cb.checked) { eCb.checked = false; dCb.checked = false; }
+            if (act === "edit" && !cb.checked) { dCb.checked = false; }
+          });
+          td.appendChild(cb); tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    }
+
+    function readMatrix(tbody) {
+      var out = {};
+      tbody.querySelectorAll("tr[data-bcode]").forEach(function (tr) {
+        var code = tr.getAttribute("data-bcode");
+        var v = tr.querySelector('[data-act="view"]').checked;
+        var e = tr.querySelector('[data-act="edit"]').checked;
+        var d = tr.querySelector('[data-act="delete"]').checked;
+        if (v || e || d) out[code] = { view: v, edit: e, delete: d };
+      });
+      return out;
+    }
+
+    function renderGroupTab() {
+      var sel = $("grpSelect"); var prev = sel.value; sel.textContent = "";
+      groups.forEach(function (g) { var o = el("option", "", g.name + (g.builtin ? "" : " (กลุ่มกำหนดเอง)")); o.value = g.key; sel.appendChild(o); });
+      if (prev && groups.some(function (g) { return g.key === prev; })) sel.value = prev;
+      var gk = sel.value;
+      renderMatrix($("grpMatrix"), groupPerms[gk] || {}, false);
+    }
+
+    async function loadUserBranch() {
+      var uid = $("usrSelect").value;
+      if (!uid) return;
+      try {
+        var d = await api("/api/admin/branches/users/" + encodeURIComponent(uid));
+        $("usrMode").value = d.override.mode || "inherit";
+        var isCustom = $("usrMode").value === "custom";
+        renderMatrix($("usrMatrix"), isCustom ? d.override.branches : d.effective, !isCustom);
+      } catch (err) { showMsg(err.message, false); }
+    }
+
+    async function loadAll() {
+      var bd = await api("/api/admin/branches?include_inactive=true");
+      if (!bd.isAdmin) { showMsg("หน้านี้สำหรับผู้ดูแลระบบเท่านั้น", false); return; }
+      branches = bd.branches || [];
+      warehouses = bd.warehouses || [];
+      renderWhCheckboxes([]);
+      renderBranches();
+
+      var pd = await api("/api/admin/branches/permissions");
+      groups = pd.groups || [];
+      groupPerms = pd.groupPermissions || {};
+      renderGroupTab();
+
+      var ud = await api("/api/admin/users");
+      usersList = (ud.users || ud.items || []).filter(function (u) { return u.role !== "admin"; });
+      var usel = $("usrSelect"); var prevU = usel.value; usel.textContent = "";
+      usersList.forEach(function (u) {
+        var o = el("option", "", (u.full_name || u.username) + " (" + u.username + " · " + u.role + ")");
+        o.value = String(u.id); usel.appendChild(o);
+      });
+      if (prevU && usersList.some(function (u) { return String(u.id) === prevU; })) usel.value = prevU;
+      if (usersList.length) await loadUserBranch();
+    }
+
+    document.querySelectorAll(".tab-btn").forEach(function (b) {
+      b.addEventListener("click", function () {
+        var t = b.getAttribute("data-tab");
+        document.querySelectorAll(".tab-btn").forEach(function (x) { x.classList.toggle("primary", x === b); });
+        $("tabBranches").hidden = t !== "branches";
+        $("tabGroups").hidden = t !== "groups";
+        $("tabUsers").hidden = t !== "users";
+      });
+    });
+
+    $("brCancelBtn").addEventListener("click", resetForm);
+    $("brForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var whs = [];
+      $("fWhBoxes").querySelectorAll("input[type=checkbox]:checked").forEach(function (cb) { whs.push(cb.value); });
+      var body = {
+        code: $("fCode").value.trim(), name: $("fName").value.trim(),
+        tax_branch_no: $("fTax").value.trim(), phone: $("fPhone").value.trim(),
+        address: $("fAddr").value.trim(), warehouse_codes: whs,
+      };
+      try {
+        if (editingCode) {
+          await api("/api/admin/branches/" + encodeURIComponent(editingCode), { method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+          showMsg("✅ บันทึกการแก้ไขสาขาแล้ว", true);
+        } else {
+          await api("/api/admin/branches", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+          showMsg("✅ เพิ่มสาขาใหม่เรียบร้อยแล้ว", true);
+        }
+        resetForm();
+        await loadAll();
+      } catch (err) { showMsg(err.message, false); }
+    });
+
+    $("grpSelect").addEventListener("change", renderGroupTab);
+    $("grpSaveBtn").addEventListener("click", async function () {
+      var gk = $("grpSelect").value;
+      if (!gk) return;
+      try {
+        await api("/api/admin/branches/groups/" + encodeURIComponent(gk), {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ branches: readMatrix($("grpMatrix")) }),
+        });
+        showMsg("✅ บันทึกสิทธิ์สาขาของกลุ่มแล้ว", true);
+        await loadAll();
+      } catch (err) { showMsg(err.message, false); }
+    });
+
+    $("usrSelect").addEventListener("change", loadUserBranch);
+    $("usrMode").addEventListener("change", function () {
+      var isCustom = $("usrMode").value === "custom";
+      $("usrMatrix").querySelectorAll("input[type=checkbox]").forEach(function (cb) { cb.disabled = !isCustom; });
+    });
+    $("usrSaveBtn").addEventListener("click", async function () {
+      var uid = $("usrSelect").value;
+      if (!uid) return;
+      var mode = $("usrMode").value;
+      try {
+        await api("/api/admin/branches/users/" + encodeURIComponent(uid), {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode: mode, branches: mode === "custom" ? readMatrix($("usrMatrix")) : {} }),
+        });
+        showMsg("✅ บันทึกสิทธิ์สาขารายบุคคลแล้ว", true);
+        await loadUserBranch();
+      } catch (err) { showMsg(err.message, false); }
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault(); $("loginErr").hidden = true;
+      try {
+        await api("/api/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }) });
+        await init();
+      } catch (err) { $("loginErr").textContent = err.message; $("loginErr").hidden = false; }
+    });
+
+    async function init() {
+      try {
+        var me = await api("/api/me/permissions");
+        $("loginView").hidden = true; $("dashView").hidden = false;
+        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + me.user.role + ")";
+        if (window.refreshAdminNav) window.refreshAdminNav();
+        await loadAll();
+      } catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; }
+    }
+    init();
+  })();
+  </script>
+</body>
+</html>

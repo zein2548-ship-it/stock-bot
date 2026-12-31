@@ -4464,3 +4464,72 @@ def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) 
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer_btns},
     }
     return _flex(f"ยอดขายวันที่ {report.get('date')}: {_fmt_baht_short(gt.get('amount'))} บาท", bubble)
+
+
+def branch_switch_card(
+    active_code: str | None,
+    branches_list: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """UO-49: Compact Flex card showing active company branch and quick-switch buttons."""
+    rows: list[dict[str, Any]] = [
+        {"type": "text", "text": "🏢 เลือกสาขาที่ทำงานอยู่", "weight": "bold", "size": "lg", "color": "#1E3A8A"},
+    ]
+    active_name = "-"
+    for b in branches_list:
+        if b.get("code") == active_code:
+            active_name = f"{b.get('name')} ({b.get('code')})"
+            break
+    rows.append({
+        "type": "text",
+        "text": f"สาขาปัจจุบัน: {active_name}",
+        "size": "sm",
+        "color": "#047857",
+        "weight": "bold",
+        "margin": "sm",
+        "wrap": True,
+    })
+    rows.append({"type": "separator", "margin": "md"})
+    for b in branches_list[:10]:
+        code = str(b.get("code") or "")
+        name = str(b.get("name") or code)
+        tax = str(b.get("tax_branch_no") or "")
+        is_cur = code == active_code
+        perms = []
+        if b.get("canView"):
+            perms.append("ดู")
+        if b.get("canEdit"):
+            perms.append("แก้ไข")
+        if b.get("canDelete"):
+            perms.append("ลบ")
+        lbl = f"{'✅ ' if is_cur else ''}{name} ({code})"[:20]
+        rows.append({
+            "type": "box",
+            "layout": "vertical",
+            "margin": "sm",
+            "contents": [
+                {
+                    "type": "text",
+                    "text": f"{name} · รหัส {code}" + (f" · สาขา {tax}" if tax else "") + f" [{'/'.join(perms)}]",
+                    "size": "xs",
+                    "color": "#334155",
+                    "wrap": True,
+                },
+                {
+                    "type": "button",
+                    "style": "primary" if is_cur else "secondary",
+                    "color": "#059669" if is_cur else "#E2E8F0",
+                    "height": "sm",
+                    "margin": "xs",
+                    "action": {"type": "message", "label": lbl, "text": f"เลือกสาขา {code}"},
+                },
+            ],
+        })
+    return {
+        "type": "flex",
+        "altText": f"🏢 สาขาปัจจุบัน: {active_name}"[:300],
+        "contents": {
+            "type": "bubble",
+            "size": "mega",
+            "body": {"type": "box", "layout": "vertical", "contents": rows},
+        },
+    }

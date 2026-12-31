@@ -124,6 +124,19 @@ def parse_message(text: str | None) -> Command:
         return Command("empty")
     low = cleaned.lower()
 
+    # UO-50: เพิ่มหมวด <ชื่อหมวด>
+    m_cadd = re.match(r"^(?:เพิ่มหมวดหมู่|เพิ่มหมวด)\s+(.+)$", cleaned)
+    if m_cadd:
+        return Command(kind="category_add", query=m_cadd.group(1).strip())
+
+    # UO-49: สาขา / เลือกสาขา [รหัสหรือชื่อสาขา]
+    if cleaned in ("สาขา", "เลือกสาขา", "สาขาของฉัน", "เปลี่ยนสาขา"):
+        return Command(kind="branch_switch", query="")
+    m_br = re.match(r"^(?:เลือกสาขา|เปลี่ยนสาขา|สาขา)\s+(.+)$", cleaned)
+    if m_br:
+        return Command(kind="branch_switch", query=m_br.group(1).strip())
+
+
     if cleaned in ("📱 พร้อมเพย์", "📱พร้อมเพย์"):
         return Command("promptpay_qr", query="")
 

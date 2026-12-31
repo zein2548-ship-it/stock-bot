@@ -314,6 +314,8 @@
             </div>
           </div>
           <div class="toolbar" style="margin-top:10px">
+            <div><label for="fBranch">สาขา</label>
+              <select id="fBranch"><option value="">ทุกสาขา</option></select></div>
             <div><label for="fStatus">สถานะ</label>
               <select id="fStatus"><option value="all">ทั้งหมด</option><option value="draft">ร่าง</option><option value="sent">ส่งแล้ว</option>
                 <option value="approved">อนุมัติ/สั่งซื้อ</option><option value="rejected">ไม่อนุมัติ</option><option value="expired">หมดอายุ</option></select></div>
@@ -334,6 +336,8 @@
           <span id="editTitle" style="font-weight:800;color:#1e3a5f"></span>
           <span id="editStatus" class="badge"></span>
           <span class="spacer"></span>
+          <label for="qBranch" style="margin:0">สาขา</label>
+          <select id="qBranch" style="width:auto"></select>
           <label for="statusSel" style="margin:0">สถานะ</label>
           <select id="statusSel" style="width:auto" disabled>
             <option value="draft">ร่าง</option><option value="sent">ส่งแล้ว</option><option value="approved">อนุมัติ/สั่งซื้อ</option>
@@ -653,6 +657,7 @@
         var g = el("div", "grow");
         var top = el("div"); top.appendChild(el("span", "qn", q.quote_no)); top.appendChild(document.createTextNode(" "));
         top.appendChild(el("span", "badge st-" + q.status, q.status_label));
+        if (q.branch_name) { var bb = el("span", "badge", "🏢 " + q.branch_name); bb.style.cssText = "background:#eff6ff;color:#1d4ed8"; top.appendChild(bb); }
         if (q.share_enabled) { top.appendChild(document.createTextNode(" ")); top.appendChild(el("span", "badge st-sent", "🔗 มีลิงก์ลูกค้า")); }
         g.appendChild(top);
         var c = q.customer || {};
@@ -1184,7 +1189,45 @@
     $("ppQrClose").addEventListener("click", function () { $("ppQrModal").hidden = true; });
     window.addEventListener("beforeprint", function () { document.querySelectorAll(".printonly").forEach(function (n) { if (n.tagName !== "TD") n.style.display = ""; }); });
     boot();
-  })();
+  
+    (function initQuoteBranches() {
+      var visBr = [], edBr = [], defBr = "HQ";
+      function populateBranchSelects() {
+        var fb = $("fBranch");
+        if (fb) {
+          var prev = fb.value; fb.textContent = "";
+          var o0 = el("option", "", "ทุกสาขา"); o0.value = ""; fb.appendChild(o0);
+          visBr.forEach(function (b) { var o = el("option", "", b.name + " (" + b.code + ")"); o.value = b.code; fb.appendChild(o); });
+          fb.value = prev;
+        }
+        var qb = $("qBranch");
+        if (qb) {
+          var prev2 = qb.value; qb.textContent = "";
+          edBr.forEach(function (b) { var o = el("option", "", b.name + " (" + b.code + ")"); o.value = b.code; qb.appendChild(o); });
+          qb.value = prev2 || defBr || (edBr[0] ? edBr[0].code : "HQ");
+        }
+      }
+      api("/api/admin/branches").then(function (bd) {
+        visBr = bd.visibleBranches || []; edBr = bd.editableBranches || []; defBr = bd.defaultBranch || "HQ";
+        populateBranchSelects();
+      }).catch(function () {});
+      if ($("fBranch")) $("fBranch").addEventListener("change", function () { if (typeof loadList === "function") loadList(); });
+      var origFetch = window.fetch;
+      window.fetch = function (input, init) {
+        try {
+          var u = typeof input === "string" ? input : (input && input.url) || "";
+          if (u.indexOf("/api/admin/quotes") === 0 && init && (init.method === "POST" || init.method === "PUT") && typeof init.body === "string" && $("qBranch") && $("qBranch").value) {
+            var parsed = JSON.parse(init.body);
+            if (parsed && typeof parsed === "object" && !parsed.branch_code) {
+              parsed.branch_code = $("qBranch").value;
+              init = Object.assign({}, init, { body: JSON.stringify(parsed) });
+            }
+          }
+        } catch (_) {}
+        return origFetch.call(this, input, init);
+      };
+    })();
+})();
   </script>
   <script src="/static/admin-nav.js"></script>
 </body>
