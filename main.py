@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import attendance, db, exports, flex, imports, ocr, permissions, promptpay, quotes, sales_suite, storage
+from app import attendance, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -718,6 +718,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/trips", "🗓️ แผนเดินทางเซลล์", "ปฏิทินวางแผนเข้าพบลูกค้าและเทียบผลเช็คอิน GPS", ("trips.own", "trips.view_all")),
             ("/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่นและแจ้งเตือนผ่าน LINE", ("promo.view", "promo.manage")),
             ("/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
+            ("/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
+            ("/admin/sales-report", "📈 ยอดขายรายวันแยกหมวด", "รายงานยอดขายรายวันของฝ่ายขายและเถ้าแก่น้อย แยกตามหมวดสินค้า", ("sales.daily_report", "kpi.view_all")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -2830,14 +2832,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await require_logistics(request)
         rows, _counts = await db.list_shipments(status, (q or "")[:100])
         headers = ["รหัสจัดส่ง", "เลขที่เอกสาร", "โครงการ", "ลูกค้า", "ผู้รับ", "สถานะ", "ผู้ขนส่ง/คนขับ",
-                   "ทะเบียน/เลขพัสดุ", "รายการสินค้า", "จำนวนกล่อง", "กล่องที่ได้รับ", "รูปบิลจัดของ", "รูปแพ็ก", "รูปส่งของ", "แสดงรูปส่งของให้ลูกค้า",
+                   "ทะเบียน/เลขพัสดุ", "รายการสินค้า", "ยอดเงินรวมบิล (บาท)", "คลัง", "จำนวนกล่อง", "กล่องที่ได้รับ", "รูปบิลจัดของ", "รูปแพ็ก", "รูปส่งของ", "แสดงรูปส่งของให้ลูกค้า",
                    "หมายเหตุ", "สร้างเมื่อ (UTC+7)", "อัปเดตล่าสุด (UTC+7)"]
         out = []
         for r in rows:
             out.append([r.get("shipment_id"), r.get("ref_no"), r.get("project_name"), r.get("customer_name"),
                         r.get("recipient_name"), db.SHIPMENT_STATUS_TH.get(r.get("status"), r.get("status")),
                         r.get("carrier_or_driver"), r.get("tracking_no"), r.get("items_summary"),
-                        db.shipment_box_count(r), r.get("boxes_received") if r.get("boxes_received") is not None else "",
+                        r.get("bill_amount"), r.get("warehouse_code"), db.shipment_box_count(r), r.get("boxes_received") if r.get("boxes_received") is not None else "",
                         len(r.get("bill_photos") or []),
                         len(r.get("packing_photos") or []), len(r.get("pod_photos") or []),
                         "แสดง" if r.get("show_pod_public") else "ไม่แสดง", r.get("note"),
@@ -2864,6 +2866,268 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(400, "กรุณาระบุว่าบังคับแนบรูปบิลจัดของหรือไม่")
         cfg = await db.save_logistics_settings(bool(body.get("bill_photo_required")), user)
         return JSONResponse({"ok": True, **cfg}, headers={"Cache-Control": "no-store"})
+    @app.get("/api/admin/logistics/kpi")
+    async def logistics_kpi_get(
+        request: Request,
+        period: str = "month",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        warehouse: str | None = None,
+    ) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or permissions.can(user, "kpi.view_all")):
+            raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
+        vis_wh = permissions.visible_warehouse_codes(user)
+        try:
+            data = await kpi.compute_shipping_kpi(
+                period=period, date_from=date_from, date_to=date_to,
+                warehouse_code=warehouse, visible_warehouses=vis_wh,
+            )
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/logistics/kpi/export")
+    async def logistics_kpi_export(
+        request: Request,
+        format: str = "csv",
+        period: str = "month",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        warehouse: str | None = None,
+    ) -> Any:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or permissions.can(user, "kpi.view_all")):
+            raise _admin_error(403, LOGISTICS_FORBIDDEN_MSG)
+        vis_wh = permissions.visible_warehouse_codes(user)
+        data = await kpi.compute_shipping_kpi(
+            period=period, date_from=date_from, date_to=date_to,
+            warehouse_code=warehouse, visible_warehouses=vis_wh,
+        )
+        headers, rows = kpi.shipping_kpi_export_rows(data)
+        return _export_response(format, f"shipping-kpi-{data['period']}", "ShippingKPI", headers, rows)
+
+    # ---------------------------------------------------------- UO-47: All-Menu KPI Dashboard
+    @app.get("/admin/kpi", response_class=HTMLResponse)
+    async def admin_kpi_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-kpi.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/kpi/me")
+    async def admin_kpi_me(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "kpi.own")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงาน KPI")
+        staff: list[dict[str, Any]] = []
+        groups: list[dict[str, str]] = []
+        if can_all:
+            users = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users WHERE is_active ORDER BY id")
+            for u in users:
+                g = sales_suite.trip_user_group(dict(u))
+                staff.append({"id": int(u["id"]), "username": u["username"],
+                              "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                              "group": g["key"], "groupName": g["name"]})
+            groups = sales_suite.trip_groups()
+        vis_wh = permissions.visible_warehouse_codes(user)
+        wh_rows = await db.fetch_all("SELECT code, name FROM warehouses WHERE is_active ORDER BY id")
+        warehouses = [
+            {"code": w["code"], "name": w["name"]}
+            for w in wh_rows if vis_wh is None or str(w["code"]).upper() in vis_wh
+        ]
+        cfg = await kpi.get_kpi_settings()
+        return JSONResponse({
+            "ok": True,
+            "user": {"id": int(user["id"]), "username": user["username"],
+                     "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+            "canOwn": can_own,
+            "canViewAll": can_all,
+            "canEditTargets": user.get("role") == "admin",
+            "staff": staff,
+            "groups": groups,
+            "warehouses": warehouses,
+            "settings": cfg,
+            "today": kpi.today_bkk().isoformat(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/kpi")
+    async def admin_kpi_get(
+        request: Request,
+        period: str = "month",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+        group: str | None = None,
+        warehouse: str | None = None,
+    ) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "kpi.own")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงาน KPI")
+        if not can_all and ((group or "").strip() not in ("", "all") or (user_id is not None and int(user_id) != int(user["id"]))):
+            raise _admin_error(403, "บัญชีนี้ดูได้เฉพาะ KPI ของตนเอง")
+        vis_wh = permissions.visible_warehouse_codes(user)
+        try:
+            data = await kpi.compute_all_kpi(
+                period=period, date_from=date_from, date_to=date_to,
+                user=user, can_view_all=can_all,
+                filter_user_id=user_id if can_all else int(user["id"]),
+                group=group if can_all else None,
+                warehouse_code=warehouse, visible_warehouses=vis_wh,
+            )
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/kpi/settings")
+    async def admin_kpi_settings_put(request: Request) -> JSONResponse:
+        user = await require_admin(request)
+        _check_admin_csrf(request)
+        body = await request.json()
+        if not isinstance(body, dict):
+            raise _admin_error(400, "ข้อมูลไม่ถูกต้อง")
+        try:
+            cfg = await kpi.save_kpi_settings(user, body)
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, "settings": cfg}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/kpi/export")
+    async def admin_kpi_export(
+        request: Request,
+        format: str = "csv",
+        period: str = "month",
+        date_from: str | None = None,
+        date_to: str | None = None,
+        user_id: int | None = None,
+        group: str | None = None,
+        warehouse: str | None = None,
+    ) -> Any:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_own = permissions.can(user, "kpi.own")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_own or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ส่งออกรายงาน KPI")
+        vis_wh = permissions.visible_warehouse_codes(user)
+        data = await kpi.compute_all_kpi(
+            period=period, date_from=date_from, date_to=date_to,
+            user=user, can_view_all=can_all,
+            filter_user_id=user_id if can_all else int(user["id"]),
+            group=group if can_all else None,
+            warehouse_code=warehouse, visible_warehouses=vis_wh,
+        )
+        headers, rows = kpi.all_kpi_export_rows(data)
+        return _export_response(format, f"kpi-{data['period']}", "KPI", headers, rows)
+
+    # ---------------------------------------------------------- UO-48: Daily Sales Report by Category
+    @app.get("/admin/sales-report", response_class=HTMLResponse)
+    async def admin_sales_report_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-sales-report.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/admin/sales-report/me")
+    async def admin_sales_report_me(request: Request) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_rep = permissions.can(user, "sales.daily_report")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_rep or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงานยอดขายรายวัน")
+        can_cost = permissions.can(user, "cost.view")
+        staff: list[dict[str, Any]] = []
+        groups: list[dict[str, str]] = []
+        if can_all:
+            users = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users WHERE is_active ORDER BY id")
+            for u in users:
+                g = sales_suite.trip_user_group(dict(u))
+                staff.append({"id": int(u["id"]), "username": u["username"],
+                              "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                              "group": g["key"], "groupName": g["name"]})
+            groups = sales_suite.trip_groups()
+        vis_wh = permissions.visible_warehouse_codes(user)
+        wh_rows = await db.fetch_all("SELECT code, name FROM warehouses WHERE is_active ORDER BY id")
+        warehouses = [
+            {"code": w["code"], "name": w["name"]}
+            for w in wh_rows if vis_wh is None or str(w["code"]).upper() in vis_wh
+        ]
+        today = kpi.today_bkk()
+        return JSONResponse({
+            "ok": True,
+            "user": {"id": int(user["id"]), "username": user["username"],
+                     "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+            "canViewAll": can_all,
+            "canViewCost": can_cost,
+            "staff": staff,
+            "groups": groups,
+            "warehouses": warehouses,
+            "today": today.isoformat(),
+            "yesterday": (today - kpi.timedelta(days=1)).isoformat(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/sales-report")
+    async def admin_sales_report_get(
+        request: Request,
+        date: str | None = None,
+        group: str | None = None,
+        user_id: int | None = None,
+        warehouse: str | None = None,
+    ) -> JSONResponse:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_rep = permissions.can(user, "sales.daily_report")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_rep or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูรายงานยอดขายรายวัน")
+        if not can_all and ((group or "").strip() not in ("", "all") or (user_id is not None and int(user_id) != int(user["id"]))):
+            raise _admin_error(403, "พนักงานขายดูได้เฉพาะยอดขายของตนเอง")
+        can_cost = permissions.can(user, "cost.view")
+        vis_wh = permissions.visible_warehouse_codes(user)
+        try:
+            rep = await kpi.compute_daily_sales_report(
+                report_date=date, user=user, can_view_all=can_all,
+                group=group if can_all else None,
+                filter_user_id=user_id if can_all else int(user["id"]),
+                warehouse_code=warehouse, visible_warehouses=vis_wh,
+                can_view_cost=can_cost,
+            )
+        except ValueError as exc:
+            raise _admin_error(400, str(exc)) from None
+        return JSONResponse({"ok": True, **rep}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/sales-report/export")
+    async def admin_sales_report_export(
+        request: Request,
+        format: str = "csv",
+        date: str | None = None,
+        group: str | None = None,
+        user_id: int | None = None,
+        warehouse: str | None = None,
+    ) -> Any:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        can_rep = permissions.can(user, "sales.daily_report")
+        can_all = permissions.can(user, "kpi.view_all")
+        if not (can_rep or can_all):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ส่งออกรายงานยอดขายรายวัน")
+        can_cost = permissions.can(user, "cost.view")
+        vis_wh = permissions.visible_warehouse_codes(user)
+        rep = await kpi.compute_daily_sales_report(
+            report_date=date, user=user, can_view_all=can_all,
+            group=group if can_all else None,
+            filter_user_id=user_id if can_all else int(user["id"]),
+            warehouse_code=warehouse, visible_warehouses=vis_wh,
+            can_view_cost=can_cost,
+        )
+        headers, rows = kpi.daily_sales_export_rows(rep, can_view_cost=can_cost)
+        return _export_response(format, f"daily-sales-{rep['date']}", "DailySales", headers, rows)
+
 
     # ---------------------------------------------------------- UO-19: public customer tracking (read-only)
     @app.get("/track/{token}", response_class=HTMLResponse)
@@ -4568,6 +4832,14 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await logistics_boxes_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "logi_settings":
         return await logistics_settings_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_amount":
+        return await logistics_amount_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "logi_kpi":
+        return await logistics_kpi_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "kpi_summary":
+        return await kpi_summary_messages(cmd, text, user, line_user_id, s)
+    if cmd.kind == "sales_daily_report":
+        return await sales_daily_report_messages(cmd, text, user, line_user_id, s)
     if cmd.kind == "logi_photo":
         return await logistics_photo_request_messages(cmd, text, user, line_user_id, s)
 
@@ -5406,6 +5678,18 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             "label": "🗂️ สินค้าตามหมวดหมู่",
             "desc": "สรุปจำนวนสินค้าและสต็อกแยกตามหมวดหมู่",
             "text": "รายงานสินค้าตามหมวด",
+        })
+    if can_feat("sales.daily_report") or can_feat("kpi.view_all"):
+        stock_items.append({
+            "label": "📈 ยอดขายรายวัน",
+            "desc": "สรุปยอดขายรายวันแยกตามหมวดสินค้าและกลุ่มพนักงานขาย",
+            "text": "ยอดขายวันนี้",
+        })
+    if can_feat("kpi.own") or can_feat("kpi.view_all"):
+        stock_items.append({
+            "label": "📊 รายงาน KPI",
+            "desc": "สรุปผลงาน KPI การจัดส่ง ลงเวลา แผนเดินทาง และยอดขาย",
+            "text": "KPI",
         })
     if stock_items:
         sections.append({"title": "📦 สต็อกและสินค้า", "items": stock_items})
@@ -7762,6 +8046,9 @@ def _shipment_admin_item(state: dict[str, Any], s: Settings, detail: bool = Fals
     out["show_pod_public"] = bool(state.get("show_pod_public"))
     out["box_count"] = db.shipment_box_count(state)
     out["boxes_received"] = state.get("boxes_received")
+    out["bill_amount"] = state.get("bill_amount")
+    out["warehouse_code"] = state.get("warehouse_code")
+    out["expected_date"] = state.get("expected_date")
     out["box_mismatch"] = db.shipment_box_mismatch(state)
     out["box_labels"] = [f"กล่อง {i}/{out['box_count']}" for i in range(1, out["box_count"] + 1)]
     out["track_token"] = state.get("track_token")
@@ -7899,6 +8186,19 @@ def _logistics_fields(data: dict[str, Any], creating: bool) -> dict[str, Any]:
             out["boxes_received"] = None if raw in (None, "") else db._shp_box_count(raw)
         except db.ShipmentError as exc:
             raise _admin_error(exc.status, exc.message) from exc
+    if "bill_amount" in data:
+        try:
+            out["bill_amount"] = db._shp_bill_amount(data.get("bill_amount"))
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+    if "warehouse_code" in data:
+        raw_wh = data.get("warehouse_code")
+        out["warehouse_code"] = (str(raw_wh).strip().upper()[:32] or None) if raw_wh not in (None, "") else None
+    if "expected_date" in data:
+        try:
+            out["expected_date"] = db._shp_expected_date(data.get("expected_date"))
+        except db.ShipmentError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
     if "status_note" in data and data.get("status_note"):
         out["status_note"] = str(data["status_note"]).strip()[:500]
     return out
@@ -7933,6 +8233,9 @@ class LogisticsCreateRequest(BaseModel):
     tracking_no: str | None = Field(default=None, max_length=200)
     note: str | None = Field(default=None, max_length=2000)
     box_count: Any = None
+    bill_amount: Any = None
+    warehouse_code: str | None = Field(default=None, max_length=32)
+    expected_date: str | None = Field(default=None, max_length=20)
     bill_photos: list[dict[str, Any]] | None = None
 
 
@@ -8029,6 +8332,13 @@ async def logistics_create_messages(cmd: Any, raw: str, user: dict[str, Any], li
         return [flex.text_message("⚠️ เลขที่เอกสารไม่ถูกต้อง")]
     fields: dict[str, Any] = {"ref_no": ref}
     label = (cmd.note or "").strip()
+    m_amt = re.search(r"(?:ยอดเงิน|ยอดบิล|ยอด)\s*([\d,]+(?:\.\d{1,2})?)", label)
+    if m_amt:
+        try:
+            fields["bill_amount"] = db._shp_bill_amount(m_amt.group(1))
+        except db.ShipmentError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        label = (label[:m_amt.start()] + " " + label[m_amt.end():]).strip()
     m_box = re.search(r"(\d+)\s*กล่อง", label)
     if m_box:
         try:
@@ -8046,6 +8356,10 @@ async def logistics_create_messages(cmd: Any, raw: str, user: dict[str, Any], li
         fields["project_name"] = fields.get("project_name") or info.get("project_name")
         fields["customer_name"] = info.get("customer_name")
         fields["items_summary"] = info.get("items_summary")
+        if fields.get("bill_amount") is None and info.get("bill_amount") is not None:
+            fields["bill_amount"] = info.get("bill_amount")
+        if not fields.get("warehouse_code") and info.get("warehouse_code"):
+            fields["warehouse_code"] = info.get("warehouse_code")
     state, created = await db.create_shipment(fields, user, source="line", line_user_id=line_user_id, dedupe_ref=True)
     await _log(raw, user, line_user_id, None, "logi_created" if created else "logi_create_duplicate")
     head = (f"✅ สร้างรายการจัดส่ง {state['shipment_id']} (รอแพ็ก) แล้ว" if created
@@ -14472,6 +14786,8 @@ _UO37_CMD_FEATURES = {
     "logi_list": "logistics.view", "logi_status": "logistics.view",
     "logi_create": "logistics.manage", "logi_photo": "logistics.manage",
     "logi_boxes": "logistics.manage", "logi_settings": "logistics.manage",
+    "logi_amount": "logistics.manage", "logi_kpi": "logistics.view",
+    "kpi_summary": "kpi.own", "sales_daily_report": "sales.daily_report",
     "ocr_start": "ocr.manage", "ocr_list": "ocr.manage", "accounting_summary": "ocr.manage",
     "acct_create": "ocr.manage",
     "expense_menu": "expenses.use", "expense_start": "expenses.use", "expense_list": "expenses.use",
@@ -14556,6 +14872,10 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("trips.view_all",)
     if p.startswith("/api/admin/sales-push"):
         return ("admin.sales_push",)
+    if p.startswith("/api/admin/kpi"):
+        return ("kpi.own", "kpi.view_all")
+    if p.startswith("/api/admin/sales-report"):
+        return ("sales.daily_report", "kpi.view_all")
     if p == "/api/admin/alerts/low-stock":
         return ("stock.low", "products.edit", "products.delete")
     return None
@@ -14974,5 +15294,80 @@ async def category_manage_line_messages(
     res = await db.delete_category(int(match["id"]), move_to_category_id=None, actor=user)
     await _log(text, user, line_user_id, None, "category_delete_line")
     return [flex.text_message(f'✅ ลบหมวดหมู่ "{res["name"]}" เรียบร้อยแล้ว')]
+
+
+async def logistics_amount_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                    s: Settings) -> list[dict[str, Any]]:
+    if not await _logi_allowed(user):
+        await _log(raw, user, line_user_id, None, "logi_forbidden")
+        return [flex.text_message("⛔ " + LOGISTICS_FORBIDDEN_MSG)]
+    if cmd.error:
+        return [flex.text_message("⚠️ " + cmd.error)]
+    sh, _rows = await _logi_resolve(str(cmd.ref_no or ""))
+    if not sh:
+        return [flex.text_message(f'ไม่พบรายการจัดส่งของ "{cmd.ref_no}" 🔍')]
+    num = str(cmd.note or "").translate(THAI_DIGITS).strip()
+    try:
+        amt = db._shp_bill_amount(num)
+    except db.ShipmentError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    try:
+        state = await db.update_shipment(str(sh["shipment_id"]), {"bill_amount": amt}, user, source="line", line_user_id=line_user_id)
+    except db.ShipmentError as exc:
+        return [flex.text_message("⚠️ " + exc.message)]
+    await _log(raw, user, line_user_id, None, "logi_amount_updated")
+    head = f"✅ บันทึกยอดเงินรวมบิล {state['shipment_id']} = {amt:,.2f} บาทแล้ว"
+    return [flex.logistics_shipment_card(state, await _logi_buttons(state, user, line_user_id, s),
+                                         _logi_track_for_line(s, state, True), headline=head)]
+
+
+async def logistics_kpi_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                 s: Settings) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not (permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or permissions.can(user, "kpi.view_all")):
+        return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูสรุปการจัดส่ง")]
+    vis_wh = permissions.visible_warehouse_codes(user)
+    data = await kpi.compute_shipping_kpi(period=cmd.query or "week", visible_warehouses=vis_wh)
+    await _log(raw, user, line_user_id, None, "logi_kpi_view")
+    return [flex.shipping_kpi_card(data, web_url=_web_url(s, "/admin/logistics"))]
+
+
+async def kpi_summary_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                               s: Settings) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    can_own = permissions.can(user, "kpi.own")
+    can_all = permissions.can(user, "kpi.view_all")
+    if not (can_own or can_all):
+        return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูรายงาน KPI")]
+    vis_wh = permissions.visible_warehouse_codes(user)
+    data = await kpi.compute_all_kpi(
+        period=cmd.query or "month", user=user, can_view_all=can_all,
+        filter_user_id=None if can_all else int(user["id"]),
+        visible_warehouses=vis_wh,
+    )
+    await _log(raw, user, line_user_id, None, "kpi_summary_view")
+    return [flex.kpi_summary_card(data, web_url=_web_url(s, "/admin/kpi"))]
+
+
+async def sales_daily_report_messages(cmd: Any, raw: str, user: dict[str, Any], line_user_id: str | None,
+                                      s: Settings) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    can_rep = permissions.can(user, "sales.daily_report")
+    can_all = permissions.can(user, "kpi.view_all")
+    if not (can_rep or can_all):
+        return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูรายงานยอดขายรายวัน")]
+    vis_wh = permissions.visible_warehouse_codes(user)
+    can_cost = permissions.can(user, "cost.view")
+    try:
+        rep = await kpi.compute_daily_sales_report(
+            report_date=cmd.query or "today", user=user, can_view_all=can_all,
+            filter_user_id=None if can_all else int(user["id"]),
+            visible_warehouses=vis_wh, can_view_cost=can_cost,
+        )
+    except ValueError as exc:
+        return [flex.text_message("⚠️ " + str(exc))]
+    await _log(raw, user, line_user_id, None, "sales_daily_report_view")
+    return [flex.daily_sales_report_card(rep, web_url=_web_url(s, "/admin/sales-report"))]
+
 
 app = create_app()

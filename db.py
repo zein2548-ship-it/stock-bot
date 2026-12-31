@@ -3816,6 +3816,9 @@ async def create_shipment(fields: dict[str, Any], actor: dict[str, Any], source:
             state.update({
                 "status": "pending_pack", "packing_photos": [], "pod_photos": [], "bill_photos": [],
                 "box_count": _shp_box_count(fields.get("box_count"), default=1), "boxes_received": None,
+                "bill_amount": _shp_bill_amount(fields.get("bill_amount")),
+                "warehouse_code": (str(fields.get("warehouse_code") or "").strip().upper()[:32] or None),
+                "expected_date": _shp_expected_date(fields.get("expected_date")),
                 "show_pod_public": False,
                 "track_token": token, "track_token_hash": _shp_token_hash(token),
                 "created_at": now, "updated_at": now, "created_by": actor.get("username"), "source": source,
@@ -3845,6 +3848,30 @@ async def _shp_mutate(shipment_id: str, actor: dict[str, Any], fn: Any, line_use
             new_state["updated_at"] = _shp_now_iso()
             await _shp_append(conn, new_state, actor, line_user_id)
             return new_state
+
+
+def _shp_bill_amount(v: Any) -> float | None:
+    if v is None or v == "":
+        return None
+    s = str(v).replace(",", "").strip()
+    if not s:
+        return None
+    try:
+        n = float(s)
+    except (TypeError, ValueError):
+        raise ShipmentError("ยอดเงินรวมบิลต้องเป็นตัวเลข (บาท)") from None
+    if n < 0 or n > 999_999_999.99:
+        raise ShipmentError("ยอดเงินรวมบิลต้องอยู่ระหว่าง 0 ถึง 999,999,999.99 บาท")
+    return round(n, 2)
+
+
+def _shp_expected_date(v: Any) -> str | None:
+    if v is None or v == "":
+        return None
+    s = str(v).strip()[:10]
+    if not re.fullmatch(r"\d{4}-\d{2}-\d{2}", s):
+        raise ShipmentError("วันที่กำหนดส่งต้องอยู่ในรูปแบบ YYYY-MM-DD")
+    return s
 
 
 def _shp_box_count(v: Any, default: int | None = None) -> int | None:
@@ -3917,6 +3944,22 @@ async def update_shipment(shipment_id: str, changes: dict[str, Any], actor: dict
             if v != state.get("boxes_received"):
                 diff["boxes_received"] = [state.get("boxes_received"), v]
                 state["boxes_received"] = v
+        if "bill_amount" in changes:
+            v = _shp_bill_amount(changes["bill_amount"])
+            if v != state.get("bill_amount"):
+                diff["bill_amount"] = [state.get("bill_amount"), v]
+                state["bill_amount"] = v
+        if "warehouse_code" in changes:
+            raw_wh = changes["warehouse_code"]
+            v = (str(raw_wh).strip().upper()[:32] or None) if raw_wh not in (None, "") else None
+            if v != state.get("warehouse_code"):
+                diff["warehouse_code"] = [state.get("warehouse_code"), v]
+                state["warehouse_code"] = v
+        if "expected_date" in changes:
+            v = _shp_expected_date(changes["expected_date"])
+            if v != state.get("expected_date"):
+                diff["expected_date"] = [state.get("expected_date"), v]
+                state["expected_date"] = v
         new_status = changes.get("status")
         status_changed = bool(new_status) and new_status != old_status
         if new_status and new_status not in SHIPMENT_STATUSES:
@@ -4017,8 +4060,9 @@ async def lookup_ref_for_shipment(ref_no: str) -> dict[str, Any]:
         return {"found": False, "ref_no": ref}
     moves = await fetch_all(
         """
-        SELECT m.movement_type, m.qty_change, m.note, m.created_at, p.sku, p.name AS product_name, p.unit
-        FROM stock_movements m JOIN products p ON p.id = m.product_id
+        SELECT m.movement_type, m.qty_change, m.note, m.created_at, p.sku, p.name AS product_name, p.unit,
+               COALESCE(p.sale_price, 0) AS sale_price, w.code AS warehouse_code
+        FROM stock_movements m JOIN products p ON p.id = m.product_id JOIN warehouses w ON w.id = m.warehouse_id
         WHERE upper(COALESCE(m.ref_no, '')) = upper(%s)
         ORDER BY m.id ASC
         """,
@@ -4065,9 +4109,46 @@ async def lookup_ref_for_shipment(ref_no: str) -> dict[str, Any]:
         source = "movement" if moves else ("reservation" if rsv else None)
     items = list(lines.values())
     summary = ", ".join(f"{i['sku']} {i['name']} x{i['qty']} {i['unit'] or ''}".strip() for i in items)
+    prefill_amount: float | None = None
+    prefill_wh: str | None = None
+    outs_all = [m for m in moves if m["movement_type"] == "OUT"]
+    if outs_all:
+        prefill_wh = outs_all[0].get("warehouse_code")
+        calc = round(sum(abs(int(m["qty_change"])) * float(m.get("sale_price") or 0) for m in outs_all), 2)
+        if calc > 0:
+            prefill_amount = calc
+    elif moves:
+        prefill_wh = moves[0].get("warehouse_code")
+    # Also check AR invoices / quotations matching ref_no for bill_amount prefill
+    try:
+        for inv in (await _ar_latest(AR_INVOICE_EVENT, "invoice_id")).values():
+            if str(inv.get("invoice_no") or "").strip().upper() == ref.upper() and inv.get("status") != "cancelled":
+                amt = float(inv.get("amount") or 0)
+                if amt > 0:
+                    prefill_amount = round(amt, 2)
+                customer = customer or str(inv.get("customer_name") or "")
+                break
+    except Exception:
+        pass
+    if prefill_amount is None:
+        try:
+            qrows = await fetch_all(
+                "SELECT raw_query FROM chatbot_logs WHERE response_type = 'quote_event' ORDER BY id DESC LIMIT 500"
+            )
+            for qr in qrows:
+                qd = json.loads(qr["raw_query"] or "{}")
+                if str(qd.get("quote_no") or "").strip().upper() == ref.upper():
+                    gt = float(qd.get("grand_total") or qd.get("total") or 0)
+                    if gt > 0:
+                        prefill_amount = round(gt, 2)
+                    customer = customer or str(qd.get("customer_name") or "")
+                    break
+        except Exception:
+            pass
     existing = await find_shipments_by_ref(ref)
-    return {"found": bool(moves or rsv), "ref_no": ref, "project_name": project or None,
+    return {"found": bool(moves or rsv or prefill_amount is not None), "ref_no": ref, "project_name": project or None,
             "customer_name": customer or None, "items": items, "items_summary": summary or None,
+            "bill_amount": prefill_amount, "warehouse_code": prefill_wh,
             "source": source, "movement_count": len(moves), "reservation_count": len(rsv),
             "existing_shipments": [d.get("shipment_id") for d in existing]}
 

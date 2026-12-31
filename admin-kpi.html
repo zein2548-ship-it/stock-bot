@@ -1,0 +1,351 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>📊 รายงาน KPI · บจก. เฮ้าส์ เซรามิก</title>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --brand:#1d4ed8; --green:#059669; --red:#dc2626; --amber:#d97706; }
+    * { box-sizing:border-box; } [hidden] { display:none !important; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#0f172a,#1d4ed8); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1180px; margin:0 auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1180px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#eff6ff; color:var(--brand); }
+    .page { max-width:1180px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+    .btn.green { background:var(--green); color:#fff; border-color:var(--green); }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    select, input { padding:7px 9px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; background:#fff; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(190px,1fr)); gap:10px; margin-bottom:14px; }
+    .kpi { background:#fff; border:1px solid var(--border); border-radius:12px; padding:12px; }
+    .kpi .lbl { font-size:12px; color:var(--muted); }
+    .kpi .val { font-size:21px; font-weight:800; margin:3px 0; }
+    .kpi .sub { font-size:12px; color:#475569; }
+    .bar-bg { height:7px; background:#e2e8f0; border-radius:999px; overflow:hidden; margin-top:6px; }
+    .bar-fill { height:100%; background:var(--green); }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:8px; border-bottom:1px solid #f1f5f9; text-align:left; }
+    th { background:#f8fafc; font-weight:700; color:#334155; }
+    .num { text-align:right; font-variant-numeric:tabular-nums; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+    .login-box { max-width:380px; margin:60px auto; background:#fff; border:1px solid var(--border); border-radius:14px; padding:20px; }
+    .login-box label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
+    .login-box input { width:100%; }
+    .hint { font-size:12px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box" hidden>
+    <h2 style="margin-top:0">📊 เข้าสู่ระบบรายงาน KPI</h2>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label for="lUser">ชื่อผู้ใช้</label><input id="lUser" required autocomplete="username" />
+      <label for="lPass">รหัสผ่าน</label><input id="lPass" type="password" required autocomplete="current-password" />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:14px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>📊 แดชบอร์ดรายงาน KPI ทุกเมนู</h1>
+        <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
+        <button id="refreshBtn" type="button" class="btn small">🔄 รีเฟรช</button>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแลระบบ">
+      <div class="adminnav-inner" id="adminNav"></div>
+    </nav>
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+
+      <div class="card toolbar">
+        <button type="button" class="btn small period-btn" data-p="week">รายสัปดาห์</button>
+        <button type="button" class="btn small period-btn primary" data-p="month">รายเดือน</button>
+        <button type="button" class="btn small period-btn" data-p="year">รายปี</button>
+        <button type="button" class="btn small period-btn" data-p="custom">กำหนดเอง</button>
+        <span id="customWrap" hidden style="display:inline-flex;gap:4px;align-items:center">
+          <input id="dFrom" type="date" /><span class="hint">ถึง</span><input id="dTo" type="date" />
+          <button id="applyCustom" type="button" class="btn small">ดู</button>
+        </span>
+        <span id="mgrFilters" hidden style="display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <select id="groupFilter"><option value="">กลุ่ม: ทั้งหมด</option></select>
+          <select id="staffFilter"><option value="">พนักงาน: ทุกคน</option></select>
+          <select id="whFilter"><option value="">คลัง: ทั้งหมด</option></select>
+        </span>
+        <button id="expCsv" type="button" class="btn small">📥 CSV</button>
+        <button id="expXlsx" type="button" class="btn small">📊 Excel</button>
+      </div>
+      <div id="periodLabel" class="hint" style="margin:-6px 0 10px 4px"></div>
+
+      <div id="kpiGrid" class="grid"></div>
+
+      <div id="groupSalesCard" class="card" hidden>
+        <h3 style="margin:0 0 8px;font-size:15px">💰 ยอดขายเทียบเป้าหมายแยกตามกลุ่ม / ตำแหน่ง</h3>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>กลุ่ม / ตำแหน่ง</th><th class="num">จำนวนชิ้น</th><th class="num">ยอดขาย (บาท)</th><th class="num">เป้ายอดขาย/เดือน (บาท)</th><th class="num">% ตามเป้า</th></tr></thead>
+            <tbody id="groupSalesRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:15px">👥 สรุป KPI รายบุคคล (วัดจากบันทึกการทำงานจริง)</h3>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr>
+                <th>พนักงาน</th><th>กลุ่ม</th><th class="num">ยอดขาย (฿)</th><th class="num">% เป้า</th>
+                <th class="num">เข้างานตรงเวลา</th><th class="num">ชม.ทำงาน</th><th class="num">เช็คอินลูกค้า</th>
+                <th class="num">แผนเข้าพบ</th><th class="num">ตัด/รับ/โอน</th><th class="num">บิลส่ง</th><th class="num">OCR</th>
+              </tr>
+            </thead>
+            <tbody id="userKpiRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div id="targetPanel" class="card" hidden>
+        <h3 style="margin:0 0 6px;font-size:15px">🎯 ตั้งค่าเป้าหมาย KPI (เฉพาะผู้ดูแลระบบ)</h3>
+        <p class="hint" style="margin:0 0 10px">กำหนดเวลาเข้างาน เป้าเช็คอินลูกค้า และเป้ายอดขายรายเดือนต่อกลุ่มหรือรายบุคคล</p>
+        <div class="toolbar" style="margin-bottom:10px">
+          <label>เวลาเข้างานตรงเวลา <input id="tWorkStart" type="time" value="08:30" /></label>
+          <label>เป้าเช็คอินลูกค้า/วัน <input id="tVisits" type="number" min="0" max="100" style="width:80px" value="3" /></label>
+          <label>เป้ารูปจัดส่งครบ (%) <input id="tPhotoPct" type="number" min="0" max="100" style="width:80px" value="100" /></label>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:10px">
+          <div><strong style="font-size:13px">เป้ายอดขายรายเดือนตามกลุ่ม (บาท)</strong><div id="tGroupInputs" style="margin-top:6px"></div></div>
+          <div><strong style="font-size:13px">เป้ายอดขายรายเดือนรายบุคคล (บาท)</strong><div id="tUserInputs" style="margin-top:6px"></div></div>
+        </div>
+        <button id="saveTargetsBtn" type="button" class="btn green">💾 บันทึกเป้าหมาย KPI</button>
+      </div>
+    </main>
+  </section>
+
+  <script src="/static/admin-nav.js"></script>
+  <script>
+  (function () {
+    var me = null;
+    var period = "month";
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined && txt !== null) n.textContent = String(txt); return n; }
+    function money(v) { return Number(v || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+    function showMsg(msg, ok) { var b = $("msgBanner"); if (!msg) { b.hidden = true; return; } b.hidden = false; b.className = "banner" + (ok ? " ok" : ""); b.textContent = msg; }
+
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) { var e = new Error(d.detail || "เกิดข้อผิดพลาด (" + r.status + ")"); e.status = r.status; throw e; }
+      return d;
+    }
+
+    function queryStr() {
+      var qs = "period=" + encodeURIComponent(period);
+      if (period === "custom" && $("dFrom").value && $("dTo").value) {
+        qs += "&date_from=" + encodeURIComponent($("dFrom").value) + "&date_to=" + encodeURIComponent($("dTo").value);
+      }
+      if (me && me.canViewAll) {
+        if ($("groupFilter").value) qs += "&group=" + encodeURIComponent($("groupFilter").value);
+        if ($("staffFilter").value) qs += "&user_id=" + encodeURIComponent($("staffFilter").value);
+      }
+      if ($("whFilter").value) qs += "&warehouse=" + encodeURIComponent($("whFilter").value);
+      return qs;
+    }
+
+    function populateStaff() {
+      var sel = $("staffFilter"), prev = sel.value, grp = $("groupFilter").value;
+      sel.textContent = ""; sel.appendChild(el("option", "", "พนักงาน: ทุกคน")); sel.firstChild.value = "";
+      var keep = false;
+      (me.staff || []).forEach(function (u) {
+        if (grp && u.group !== grp) return;
+        var o = el("option", "", u.full_name + " (" + u.groupName + ")"); o.value = String(u.id);
+        sel.appendChild(o); if (o.value === prev) keep = true;
+      });
+      sel.value = keep ? prev : "";
+    }
+
+    function renderTargets() {
+      if (!me || !me.canEditTargets) return;
+      var cfg = me.settings || {};
+      $("tWorkStart").value = cfg.work_start_time || "08:30";
+      $("tVisits").value = String(cfg.daily_visits_target !== undefined ? cfg.daily_visits_target : 3);
+      $("tPhotoPct").value = String(cfg.shipping_photo_target_pct !== undefined ? cfg.shipping_photo_target_pct : 100);
+      var tg = $("tGroupInputs"); tg.textContent = "";
+      (me.groups || []).forEach(function (g) {
+        var row = el("div"); row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;font-size:13px";
+        row.appendChild(el("span", "", g.name));
+        var inp = el("input"); inp.type = "number"; inp.min = "0"; inp.step = "1000"; inp.style.width = "130px";
+        inp.setAttribute("data-tgroup", g.key);
+        var val = (cfg.monthly_sales_targets_by_group || {})[g.key];
+        inp.value = val ? String(val) : "";
+        inp.placeholder = "0";
+        row.appendChild(inp); tg.appendChild(row);
+      });
+      var tu = $("tUserInputs"); tu.textContent = "";
+      (me.staff || []).forEach(function (u) {
+        var row = el("div"); row.style.cssText = "display:flex;justify-content:space-between;align-items:center;gap:6px;margin-bottom:5px;font-size:13px";
+        row.appendChild(el("span", "", u.full_name + " (" + u.groupName + ")"));
+        var inp = el("input"); inp.type = "number"; inp.min = "0"; inp.step = "1000"; inp.style.width = "130px";
+        inp.setAttribute("data-tuser", String(u.id));
+        var val = (cfg.monthly_sales_targets_by_user || {})[String(u.id)];
+        inp.value = val ? String(val) : "";
+        inp.placeholder = "0";
+        row.appendChild(inp); tu.appendChild(row);
+      });
+    }
+
+    function addKpiCard(parent, title, value, sub, pct) {
+      var c = el("div", "kpi");
+      c.appendChild(el("div", "lbl", title));
+      c.appendChild(el("div", "val", value));
+      c.appendChild(el("div", "sub", sub));
+      if (pct !== null && pct !== undefined) {
+        var bg = el("div", "bar-bg"), fill = el("div", "bar-fill");
+        fill.style.width = Math.min(100, Math.max(0, Number(pct))) + "%";
+        fill.style.background = Number(pct) >= 85 ? "#059669" : (Number(pct) >= 50 ? "#d97706" : "#dc2626");
+        bg.appendChild(fill); c.appendChild(bg);
+      }
+      parent.appendChild(c);
+    }
+
+    function renderKpi(d) {
+      $("periodLabel").textContent = (d.period_label || "") + " · " + (d.date_from || "") + " ถึง " + (d.date_to || "") + (d.can_view_all ? " · มุมมองทั้งบริษัท" : " · มุมมองส่วนตัว");
+      var g = $("kpiGrid"); g.textContent = "";
+      var att = d.attendance || {}, tr = d.trips || {}, sa = d.sales || {}, sh = d.shipping || {}, so = d.stock_ops || {}, ap = d.approvals || {}, oc = d.ocr || {}, pr = d.promotions || {};
+      addKpiCard(g, "💰 ยอดขายรวม", money(sa.total_amount) + " ฿", "จำนวน " + Number(sa.total_qty || 0).toLocaleString("th-TH") + " ชิ้น/กล่อง");
+      addKpiCard(g, "🚚 การจัดส่ง", (sh.total_bills || 0) + " บิล · " + money(sh.total_amount) + " ฿", "กล่องรวม " + (sh.total_boxes || 0) + " · ไม่ตรง " + (sh.box_mismatch_count || 0) + " · POD " + (sh.completeness && sh.completeness.pod_photo_rate_pct !== null ? sh.completeness.pod_photo_rate_pct + "%" : "-"), sh.completeness ? sh.completeness.pod_photo_rate_pct : null);
+      addKpiCard(g, "🕘 ลงเวลาเข้างานตรงเวลา", att.on_time_rate_pct !== null && att.on_time_rate_pct !== undefined ? (att.on_time_rate_pct + "%") : "-", "ตรงเวลา " + (att.on_time_clock_ins || 0) + "/" + (att.clock_ins || 0) + " (เกณฑ์ " + (att.work_start_time || "08:30") + ") · เฉลี่ย " + (att.avg_work_hours !== null ? att.avg_work_hours + " ชม./วัน" : "-"), att.on_time_rate_pct);
+      addKpiCard(g, "📍 เช็คอินลูกค้า", String(att.visits || 0) + " ครั้ง", "เฉลี่ย " + (att.avg_visits_per_day || 0) + "/วัน (เป้า " + (att.daily_visits_target || 0) + ") · น่าสงสัย " + (att.flagged_checkins || 0));
+      addKpiCard(g, "🗓️ แผนเดินทาง vs เข้าพบจริง", tr.visit_rate_pct !== null && tr.visit_rate_pct !== undefined ? (tr.visit_rate_pct + "%") : "-", "เข้าพบจริง " + (tr.visited || 0) + " / แผน " + (tr.planned || 0) + " นัด", tr.visit_rate_pct);
+      addKpiCard(g, "📦 ปฏิบัติการสต็อก & RMA", "ตัด " + (so.out_count || 0) + " · รับ " + (so.in_count || 0), "โอน " + (so.transfer_count || 0) + " · RMA ปิด " + (so.rma_resolved || 0) + "/" + (so.rma_total || 0) + (so.rma_avg_turnaround_hrs !== null ? (" (" + so.rma_avg_turnaround_hrs + " ชม.)") : ""));
+      addKpiCard(g, "✅ อนุมัติ & OCR", ap.avg_turnaround_hrs !== null && ap.avg_turnaround_hrs !== undefined ? (ap.avg_turnaround_hrs + " ชม.") : "-", "อนุมัตินับสต็อก " + (ap.stocktake_approved || 0) + " · เบิก " + (ap.expense_approved || 0) + " · OCR " + (oc.scans || 0));
+      addKpiCard(g, "🔥 โปรโมชั่นที่ใช้งานอยู่", String(pr.active_count || 0) + " รายการ", "โปรโมชั่นทั้งหมดในระบบ " + (pr.total_count || 0) + " รายการ");
+
+      var gsCard = $("groupSalesCard"), gsRows = $("groupSalesRows");
+      var byGrp = sa.by_group || [];
+      gsCard.hidden = !byGrp.length;
+      gsRows.textContent = "";
+      byGrp.forEach(function (gr) {
+        var r = el("tr");
+        r.appendChild(el("td", "", gr.group_name));
+        r.appendChild(el("td", "num", Number(gr.qty || 0).toLocaleString("th-TH")));
+        r.appendChild(el("td", "num", money(gr.amount)));
+        r.appendChild(el("td", "num", gr.target ? money(gr.target) : "-"));
+        r.appendChild(el("td", "num", gr.achieved_pct !== null && gr.achieved_pct !== undefined ? (gr.achieved_pct + "%") : "-"));
+        gsRows.appendChild(r);
+      });
+
+      var ur = $("userKpiRows"); ur.textContent = "";
+      var ulist = d.users_kpi || [];
+      if (!ulist.length) {
+        var tr0 = el("tr"), td0 = el("td", "hint", "ไม่มีข้อมูลในช่วงเวลานี้"); td0.colSpan = 11; td0.style.textAlign = "center"; tr0.appendChild(td0); ur.appendChild(tr0);
+        return;
+      }
+      ulist.forEach(function (u) {
+        var r = el("tr");
+        r.appendChild(el("td", "", u.full_name));
+        r.appendChild(el("td", "", u.group_name || "-"));
+        r.appendChild(el("td", "num", money(u.sales_amount)));
+        r.appendChild(el("td", "num", u.sales_achieved_pct !== null && u.sales_achieved_pct !== undefined ? (u.sales_achieved_pct + "%") : "-"));
+        r.appendChild(el("td", "num", u.clock_ins ? (u.on_time_clock_ins + "/" + u.clock_ins + " (" + u.on_time_pct + "%)") : "-"));
+        r.appendChild(el("td", "num", u.work_hours ? String(u.work_hours) : "-"));
+        r.appendChild(el("td", "num", String(u.visits || 0)));
+        r.appendChild(el("td", "num", u.trip_planned ? (u.trip_visited + "/" + u.trip_planned + " (" + u.trip_rate_pct + "%)") : "-"));
+        r.appendChild(el("td", "num", u.stock_out + "/" + u.stock_in + "/" + u.stock_transfer));
+        r.appendChild(el("td", "num", String(u.shipments_created || 0)));
+        r.appendChild(el("td", "num", String(u.ocr_scans || 0)));
+        ur.appendChild(r);
+      });
+    }
+
+    async function loadKpi() {
+      showMsg("", true);
+      try {
+        var d = await api("/api/admin/kpi?" + queryStr());
+        renderKpi(d);
+      } catch (err) {
+        showMsg(err.message, false);
+      }
+    }
+
+    document.querySelectorAll(".period-btn").forEach(function (b) {
+      b.addEventListener("click", function () {
+        period = b.getAttribute("data-p");
+        document.querySelectorAll(".period-btn").forEach(function (x) { x.classList.toggle("primary", x === b); });
+        $("customWrap").hidden = period !== "custom";
+        if (period !== "custom") loadKpi();
+      });
+    });
+    $("applyCustom").addEventListener("click", loadKpi);
+    $("groupFilter").addEventListener("change", function () { populateStaff(); loadKpi(); });
+    $("staffFilter").addEventListener("change", loadKpi);
+    $("whFilter").addEventListener("change", loadKpi);
+    $("refreshBtn").addEventListener("click", loadKpi);
+    $("expCsv").addEventListener("click", function () { window.location.href = "/api/admin/kpi/export?format=csv&" + queryStr(); });
+    $("expXlsx").addEventListener("click", function () { window.location.href = "/api/admin/kpi/export?format=xlsx&" + queryStr(); });
+
+    $("saveTargetsBtn").addEventListener("click", async function () {
+      var byGrp = {}, byUsr = {};
+      document.querySelectorAll("[data-tgroup]").forEach(function (inp) { if (inp.value !== "") byGrp[inp.getAttribute("data-tgroup")] = Number(inp.value); });
+      document.querySelectorAll("[data-tuser]").forEach(function (inp) { if (inp.value !== "") byUsr[inp.getAttribute("data-tuser")] = Number(inp.value); });
+      try {
+        var d = await api("/api/admin/kpi/settings", {
+          method: "PUT", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            work_start_time: $("tWorkStart").value || "08:30",
+            daily_visits_target: Number($("tVisits").value || 0),
+            shipping_photo_target_pct: Number($("tPhotoPct").value || 100),
+            monthly_sales_targets_by_group: byGrp,
+            monthly_sales_targets_by_user: byUsr,
+          }),
+        });
+        me.settings = d.settings;
+        showMsg("✅ บันทึกเป้าหมาย KPI เรียบร้อยแล้ว", true);
+        await loadKpi();
+      } catch (err) { showMsg(err.message, false); }
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        await api("/api/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }) });
+        await init();
+      } catch (err) { $("loginErr").textContent = err.message; $("loginErr").hidden = false; }
+    });
+
+    async function init() {
+      try { me = await api("/api/admin/kpi/me"); }
+      catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; return; }
+      $("loginView").hidden = true; $("dashView").hidden = false;
+      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("dFrom").value = me.today; $("dTo").value = me.today;
+      $("mgrFilters").hidden = !me.canViewAll;
+      if (me.canViewAll) {
+        var gs = $("groupFilter"); gs.textContent = ""; gs.appendChild(el("option", "", "กลุ่ม: ทั้งหมด")); gs.firstChild.value = "";
+        (me.groups || []).forEach(function (g) { var o = el("option", "", g.name); o.value = g.key; gs.appendChild(o); });
+        populateStaff();
+      }
+      var ws = $("whFilter"); ws.textContent = ""; ws.appendChild(el("option", "", "คลัง: ทั้งหมด")); ws.firstChild.value = "";
+      (me.warehouses || []).forEach(function (w) { var o = el("option", "", w.code + " · " + w.name); o.value = w.code; ws.appendChild(o); });
+      $("targetPanel").hidden = !me.canEditTargets;
+      renderTargets();
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await loadKpi();
+    }
+    init();
+  })();
+  </script>
+</body>
+</html>

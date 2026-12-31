@@ -1039,9 +1039,28 @@ async def compute_sales_stats(today_bkk: date | None = None) -> dict[str, Any]:
     except Exception:
         pass
 
+    y_cat_rows = await db.fetch_all(
+        """
+        SELECT COALESCE(c.name, 'ไม่ระบุหมวด') AS category_name,
+               COALESCE(SUM(ABS(m.qty_change) * COALESCE(p.sale_price, 0)), 0) AS amt
+        FROM stock_movements m
+        JOIN products p ON p.id = m.product_id
+        LEFT JOIN categories c ON c.id = p.category_id
+        WHERE m.movement_type = 'OUT' AND m.created_at >= %s AND m.created_at < %s
+        GROUP BY COALESCE(c.name, 'ไม่ระบุหมวด')
+        ORDER BY amt DESC
+        LIMIT 3
+        """,
+        (y_start, t_start),
+    )
+    y_categories = [
+        {"name": str(r["category_name"]), "amount": round(float(r["amt"] or 0), 2)}
+        for r in y_cat_rows if float(r["amt"] or 0) > 0
+    ]
     use_ar = ar_m_amt > 0
     return {
         "today": today.isoformat(),
+        "yesterday_categories": y_categories,
         "yesterday": yesterday.isoformat(),
         "month_label": f"{today.month:02d}/{today.year + 543}",
         "source": "ar" if use_ar else "stock_out",

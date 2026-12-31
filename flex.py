@@ -1563,6 +1563,8 @@ def _logi_lines(sh: dict[str, Any]) -> list[dict[str, Any]]:
     carrier = " · ".join(x for x in (sh.get("carrier_or_driver"), sh.get("tracking_no")) if x)
     if carrier:
         rows.append(_txt(f"ผู้ขนส่ง/ทะเบียน: {_short_text(carrier, 60)}", size="xs", margin="xs"))
+    if sh.get("bill_amount") not in (None, ""):
+        rows.append(_txt(f"💰 ยอดเงินรวมบิล: {_fmt_baht_short(sh.get('bill_amount'))} บาท", size="xs", weight="bold", color="#059669", margin="xs"))
     boxes = _logi_box_count(sh)
     box_line = f"📦 จำนวนกล่อง: {boxes} กล่อง"
     if boxes > 1:
@@ -1703,8 +1705,20 @@ def logistics_list_carousel(items: list[dict[str, Any]], counts: dict[str, int],
         if can_manage:
             body.append(_txt("สร้างรายการใหม่: พิมพ์  สร้างส่ง <เลขเอกสาร> [ชื่อลูกค้า/โครงการ]", size="xs",
                              color=MUTED, margin="sm"))
-        return _flex(alt, {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body}})
-    return _flex(alt, {"type": "carousel", "contents": bubbles[:10]})
+        return _flex(alt, {"type": "bubble", "body": {"type": "box", "layout": "vertical", "contents": body},
+                           "footer": {"type": "box", "layout": "vertical", "contents": [
+                               {"type": "button", "style": "secondary", "height": "sm",
+                                "action": {"type": "message", "label": "📊 สรุปจัดส่ง", "text": "สรุปจัดส่ง"}}
+                           ]}})
+    kpi_bubble = {"type": "bubble", "size": "kilo", "body": {"type": "box", "layout": "vertical", "contents": [
+        _txt("📊 สรุป KPI การจัดส่ง", weight="bold", size="md", color=BRAND),
+        _txt("ดูยอดบิลจัดส่ง ยอดเงินรวม จำนวนกล่อง และอัตราความครบถ้วนรูป", size="xs", color=MUTED, wrap=True, margin="sm"),
+    ]}, "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": [
+        {"type": "button", "style": "primary", "color": BRAND, "height": "sm", "action": {"type": "message", "label": "📊 สรุปจัดส่งสัปดาห์นี้", "text": "สรุปจัดส่ง"}},
+        {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "📅 สรุปจัดส่งเดือนนี้", "text": "สรุปจัดส่ง เดือนนี้"}},
+        {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "🗓️ สรุปจัดส่งปีนี้", "text": "สรุปจัดส่ง ปีนี้"}},
+    ]}}
+    return _flex(alt, {"type": "carousel", "contents": (bubbles[:9] + [kpi_bubble])})
 
 
 def logistics_photo_added_card(sh: dict[str, Any], kind: str, url: str | None,
@@ -4241,6 +4255,10 @@ def daily_sales_push_card(
                 f"• ยอดสะสมเดือนนี้ของคุณ: {_fmt_baht_short(own_mtd)} บาท",
                 size="xs", weight="bold", color="#059669", margin="xs", wrap=True,
             ))
+        y_cats = sales_stats.get("yesterday_categories") or []
+        if y_cats:
+            cat_line = " · ".join(f"{str(c['name'])[:18]} {_fmt_baht_short(c['amount'])}" for c in y_cats[:3])
+            body.append(_txt(f"• แยกหมวดเมื่อวาน: {cat_line}", size="xxs", color=MUTED, margin="xs", wrap=True))
 
     if today_plans is not None:
         body.append({"type": "separator", "margin": "md"})
@@ -4320,3 +4338,129 @@ def sales_push_settings_card(
     if footer:
         bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
     return _flex("ตั้งค่าแจ้งเตือนกระตุ้นยอดขาย", bubble)
+
+
+def shipping_kpi_card(kpi_data: dict[str, Any], web_url: str | None = None) -> dict[str, Any]:
+    s = kpi_data.get("summary") or {}
+    comp = kpi_data.get("completeness") or {}
+    lt = kpi_data.get("lead_times") or {}
+    ot = kpi_data.get("on_time") or {}
+    body: list[dict[str, Any]] = [
+        _txt("🚚 สรุป KPI การจัดส่ง", size="md", weight="bold", color=BRAND),
+        _txt(str(kpi_data.get("period_label") or ""), size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _txt(f"• จำนวนบิลทั้งหมด: {s.get('total_bills', 0):,} บิล ({s.get('total_boxes', 0):,} กล่อง)", size="xs", margin="sm"),
+        _txt(f"• ยอดเงินรวมบิล: {_fmt_baht_short(s.get('total_amount'))} บาท", size="xs", weight="bold", color="#059669", margin="xs"),
+        _txt(f"• เฉลี่ยต่อบิล: {_fmt_baht_short(s.get('avg_amount_per_bill'))} บาท", size="xs", margin="xs"),
+        _txt(f"• ส่งสำเร็จ {s.get('delivered', 0)} · ค้างส่ง {s.get('pending', 0)} · ติดปัญหา {s.get('issue', 0)}", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _txt("📸 ความครบถ้วนรูป & กล่อง", size="xs", weight="bold", margin="sm"),
+        _txt(
+            f"• บิลจัดของ {comp.get('bill_photo_rate_pct') if comp.get('bill_photo_rate_pct') is not None else '-'}% · "
+            f"รูปแพ็ก {comp.get('packing_photo_rate_pct') if comp.get('packing_photo_rate_pct') is not None else '-'}% · "
+            f"POD {comp.get('pod_photo_rate_pct') if comp.get('pod_photo_rate_pct') is not None else '-'}%",
+            size="xs", margin="xs", wrap=True,
+        ),
+        _txt(f"• กล่องไม่ตรงจำนวน: {s.get('box_mismatch_count', 0)} บิล", size="xs",
+             color="#DC2626" if s.get("box_mismatch_count") else MUTED, margin="xs"),
+    ]
+    if ot.get("tracked_count"):
+        body.append(_txt(f"• ส่งตรงเวลา: {ot.get('rate_pct')}% ({ot.get('on_time_count')}/{ot.get('tracked_count')})", size="xs", margin="xs"))
+    if lt.get("created_to_delivered_hrs") is not None:
+        body.append(_txt(f"• เวลาเฉลี่ยสร้าง→ส่งสำเร็จ: {lt['created_to_delivered_hrs']} ชม.", size="xs", color=MUTED, margin="xs"))
+
+    footer_btns: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "สัปดาห์นี้", "text": "สรุปจัดส่ง"}},
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "เดือนนี้", "text": "สรุปจัดส่ง เดือนนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "ปีนี้", "text": "สรุปจัดส่ง ปีนี้"}},
+        ]},
+    ]
+    if web_url and web_url.startswith("https://"):
+        footer_btns.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                            "action": {"type": "uri", "label": "🌐 ดูรายละเอียด KPI บนเว็บ", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer_btns},
+    }
+    return _flex(f"สรุป KPI จัดส่ง ({kpi_data.get('period_label')})", bubble)
+
+
+def kpi_summary_card(kpi_data: dict[str, Any], web_url: str | None = None) -> dict[str, Any]:
+    att = kpi_data.get("attendance") or {}
+    tr = kpi_data.get("trips") or {}
+    sa = kpi_data.get("sales") or {}
+    sh = kpi_data.get("shipping") or {}
+    so = kpi_data.get("stock_ops") or {}
+    scope_txt = "ทั้งบริษัท" if kpi_data.get("can_view_all") else "เฉพาะของคุณ"
+    body: list[dict[str, Any]] = [
+        _txt(f"📊 รายงาน KPI ({scope_txt})", size="md", weight="bold", color=BRAND),
+        _txt(str(kpi_data.get("period_label") or ""), size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _txt(f"💰 ยอดขาย: {_fmt_baht_short(sa.get('total_amount'))} บาท ({sa.get('total_qty', 0):,} ชิ้น)", size="xs", weight="bold", color="#059669", margin="sm"),
+        _txt(f"🕘 ลงเวลาตรงเวลา: {att.get('on_time_rate_pct') if att.get('on_time_rate_pct') is not None else '-'}% ({att.get('on_time_clock_ins', 0)}/{att.get('clock_ins', 0)}) · เช็คอินลูกค้า {att.get('visits', 0)} ครั้ง", size="xs", margin="xs", wrap=True),
+        _txt(f"🗓️ แผนเดินทาง: เข้าพบจริง {tr.get('visited', 0)}/{tr.get('planned', 0)} ({tr.get('visit_rate_pct') if tr.get('visit_rate_pct') is not None else '-'}%)", size="xs", margin="xs", wrap=True),
+        _txt(f"🚚 จัดส่ง: {sh.get('total_bills', 0)} บิล · ยอด {_fmt_baht_short(sh.get('total_amount'))} บาท · กล่องไม่ตรง {sh.get('box_mismatch_count', 0)}", size="xs", margin="xs", wrap=True),
+        _txt(f"📦 สต็อก: ตัด {so.get('out_count', 0)} · รับเข้า {so.get('in_count', 0)} · โอน {so.get('transfer_count', 0)} · RMA {so.get('rma_resolved', 0)}/{so.get('rma_total', 0)}", size="xs", color=MUTED, margin="xs", wrap=True),
+    ]
+    footer_btns: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "สัปดาห์", "text": "KPI สัปดาห์นี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "เดือนนี้", "text": "KPI เดือนนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "ปีนี้", "text": "KPI ปีนี้"}},
+        ]},
+    ]
+    if web_url and web_url.startswith("https://"):
+        footer_btns.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                            "action": {"type": "uri", "label": "🌐 เปิดแดชบอร์ด KPI", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer_btns},
+    }
+    return _flex(f"รายงาน KPI ({kpi_data.get('period_label')})", bubble)
+
+
+def daily_sales_report_card(report: dict[str, Any], web_url: str | None = None) -> dict[str, Any]:
+    gt = report.get("grand_total") or {}
+    cats = report.get("by_category") or []
+    groups = report.get("by_group") or []
+    scope_txt = "ทุกกลุ่ม/พนักงานขาย" if report.get("can_view_all") else "ยอดขายของคุณ"
+    body: list[dict[str, Any]] = [
+        _txt(f"📈 รายงานยอดขายรายวัน ({scope_txt})", size="md", weight="bold", color="#1E3A8A"),
+        _txt(f"วันที่ {report.get('date_thai') or report.get('date')}", size="xs", color=MUTED, margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _txt(f"ยอดรวม: {_fmt_baht_short(gt.get('amount'))} บาท ({gt.get('qty', 0):,} ชิ้น)", size="sm", weight="bold", color="#059669", margin="sm"),
+    ]
+    if report.get("can_view_all") and groups:
+        body.append({"type": "separator", "margin": "md"})
+        body.append(_txt("👥 แยกตามกลุ่ม", size="xs", weight="bold", margin="sm"))
+        for g in groups[:5]:
+            body.append(_txt(f"• {g['group_name']}: {_fmt_baht_short(g['amount'])} บาท ({g['qty']:,} ชิ้น)", size="xs", margin="xs", wrap=True))
+    body.append({"type": "separator", "margin": "md"})
+    body.append(_txt("🗂️ แยกตามหมวดสินค้า", size="xs", weight="bold", margin="sm"))
+    if cats:
+        for c in cats[:6]:
+            body.append(_txt(f"• {str(c['category_name'])[:30]}: {_fmt_baht_short(c['amount'])} บาท ({c['qty']:,})", size="xs", margin="xs", wrap=True))
+        if len(cats) > 6:
+            body.append(_txt(f"+ อีก {len(cats) - 6} หมวด — ดูทั้งหมดบนเว็บ", size="xxs", color=MUTED, margin="xs"))
+    else:
+        body.append(_txt("ยังไม่มีรายการตัดสต็อกขายในวันนี้", size="xs", color=MUTED, margin="xs"))
+    body.append(_txt("อ้างอิงจากรายการตัดสต็อกออก (OUT) × ราคาขาย", size="xxs", color=MUTED, margin="md", wrap=True))
+
+    footer_btns: list[dict[str, Any]] = [
+        {"type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "วันนี้", "text": "ยอดขายวันนี้"}},
+            {"type": "button", "style": "secondary", "height": "sm", "action": {"type": "message", "label": "เมื่อวาน", "text": "ยอดขายเมื่อวาน"}},
+        ]},
+    ]
+    if web_url and web_url.startswith("https://"):
+        footer_btns.append({"type": "button", "style": "primary", "color": "#1E3A8A", "height": "sm",
+                            "action": {"type": "uri", "label": "🌐 ดูรายงานละเอียดบนเว็บ", "uri": web_url}})
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer_btns},
+    }
+    return _flex(f"ยอดขายวันที่ {report.get('date')}: {_fmt_baht_short(gt.get('amount'))} บาท", bubble)

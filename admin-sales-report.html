@@ -1,0 +1,279 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1" />
+  <title>📈 รายงานยอดขายรายวันแยกหมวดสินค้า · บจก. เฮ้าส์ เซรามิก</title>
+  <style>
+    :root { --bg:#f4f6f9; --card:#fff; --ink:#0f172a; --muted:#64748b; --border:#e2e8f0; --brand:#1e3a8a; --green:#059669; }
+    * { box-sizing:border-box; } [hidden] { display:none !important; }
+    body { margin:0; font-family:system-ui,-apple-system,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink); }
+    .topbar { background:linear-gradient(135deg,#1e3a8a,#2563eb); color:#fff; padding:12px 16px; }
+    .topbar-inner { max-width:1180px; margin:0 auto; display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+    .topbar h1 { margin:0; font-size:18px; flex:1; }
+    nav.adminnav { background:#fff; border-bottom:1px solid var(--border); overflow-x:auto; }
+    .adminnav-inner { max-width:1180px; margin:0 auto; display:flex; gap:4px; padding:6px 12px; white-space:nowrap; }
+    .adminnav-inner a { text-decoration:none; color:#334155; font-size:13px; font-weight:600; padding:6px 10px; border-radius:8px; }
+    .adminnav-inner a.active { background:#eff6ff; color:#1d4ed8; }
+    .page { max-width:1180px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--border); border-radius:14px; padding:14px; margin-bottom:14px; box-shadow:0 1px 2px rgba(15,23,42,.04); }
+    .btn { display:inline-flex; align-items:center; gap:6px; padding:7px 12px; border-radius:9px; border:1px solid var(--border); background:#fff; color:var(--ink); font-size:13px; font-weight:600; cursor:pointer; }
+    .btn.primary { background:var(--brand); color:#fff; border-color:var(--brand); }
+    .btn.small { padding:5px 9px; font-size:12px; }
+    .toolbar { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+    select, input { padding:7px 9px; border:1px solid #cbd5e1; border-radius:8px; font-size:13px; background:#fff; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(170px,1fr)); gap:10px; margin-bottom:14px; }
+    .kpi { background:#fff; border:1px solid var(--border); border-radius:12px; padding:12px; }
+    .kpi .lbl { font-size:12px; color:var(--muted); }
+    .kpi .val { font-size:21px; font-weight:800; margin-top:3px; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:8px; border-bottom:1px solid #f1f5f9; text-align:left; }
+    th { background:#f8fafc; font-weight:700; color:#334155; }
+    .num { text-align:right; font-variant-numeric:tabular-nums; }
+    .grp-hdr { background:#eff6ff; font-weight:800; color:#1e3a8a; }
+    .sub-row { background:#f8fafc; font-weight:700; }
+    .tot-row { background:#ecfdf5; font-weight:800; color:#065f46; }
+    .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .login-box { max-width:380px; margin:60px auto; background:#fff; border:1px solid var(--border); border-radius:14px; padding:20px; }
+    .login-box label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
+    .login-box input { width:100%; }
+    .hint { font-size:12px; color:var(--muted); }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box" hidden>
+    <h2 style="margin-top:0">📈 เข้าสู่ระบบรายงานยอดขายรายวัน</h2>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label for="lUser">ชื่อผู้ใช้</label><input id="lUser" required autocomplete="username" />
+      <label for="lPass">รหัสผ่าน</label><input id="lPass" type="password" required autocomplete="current-password" />
+      <button type="submit" class="btn primary" style="width:100%;justify-content:center;margin-top:14px">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <div class="topbar-inner">
+        <h1>📈 รายงานยอดขายรายวันแยกตามหมวดสินค้า</h1>
+        <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
+      </div>
+    </header>
+    <nav class="adminnav" aria-label="เมนูผู้ดูแลระบบ">
+      <div class="adminnav-inner" id="adminNav"></div>
+    </nav>
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+
+      <div class="card toolbar">
+        <button id="btnToday" type="button" class="btn small primary">วันนี้</button>
+        <button id="btnYesterday" type="button" class="btn small">เมื่อวาน</button>
+        <input id="datePicker" type="date" aria-label="เลือกวันที่" />
+        <span id="mgrFilters" hidden style="display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center">
+          <select id="groupFilter"><option value="">กลุ่ม: ทั้งหมด</option></select>
+          <select id="staffFilter"><option value="">พนักงาน: ทุกคน</option></select>
+          <select id="whFilter"><option value="">คลัง: ทั้งหมด</option></select>
+        </span>
+        <button id="expCsv" type="button" class="btn small">📥 CSV</button>
+        <button id="expXlsx" type="button" class="btn small">📊 Excel</button>
+      </div>
+
+      <div id="summaryCards" class="grid"></div>
+
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:15px">🗂️ สรุปยอดขายแยกตามหมวดสินค้า (<span id="repDateLabel"></span>)</h3>
+        <div id="catBars"></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 8px;font-size:15px">👥 รายละเอียดยอดขายตามกลุ่ม (ฝ่ายขาย / เถ้าแก่น้อย / กลุ่มอื่น) และพนักงานขาย</h3>
+        <div style="overflow-x:auto">
+          <table>
+            <thead id="detailHead"></thead>
+            <tbody id="detailRows"></tbody>
+          </table>
+        </div>
+        <p id="attrNote" class="hint" style="margin:10px 0 0"></p>
+      </div>
+    </main>
+  </section>
+
+  <script src="/static/admin-nav.js"></script>
+  <script>
+  (function () {
+    var me = null;
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined && txt !== null) n.textContent = String(txt); return n; }
+    function money(v) { return Number(v || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+    function showMsg(msg) { var b = $("msgBanner"); if (!msg) { b.hidden = true; return; } b.hidden = false; b.textContent = msg; }
+
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) throw new Error(d.detail || "เกิดข้อผิดพลาด (" + r.status + ")");
+      return d;
+    }
+
+    function queryStr() {
+      var qs = "date=" + encodeURIComponent($("datePicker").value || "");
+      if (me && me.canViewAll) {
+        if ($("groupFilter").value) qs += "&group=" + encodeURIComponent($("groupFilter").value);
+        if ($("staffFilter").value) qs += "&user_id=" + encodeURIComponent($("staffFilter").value);
+      }
+      if ($("whFilter").value) qs += "&warehouse=" + encodeURIComponent($("whFilter").value);
+      return qs;
+    }
+
+    function populateStaff() {
+      var sel = $("staffFilter"), prev = sel.value, grp = $("groupFilter").value;
+      sel.textContent = ""; sel.appendChild(el("option", "", "พนักงาน: ทุกคน")); sel.firstChild.value = "";
+      var keep = false;
+      (me.staff || []).forEach(function (u) {
+        if (grp && u.group !== grp) return;
+        var o = el("option", "", u.full_name + " (" + u.groupName + ")"); o.value = String(u.id);
+        sel.appendChild(o); if (o.value === prev) keep = true;
+      });
+      sel.value = keep ? prev : "";
+    }
+
+    function render(d) {
+      $("repDateLabel").textContent = d.date_thai || d.date || "";
+      $("attrNote").textContent = "ℹ️ " + (d.attribution_note || "");
+      var gt = d.grand_total || {}, showCost = !!d.can_view_cost;
+      var sc = $("summaryCards"); sc.textContent = "";
+      var cards = [
+        ["ยอดขายรวม", money(gt.amount) + " ฿"],
+        ["จำนวนสินค้ารวม", Number(gt.qty || 0).toLocaleString("th-TH") + " ชิ้น/กล่อง"],
+        ["จำนวนรายการตัดสต็อก", String(gt.transactions || 0) + " รายการ"],
+        ["จำนวนหมวดที่มียอดขาย", String((d.by_category || []).length) + " หมวด"],
+      ];
+      if (showCost) {
+        cards.push(["ต้นทุนรวม", money(gt.cost_total) + " ฿"]);
+        cards.push(["กำไรขั้นต้น", money(gt.profit) + " ฿"]);
+      }
+      cards.forEach(function (it) {
+        var c = el("div", "kpi");
+        c.appendChild(el("div", "lbl", it[0]));
+        c.appendChild(el("div", "val", it[1]));
+        sc.appendChild(c);
+      });
+
+      var cb = $("catBars"); cb.textContent = "";
+      var cats = d.by_category || [];
+      if (!cats.length) {
+        cb.appendChild(el("div", "hint", "ยังไม่มีรายการขาย (ตัดสต็อกออก) ในวันที่เลือก"));
+      } else {
+        var maxAmt = Math.max.apply(null, cats.map(function (x) { return Number(x.amount || 0); }).concat([1]));
+        cats.forEach(function (c) {
+          var row = el("div"); row.style.cssText = "display:flex;align-items:center;gap:8px;margin-bottom:6px;font-size:13px";
+          var lb = el("span", "", c.category_name); lb.style.cssText = "width:170px;font-weight:600;flex-shrink:0";
+          var track = el("div"); track.style.cssText = "flex:1;height:14px;background:#f1f5f9;border-radius:7px;overflow:hidden";
+          var bar = el("div"); bar.style.cssText = "height:100%;background:#2563eb;width:" + Math.max(3, Math.round((Number(c.amount || 0) / maxAmt) * 100)) + "%";
+          track.appendChild(bar);
+          var val = el("span", "", money(c.amount) + " ฿ (" + Number(c.qty || 0).toLocaleString("th-TH") + ")"); val.style.cssText = "min-width:140px;text-align:right;font-variant-numeric:tabular-nums";
+          row.appendChild(lb); row.appendChild(track); row.appendChild(val); cb.appendChild(row);
+        });
+      }
+
+      var thead = $("detailHead"); thead.textContent = "";
+      var htr = el("tr");
+      ["กลุ่ม / พนักงานขาย", "หมวดสินค้า", "จำนวน", "ยอดขาย (บาท)"].forEach(function (h, i) {
+        htr.appendChild(el("th", i >= 2 ? "num" : "", h));
+      });
+      if (showCost) {
+        htr.appendChild(el("th", "num", "ต้นทุน (บาท)"));
+        htr.appendChild(el("th", "num", "กำไรขั้นต้น (บาท)"));
+      }
+      thead.appendChild(htr);
+
+      var tbody = $("detailRows"); tbody.textContent = "";
+      var groups = d.by_group || [];
+      if (!groups.length) {
+        var r0 = el("tr"), td0 = el("td", "hint", "ไม่มีข้อมูลยอดขายในวันที่เลือก"); td0.colSpan = showCost ? 6 : 4; td0.style.textAlign = "center"; r0.appendChild(td0); tbody.appendChild(r0);
+        return;
+      }
+      groups.forEach(function (grp) {
+        var gr = el("tr", "grp-hdr");
+        var gtd = el("td", "", "👥 กลุ่ม: " + grp.group_name); gtd.colSpan = 2; gr.appendChild(gtd);
+        gr.appendChild(el("td", "num", Number(grp.qty || 0).toLocaleString("th-TH")));
+        gr.appendChild(el("td", "num", money(grp.amount)));
+        if (showCost) { gr.appendChild(el("td", "num", money(grp.cost_total))); gr.appendChild(el("td", "num", money(grp.profit))); }
+        tbody.appendChild(gr);
+
+        (grp.salespeople || []).forEach(function (p) {
+          (p.categories || []).forEach(function (c, idx) {
+            var r = el("tr");
+            r.appendChild(el("td", "", idx === 0 ? ("👤 " + p.full_name) : ""));
+            r.appendChild(el("td", "", c.category_name));
+            r.appendChild(el("td", "num", Number(c.qty || 0).toLocaleString("th-TH")));
+            r.appendChild(el("td", "num", money(c.amount)));
+            if (showCost) { r.appendChild(el("td", "num", money(c.cost_total))); r.appendChild(el("td", "num", money(c.profit))); }
+            tbody.appendChild(r);
+          });
+          var sr = el("tr", "sub-row");
+          sr.appendChild(el("td", "", "รวม " + p.full_name));
+          sr.appendChild(el("td", "", "ทุกหมวด"));
+          sr.appendChild(el("td", "num", Number(p.qty || 0).toLocaleString("th-TH")));
+          sr.appendChild(el("td", "num", money(p.amount)));
+          if (showCost) { sr.appendChild(el("td", "num", money(p.cost_total))); sr.appendChild(el("td", "num", money(p.profit))); }
+          tbody.appendChild(sr);
+        });
+      });
+
+      var tot = el("tr", "tot-row");
+      tot.appendChild(el("td", "", "รวมทั้งหมด")); tot.appendChild(el("td", "", ""));
+      tot.appendChild(el("td", "num", Number(gt.qty || 0).toLocaleString("th-TH")));
+      tot.appendChild(el("td", "num", money(gt.amount)));
+      if (showCost) { tot.appendChild(el("td", "num", money(gt.cost_total))); tot.appendChild(el("td", "num", money(gt.profit))); }
+      tbody.appendChild(tot);
+    }
+
+    async function load() {
+      showMsg("");
+      try {
+        var d = await api("/api/admin/sales-report?" + queryStr());
+        render(d);
+      } catch (err) { showMsg(err.message); }
+    }
+
+    $("btnToday").addEventListener("click", function () { $("datePicker").value = me.today; $("btnToday").classList.add("primary"); $("btnYesterday").classList.remove("primary"); load(); });
+    $("btnYesterday").addEventListener("click", function () { $("datePicker").value = me.yesterday; $("btnYesterday").classList.add("primary"); $("btnToday").classList.remove("primary"); load(); });
+    $("datePicker").addEventListener("change", function () { $("btnToday").classList.remove("primary"); $("btnYesterday").classList.remove("primary"); load(); });
+    $("groupFilter").addEventListener("change", function () { populateStaff(); load(); });
+    $("staffFilter").addEventListener("change", load);
+    $("whFilter").addEventListener("change", load);
+    $("expCsv").addEventListener("click", function () { window.location.href = "/api/admin/sales-report/export?format=csv&" + queryStr(); });
+    $("expXlsx").addEventListener("click", function () { window.location.href = "/api/admin/sales-report/export?format=xlsx&" + queryStr(); });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        await api("/api/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }) });
+        await init();
+      } catch (err) { $("loginErr").textContent = err.message; $("loginErr").hidden = false; }
+    });
+
+    async function init() {
+      try { me = await api("/api/admin/sales-report/me"); }
+      catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; return; }
+      $("loginView").hidden = true; $("dashView").hidden = false;
+      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("datePicker").value = me.today;
+      $("mgrFilters").hidden = !me.canViewAll;
+      if (me.canViewAll) {
+        var gs = $("groupFilter"); gs.textContent = ""; gs.appendChild(el("option", "", "กลุ่ม: ทั้งหมด")); gs.firstChild.value = "";
+        (me.groups || []).forEach(function (g) { var o = el("option", "", g.name); o.value = g.key; gs.appendChild(o); });
+        populateStaff();
+      }
+      var ws = $("whFilter"); ws.textContent = ""; ws.appendChild(el("option", "", "คลัง: ทั้งหมด")); ws.firstChild.value = "";
+      (me.warehouses || []).forEach(function (w) { var o = el("option", "", w.code + " · " + w.name); o.value = w.code; ws.appendChild(o); });
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await load();
+    }
+    init();
+  })();
+  </script>
+</body>
+</html>

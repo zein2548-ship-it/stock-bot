@@ -642,6 +642,8 @@ LOGI_PHOTO_BILL_PREFIXES = ("แนบบิลจัดของ", "แนบ�
 LOGI_BOX_PREFIXES = ("จำนวนกล่อง", "ตั้งจำนวนกล่อง")
 LOGI_BOX_RECV_PREFIXES = ("กล่องที่ได้รับ", "รับกล่อง", "ยืนยันจำนวนกล่อง")
 LOGI_SETTINGS_WORDS = {"ตั้งค่าจัดส่ง", "ตั้งค่าการจัดส่ง", "ตั้งค่าบิลจัดของ"}
+LOGI_AMOUNT_PREFIXES = ("ยอดบิล", "ยอดเงินบิล", "ตั้งยอดบิล", "ยอดเงินส่ง")
+LOGI_KPI_WORDS = {"สรุปจัดส่ง", "สรุปส่งของ", "สรุปแพ็ก", "kpiจัดส่ง", "kpi จัดส่ง"}
 LOGI_CREATE_USAGE = "รูปแบบไม่ถูกต้อง พิมพ์เช่น: สร้างส่ง PO-001 โครงการบ้านคุณเอ"
 LOGI_STATUS_USAGE = "กรุณาระบุเลขที่เอกสารหรือรหัสจัดส่ง พิมพ์เช่น: สถานะส่ง PO-001 หรือ สถานะส่ง SHP-261224-AB12"
 
@@ -663,6 +665,19 @@ def _parse_logistics(cleaned: str, low: str) -> Command | None:
         return Command("logi_status", query=toks[0])
     if low in LOGI_SETTINGS_WORDS or any(low.startswith(w + " ") for w in LOGI_SETTINGS_WORDS):
         return Command("logi_settings")
+    if low in LOGI_KPI_WORDS or any(low.startswith(w + " ") for w in LOGI_KPI_WORDS):
+        period = "week"
+        if "ปี" in low or "year" in low:
+            period = "year"
+        elif "เดือน" in low or "month" in low:
+            period = "month"
+        return Command("logi_kpi", query=period)
+    rest = _starts_with_prefix(cleaned, LOGI_AMOUNT_PREFIXES)
+    if rest is not None:
+        toks = rest.split()
+        if len(toks) < 2:
+            return Command("logi_amount", error="รูปแบบไม่ถูกต้อง พิมพ์เช่น: ยอดบิล SHP-... 12500")
+        return Command("logi_amount", ref_no=toks[0], note=toks[1])
     for kind, prefixes in (("box", LOGI_BOX_PREFIXES), ("boxrecv", LOGI_BOX_RECV_PREFIXES)):
         rest = _starts_with_prefix(cleaned, prefixes)
         if rest is not None:
@@ -1218,4 +1233,20 @@ def _parse_uo46_sales_suite(cleaned: str, low: str) -> Command | None:
     for pref in ("ลบหมวด ", "ลบหมวดหมู่ "):
         if cleaned.startswith(pref):
             return Command("category_delete", query=cleaned[len(pref):].strip()[:240])
+    if low in ("kpi", "รายงาน kpi", "รายงานkpi", "ดู kpi", "ดูkpi", "สรุป kpi", "สรุปkpi") or any(
+        low.startswith(p + " ") for p in ("kpi", "รายงาน kpi", "ดู kpi", "สรุป kpi")
+    ):
+        period = "month"
+        if "สัปดาห์" in low or "week" in low:
+            period = "week"
+        elif "ปี" in low or "year" in low:
+            period = "year"
+        return Command("kpi_summary", query=period)
+    if low in ("ยอดขายวันนี้", "รายงานยอดขายวันนี้", "รายงานยอดขาย"):
+        return Command("sales_daily_report", query="today")
+    if low in ("ยอดขายเมื่อวาน", "รายงานยอดขายเมื่อวาน"):
+        return Command("sales_daily_report", query="yesterday")
+    for pref in ("ยอดขาย ", "รายงานยอดขาย "):
+        if cleaned.startswith(pref):
+            return Command("sales_daily_report", query=cleaned[len(pref):].strip()[:40])
     return None
