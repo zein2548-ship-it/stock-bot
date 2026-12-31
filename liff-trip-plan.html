@@ -99,7 +99,10 @@
 
       <div id="managerBar" class="card toolbar" hidden>
         <strong style="font-size:13px">👔 มุมมองผู้จัดการ/แอดมิน:</strong>
-        <select id="staffFilter" style="width:auto;min-width:190px"><option value="">พนักงานทุกคน</option></select>
+        <label for="groupFilter" style="font-size:13px;font-weight:600">กลุ่ม / ตำแหน่ง</label>
+        <select id="groupFilter" style="width:auto;min-width:170px;max-width:100%"><option value="">ทั้งหมด</option></select>
+        <label for="staffFilter" style="font-size:13px;font-weight:600">พนักงาน</label>
+        <select id="staffFilter" style="width:auto;min-width:190px;max-width:100%"><option value="">พนักงานทุกคน</option></select>
         <button id="expCsvBtn" type="button" class="btn small">📥 ส่งออก CSV</button>
         <button id="expXlsxBtn" type="button" class="btn small">📊 ส่งออก Excel (.xlsx)</button>
       </div>
@@ -187,6 +190,7 @@
     var selectedDate = todayStr;
     var monthPlans = [];
     var monthUnplanned = [];
+    var loadSeq = 0;
 
     var TH_MONTHS = ["มกราคม","กุมภาพันธ์","มีนาคม","เมษายน","พฤษภาคม","มิถุนายน","กรกฎาคม","สิงหาคม","กันยายน","ตุลาคม","พฤศจิกายน","ธันวาคม"];
     var DOW = ["อา","จ","อ","พ","พฤ","ศ","ส"];
@@ -218,11 +222,71 @@
       return { first: first, last: last, lastDay: lastDay };
     }
 
+    function filterQuery() {
+      var q = "";
+      if (me && me.canViewAll && $("groupFilter").value) q += "&group=" + encodeURIComponent($("groupFilter").value);
+      if (me && me.canViewAll && $("staffFilter").value) q += "&user_id=" + encodeURIComponent($("staffFilter").value);
+      return q;
+    }
+
+    function populateStaffFilter() {
+      var sel = $("staffFilter");
+      var previous = sel.value;
+      var group = $("groupFilter").value;
+      sel.innerHTML = '<option value="">พนักงานทุกคน</option>';
+      var keep = false;
+      (me.staff || []).forEach(function (u) {
+        if (group && u.group !== group) return;
+        var o = document.createElement("option");
+        o.value = String(u.id);
+        o.textContent = u.full_name + " (" + (u.groupName || u.role) + ")";
+        sel.appendChild(o);
+        if (o.value === previous) keep = true;
+      });
+      sel.value = keep ? previous : "";
+    }
+
+    function populateFilters(refresh) {
+      var sel = $("groupFilter");
+      var previous = sel.value;
+      sel.innerHTML = '<option value="">ทั้งหมด</option>';
+      [["role", "กลุ่มตามตำแหน่ง"], ["custom", "กลุ่มที่กำหนดเอง"]].forEach(function (pair) {
+        var items = (me.groups || []).filter(function (g) { return g.type === pair[0]; });
+        if (!items.length) return;
+        var og = document.createElement("optgroup");
+        og.label = pair[1];
+        items.forEach(function (g) {
+          var o = document.createElement("option");
+          o.value = g.key;
+          o.textContent = g.name;
+          og.appendChild(o);
+        });
+        sel.appendChild(og);
+      });
+      var exists = (me.groups || []).some(function (g) { return g.key === previous; });
+      sel.value = refresh && exists ? previous : "";
+      if (!refresh) $("staffFilter").value = "";
+      populateStaffFilter();
+    }
+
     async function loadMonth() {
+      var seq = ++loadSeq;
       var b = monthBounds();
-      var qs = "?date_from=" + b.first + "&date_to=" + b.last;
-      if (me && me.canViewAll && $("staffFilter").value) qs += "&user_id=" + encodeURIComponent($("staffFilter").value);
-      var data = await api("/api/trips" + qs);
+      var qs = "?date_from=" + b.first + "&date_to=" + b.last + filterQuery();
+      var data;
+      try {
+        data = await api("/api/trips" + qs);
+      } catch (err) {
+        if (seq !== loadSeq) return;
+        monthPlans = [];
+        monthUnplanned = [];
+        ["kTotal", "kVisited", "kPending", "kMissed"].forEach(function (id) { $(id).textContent = "0"; });
+        renderCalendar();
+        renderDayList();
+        showBanner((err && err.message) || "โหลดแผนเดินทางไม่สำเร็จ", false);
+        return;
+      }
+      if (seq !== loadSeq) return;
       todayStr = data.today || todayStr;
       monthPlans = data.plans || [];
       monthUnplanned = data.unplanned_visits || [];
@@ -275,6 +339,14 @@
           dots.appendChild(dot);
         });
         cell.appendChild(dots);
+        var dayCount = (byDate[iso] || []).length;
+        if (dayCount) {
+          var cnt = document.createElement("div");
+          cnt.className = "cal-count";
+          cnt.style.cssText = "font-size:11px;font-weight:700;color:#475569";
+          cnt.textContent = dayCount + " แผน";
+          cell.appendChild(cnt);
+        }
         (function (dt) {
           cell.addEventListener("click", function () {
             selectedDate = dt;
@@ -308,7 +380,7 @@
           cust.textContent = (p.plan_time ? "[" + p.plan_time + "] " : "") + p.customer_name;
           var meta = document.createElement("div");
           meta.className = "plan-meta";
-          meta.textContent = "📍 " + p.province_area + (me && me.canViewAll ? " · 👤 " + (p.full_name || p.username) : "");
+          meta.textContent = "📍 " + p.province_area + (me && me.canViewAll ? " · 👤 " + (p.full_name || p.username) + (p.group_name ? " (" + p.group_name + ")" : "") : "");
           left.appendChild(cust);
           left.appendChild(meta);
 
@@ -444,16 +516,22 @@
       viewYear = Number(parts[0]); viewMonth = Number(parts[1]) - 1; selectedDate = todayStr;
       loadMonth();
     });
-    $("staffFilter").addEventListener("change", loadMonth);
+    function applyFilterChange() {
+      showBanner("", true);
+      loadMonth();
+    }
+    $("staffFilter").addEventListener("change", applyFilterChange);
+    $("groupFilter").addEventListener("change", function () {
+      populateStaffFilter();
+      applyFilterChange();
+    });
     $("expCsvBtn").addEventListener("click", function () {
       var b = monthBounds();
-      var uid = $("staffFilter").value ? "&user_id=" + encodeURIComponent($("staffFilter").value) : "";
-      window.location.href = "/api/admin/export/trips?format=csv&date_from=" + b.first + "&date_to=" + b.last + uid;
+      window.location.href = "/api/admin/export/trips?format=csv&date_from=" + b.first + "&date_to=" + b.last + filterQuery();
     });
     $("expXlsxBtn").addEventListener("click", function () {
       var b = monthBounds();
-      var uid = $("staffFilter").value ? "&user_id=" + encodeURIComponent($("staffFilter").value) : "";
-      window.location.href = "/api/admin/export/trips?format=xlsx&date_from=" + b.first + "&date_to=" + b.last + uid;
+      window.location.href = "/api/admin/export/trips?format=xlsx&date_from=" + b.first + "&date_to=" + b.last + filterQuery();
     });
 
     $("loginForm").addEventListener("submit", async function (e) {
@@ -497,16 +575,9 @@
       var parts = todayStr.split("-");
       viewYear = Number(parts[0]); viewMonth = Number(parts[1]) - 1;
 
+      $("managerBar").hidden = !me.canViewAll;
       if (me.canViewAll) {
-        $("managerBar").hidden = false;
-        var sel = $("staffFilter");
-        sel.innerHTML = '<option value="">พนักงานทุกคน</option>';
-        (me.staff || []).forEach(function (u) {
-          var o = document.createElement("option");
-          o.value = String(u.id);
-          o.textContent = u.full_name + " (" + u.role + ")";
-          sel.appendChild(o);
-        });
+        populateFilters(false);
       }
       if (window.refreshAdminNav) window.refreshAdminNav();
       await loadMonth();

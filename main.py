@@ -1900,12 +1900,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not (can_own or can_all):
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ใช้งานแผนเดินทาง")
         staff: list[dict[str, Any]] = []
+        groups: list[dict[str, str]] = []
         if can_all:
             users = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users WHERE is_active ORDER BY id")
-            staff = [
-                {"id": int(u["id"]), "username": u["username"], "full_name": u.get("full_name") or u["username"], "role": u["role"]}
-                for u in users if u.get("is_active")
-            ]
+            for u in users:
+                if u.get("is_active"):
+                    g = sales_suite.trip_user_group(dict(u))
+                    staff.append({"id": int(u["id"]), "username": u["username"],
+                                  "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                                  "group": g["key"], "groupName": g["name"]})
+            groups = sales_suite.trip_groups()
         return JSONResponse({
             "ok": True,
             "authMode": mode,
@@ -1919,6 +1923,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "canViewAll": can_all,
             "today": sales_suite.today_bkk_str(),
             "staff": staff,
+            "groups": groups,
         }, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/trips")
@@ -1927,6 +1932,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = None,
         date_to: str | None = None,
         user_id: int | None = None,
+        group: str | None = None,
         include_cancelled: bool = True,
         authorization: str | None = Header(default=None),
     ) -> JSONResponse:
@@ -1936,6 +1942,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         can_all = permissions.can(user, "trips.view_all")
         if not (can_own or can_all):
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์ดูแผนเดินทาง")
+        if not can_all and (group or "").strip() not in ("", "all"):
+            raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์กรองแผนเดินทางตามกลุ่ม / ตำแหน่ง")
         target_uid = user_id if can_all else int(user["id"])
         data = await sales_suite.list_trip_plans(
             date_from=(date_from or "").strip()[:10] or None,
@@ -1944,6 +1952,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             include_cancelled=include_cancelled,
             enrich_attendance=True,
         )
+        if can_all:
+            try:
+                data = await sales_suite.filter_trip_plans_by_group(data, group)
+            except sales_suite.SalesSuiteError as e:
+                raise _admin_error(e.status_code, e.message) from None
         return JSONResponse({"ok": True, **data}, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/trips")
@@ -2001,6 +2014,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         date_from: str | None = None,
         date_to: str | None = None,
         user_id: int | None = None,
+        group: str | None = None,
     ) -> Response:
         user = await _logistics_session_user(request)
         await permissions.ensure_loaded()
@@ -2013,6 +2027,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             include_cancelled=True,
             enrich_attendance=True,
         )
+        try:
+            data = await sales_suite.filter_trip_plans_by_group(data, group)
+        except sales_suite.SalesSuiteError as e:
+            raise _admin_error(e.status_code, e.message) from None
         headers, rows = sales_suite.trip_plans_export_rows(data["plans"])
         stamp = sales_suite.now_bkk().strftime("%Y%m%d")
         if (format or "").lower() == "xlsx":

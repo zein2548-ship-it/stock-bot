@@ -430,9 +430,61 @@ async def list_trip_plans(
     }
 
 
+def trip_user_group(user: dict[str, Any]) -> dict[str, str]:
+    """Current effective group of a trip owner: custom group, otherwise the built-in role."""
+    role = user.get("role") or ""
+    if role != "admin":
+        gid = permissions.user_group_id(user.get("id"))
+        if gid:
+            g = permissions.user_group(int(user["id"]))
+            if g:
+                return {"key": f"group:{gid}", "name": g["name"], "type": "custom"}
+    return {"key": f"role:{role}", "name": permissions.role_label(role), "type": "role"}
+
+
+def trip_groups(users: list[dict[str, Any]] | None = None) -> list[dict[str, str]]:
+    """Built-in role groups followed by custom groups. Only names and keys, no permission details."""
+    out = [{"key": f"role:{r}", "name": permissions.role_label(r), "type": "role"} for r in permissions.ROLES]
+    for g in permissions.groups_public():
+        out.append({"key": f"group:{g['id']}", "name": g["name"], "type": "custom"})
+    return out
+
+
+async def filter_trip_plans_by_group(data: dict[str, Any], group: str | None = None) -> dict[str, Any]:
+    """Annotate already-authorized trip data with current groups and optionally filter it."""
+    await permissions.ensure_loaded()
+    selected = (group or "").strip()
+    if selected == "all":
+        selected = ""
+    if selected and selected not in {g["key"] for g in trip_groups()}:
+        raise SalesSuiteError("ไม่พบกลุ่ม / ตำแหน่งที่เลือก กรุณาเลือกใหม่")
+    users = await db.fetch_all("SELECT id, role FROM users")
+    by_user = {int(u["id"]): trip_user_group(dict(u)) for u in users}
+    unknown = {"key": "", "name": "ไม่ระบุ", "type": ""}
+
+    plans = []
+    for p in data["plans"]:
+        g = by_user.get(int(p.get("user_id") or 0), unknown)
+        if selected and g["key"] != selected:
+            continue
+        p["group_key"] = g["key"]
+        p["group_name"] = g["name"]
+        plans.append(p)
+    unplanned = [
+        u for u in data.get("unplanned_visits") or []
+        if not selected or by_user.get(int(u.get("user_id") or 0), unknown)["key"] == selected
+    ]
+    summary = {"total": 0, "visited": 0, "not_visited": 0, "pending": 0, "upcoming": 0, "cancelled": 0}
+    for p in plans:
+        summary["total"] += 1
+        st = p.get("actual_status") or ""
+        summary[st] = summary.get(st, 0) + 1
+    return {**data, "plans": plans, "unplanned_visits": unplanned, "summary": summary}
+
+
 def trip_plans_export_rows(plans: list[dict[str, Any]]) -> tuple[list[str], list[list[Any]]]:
     headers = [
-        "รหัสแผน", "วันที่", "เวลา", "พนักงานขาย", "ลูกค้า / ร้านค้า",
+        "รหัสแผน", "วันที่", "เวลา", "พนักงานขาย", "กลุ่ม / ตำแหน่ง", "ลูกค้า / ร้านค้า",
         "จังหวัด / พื้นที่", "วัตถุประสงค์", "หมายเหตุ", "สถานะแผน",
         "ผลเข้าพบจริง", "เวลาเช็คอินจริง", "พิกัดเช็คอิน",
     ]
@@ -444,6 +496,7 @@ def trip_plans_export_rows(plans: list[dict[str, Any]]) -> tuple[list[str], list
             p.get("plan_date") or "",
             p.get("plan_time") or "-",
             p.get("full_name") or p.get("username") or "",
+            p.get("group_name") or "",
             p.get("customer_name") or "",
             p.get("province_area") or "",
             p.get("objective") or "",
