@@ -1945,7 +1945,7 @@ async def search_files(user: dict[str, Any], query: str, *, base_url: str = "") 
                 if q and q not in hay:
                     continue
                 tok = qobj.get("share_token")
-                url = f"{base}/q/{tok}" if (base and tok) else f"{base}/admin/quotes" if base else "/admin/quotes"
+                url = f"{base}/q/{tok}" if (base and tok) else f"{base}/admin/quote" if base else "/admin/quote"
                 results.append({
                     "kind": "ใบเสนอราคา",
                     "title": f"{qobj.get('quote_no')} - {cust_name}",
