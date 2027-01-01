@@ -1810,13 +1810,13 @@ async def get_weekly_report(user: dict[str, Any]) -> dict[str, Any]:
     try:
         rows = await db.fetch_all(
             """
-            SELECT COALESCE(SUM(ABS(sm.qty_delta) * COALESCE(p.sale_price, 0)), 0) AS total,
+            SELECT COALESCE(SUM(ABS(sm.qty_change) * COALESCE(p.sale_price, 0)), 0) AS total,
                    COUNT(*) AS cnt
             FROM stock_movements sm
             JOIN products p ON p.id = sm.product_id
-            WHERE sm.qty_delta < 0
+            WHERE sm.movement_type = 'OUT'
               AND sm.created_at >= %s::date
-              AND (%s OR sm.user_id = %s)
+              AND (%s OR sm.created_by = %s)
             """,
             (start_iso, user.get("role") == "admin", int(user["id"])),
         )
@@ -1873,19 +1873,19 @@ async def get_promo_suggestions(user: dict[str, Any], *, base_url: str = "", lim
     rows = await db.fetch_all(
         """
         SELECT p.id, p.sku, p.name, c.name AS category, p.sale_price, p.unit,
-               COALESCE(SUM(s.qty), 0) AS total_stock,
+               COALESCE(SUM(s.on_hand_qty), 0) AS total_stock,
                COALESCE((
-                   SELECT SUM(ABS(sm.qty_delta))
+                   SELECT SUM(ABS(sm.qty_change))
                    FROM stock_movements sm
-                   WHERE sm.product_id = p.id AND sm.qty_delta < 0
+                   WHERE sm.product_id = p.id AND sm.movement_type = 'OUT'
                      AND sm.created_at >= NOW() - INTERVAL '30 days'
                ), 0) AS sold_30d
         FROM products p
         LEFT JOIN categories c ON c.id = p.category_id
-        LEFT JOIN stock_balances s ON s.product_id = p.id
+        LEFT JOIN inventory s ON s.product_id = p.id
         WHERE p.is_active = TRUE
         GROUP BY p.id, c.name
-        HAVING COALESCE(SUM(s.qty), 0) > 0
+        HAVING COALESCE(SUM(s.on_hand_qty), 0) > 0
         ORDER BY sold_30d ASC, total_stock DESC
         LIMIT %s
         """,
