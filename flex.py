@@ -2886,6 +2886,7 @@ EXPENSE_CAT_EMOJI = {
     "other": "📦",
 }
 EXPENSE_STATUS_TH = {
+    "draft": "ฉบับร่าง",
     "pending": "รออนุมัติ",
     "approved": "อนุมัติแล้ว",
     "reimbursed": "จ่ายคืนแล้ว",
@@ -2893,6 +2894,7 @@ EXPENSE_STATUS_TH = {
     "cancelled": "ยกเลิก",
 }
 EXPENSE_STATUS_COLOR = {
+    "draft": "#6B7280",
     "pending": "#D97706",
     "approved": "#0284C7",
     "reimbursed": BRAND,
@@ -3082,6 +3084,41 @@ def expense_claim_card(claim: dict[str, Any], *, headline: str = "✅ บัน�
         "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
     }
     return _flex(f"{headline} {claim.get('claim_id')}", bubble)
+
+
+def receipt_draft_claim_card(claim: dict[str, Any], *, submit_data: str | None = None,
+                            edit_url: str | None = None) -> dict[str, Any]:
+    """Secretary เก็บบิล result: a draft expense claim to review, edit and submit."""
+    cat = str(claim.get("category") or "other")
+    body: list[dict[str, Any]] = [
+        _txt("🧾 เก็บบิลแล้ว · บันทึกเป็นฉบับร่างเบิกค่าใช้จ่าย", weight="bold", size="md", color=BRAND, wrap=True),
+        _txt(f"{claim.get('claim_id')} · ฉบับร่าง", size="xs", color=EXPENSE_STATUS_COLOR.get("draft", MUTED),
+             weight="bold", margin="xs"),
+        {"type": "separator", "margin": "md"},
+        _kv_row("หมวดหมู่", f"{EXPENSE_CAT_EMOJI.get(cat, '📦')} {EXPENSE_CAT_TH.get(cat, cat)}", bold=True),
+        _kv_row("ร้านค้า", _short_text(claim.get("merchant") or "-", 60)),
+        _kv_row("รายละเอียด", _short_text(claim.get("description") or "-", 80)),
+        _kv_row("วันที่", str(claim.get("expense_date") or "-")),
+        _kv_row("สาขา", str(claim.get("branch_code") or "-")),
+        _kv_row("ยอดรวม", f"{_money(claim.get('total'))} บาท", bold=True, color=BRAND),
+        _txt("ตรวจสอบข้อมูล แก้ไขได้ที่หน้าเบิกค่าใช้จ่าย แล้วกดส่งอนุมัติ", size="xxs", color=MUTED, wrap=True, margin="sm"),
+    ]
+    if float(claim.get("total") or 0) <= 0:
+        body.append(_txt("⚠️ อ่านยอดเงินไม่ได้ กรุณาแก้ไขยอดก่อนส่งอนุมัติ", size="xxs", color="#92400E", wrap=True))
+    footer: list[dict[str, Any]] = []
+    if submit_data:
+        footer.append({"type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                       "action": {"type": "postback", "label": "📤 ส่งอนุมัติ", "data": submit_data,
+                                  "displayText": "ส่งอนุมัติรายการเบิก"}})
+    if edit_url and str(edit_url).startswith("https://"):
+        footer.append({"type": "button", "style": "secondary", "height": "sm",
+                       "action": {"type": "uri", "label": "✏️ ตรวจสอบ/แก้ไข", "uri": str(edit_url)}})
+    footer.append({"type": "button", "style": "link", "height": "sm",
+                   "action": {"type": "message", "label": "🧾 ดูบิลเดือนนี้", "text": "ดูบิล"}})
+    bubble: dict[str, Any] = {"type": "bubble", "size": "mega",
+                              "body": {"type": "box", "layout": "vertical", "contents": body},
+                              "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}}
+    return _flex(f"เก็บบิลแล้ว {claim.get('claim_id')} (ฉบับร่าง)", bubble)
 
 
 def expense_summary_card(
@@ -4206,6 +4243,78 @@ def _promo_price_line(promo: dict[str, Any]) -> str:
     return " · ".join(parts) or "ราคาพิเศษ"
 
 
+def _bundle_money(v: Any) -> str:
+    try:
+        n = float(v or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    return f"{n:,.0f}" if abs(n - round(n)) < 0.005 else f"{n:,.2f}"
+
+
+def _bundle_pct(v: Any) -> str:
+    try:
+        n = float(v or 0)
+    except (TypeError, ValueError):
+        n = 0.0
+    return f"{int(round(n))}" if abs(n - round(n)) < 0.05 else f"{n:.1f}"
+
+
+def _bundle_hero(promo: dict[str, Any]) -> dict[str, Any] | None:
+    cover = str(promo.get("cover_image") or "").strip()
+    if str(promo.get("image_url") or "").strip() and cover.lower().startswith("https://"):
+        return {"type": "image", "url": cover, "size": "full", "aspectRatio": "16:10", "aspectMode": "cover"}
+    imgs = [str(u).strip() for u in (promo.get("collage_images") or []) if str(u).strip().lower().startswith("https://")][:4]
+    if len(imgs) >= 2:
+        def cell(u: str) -> dict[str, Any]:
+            return {"type": "image", "url": u, "size": "full", "aspectRatio": "1:1", "aspectMode": "cover", "flex": 1}
+        rows = [imgs[:2]] if len(imgs) < 4 else [imgs[:2], imgs[2:4]]
+        if len(imgs) == 3:
+            rows = [imgs[:2], imgs[2:]]
+        return {
+            "type": "box", "layout": "vertical", "spacing": "xs",
+            "contents": [{"type": "box", "layout": "horizontal", "spacing": "xs",
+                          "contents": [cell(u) for u in row]} for row in rows],
+        }
+    if cover.lower().startswith("https://"):
+        return {"type": "image", "url": cover, "size": "full", "aspectRatio": "16:10", "aspectMode": "cover"}
+    if imgs:
+        return {"type": "image", "url": imgs[0], "size": "full", "aspectRatio": "16:10", "aspectMode": "cover"}
+    return None
+
+
+def _bundle_body_lines(promo: dict[str, Any]) -> list[dict[str, Any]]:
+    b = promo.get("bundle") or {}
+    lines: list[dict[str, Any]] = [
+        _txt("📦 ชุดสินค้า", size="xxs", weight="bold", color="#7C3AED"),
+        _txt(str(promo.get("title") or "โปรชุดสินค้า")[:60], size="md", weight="bold", color="#111827", margin="xs", wrap=True),
+        _txt(f"ราคาชุด {_bundle_money(b.get('bundle_price'))} บ.", size="md", weight="bold", color="#DC2626", margin="xs"),
+        _txt(
+            f"ราคาปกติรวม {_bundle_money(b.get('normal_total'))} บ. · ประหยัด {_bundle_money(b.get('saving'))} บ. ({_bundle_pct(b.get('saving_pct'))}%)",
+            size="xs", color="#059669", margin="xs", wrap=True,
+        ),
+        _txt(f"จัดได้ {int(b.get('available_sets') or 0):,} ชุด", size="xs", weight="bold", color="#1D4ED8", margin="xs"),
+    ]
+    if b.get("margin") is not None:
+        lines.append(_txt(
+            f"กำไรชุด {_bundle_money(b.get('margin'))} บ. ({_bundle_pct(b.get('margin_pct'))}%)",
+            size="xxs", color="#6B7280", margin="xs",
+        ))
+    lines.append(_txt(f"📅 {promo.get('start_date')} ถึง {promo.get('end_date')}", size="xs", color=MUTED, margin="xs"))
+    lines.append({"type": "separator", "margin": "sm"})
+    items = b.get("items") or []
+    for it in items[:5]:
+        lines.append(_txt(
+            f"• {str(it.get('name') or it.get('sku'))[:36]} x{int(it.get('qty') or 1)} "
+            f"({_bundle_money(it.get('line_total'))} บ.)",
+            size="xs", color="#374151", margin="xs", wrap=True,
+        ))
+    if len(items) > 5:
+        lines.append(_txt(f"+ อีก {len(items) - 5} รายการ", size="xxs", color=MUTED, margin="xs"))
+    if promo.get("conditions"):
+        lines.append(_txt(f"เงื่อนไข: {str(promo['conditions'])[:110]}", size="xxs", color=MUTED, margin="sm", wrap=True))
+    return lines
+
+
 def promotions_carousel_card(
     promos: list[dict[str, Any]],
     *,
@@ -4231,6 +4340,22 @@ def promotions_carousel_card(
 
     bubbles: list[dict[str, Any]] = []
     for pr in promos[:6]:
+        if pr.get("is_bundle"):
+            bb: dict[str, Any] = {
+                "type": "bubble",
+                "size": "kilo",
+                "body": {"type": "box", "layout": "vertical", "contents": _bundle_body_lines(pr)},
+            }
+            hero = _bundle_hero(pr)
+            if hero:
+                bb["hero"] = hero
+            if promos_url and promos_url.lower().startswith("https://"):
+                bb["footer"] = {
+                    "type": "box", "layout": "vertical",
+                    "contents": [_att_uri_btn("ดูรายละเอียดโปรโมชั่น", promos_url, style="primary", color="#DC2626")],
+                }
+            bubbles.append(bb)
+            continue
         body: list[dict[str, Any]] = [
             _txt(str(pr.get("state_label") or "🔥 โปรโมชั่น"), size="xxs", weight="bold",
                  color="#DC2626" if pr.get("is_ending_soon") else "#059669"),
@@ -4347,6 +4472,14 @@ def daily_sales_push_card(
         body.append(_txt(f"🔥 สินค้าโปรโมชั่นวันนี้ ({len(promotions)} รายการ)", size="xs", weight="bold", color="#DC2626", margin="sm"))
         for pr in promotions[:4]:
             tag = " [ใกล้หมดเขต!]" if pr.get("is_ending_soon") else (" [ใหม่!]" if pr.get("is_new") else "")
+            if pr.get("is_bundle"):
+                b = pr.get("bundle") or {}
+                body.append(_txt(
+                    f"• 📦 {str(pr.get('title') or '')[:36]}{tag} — ราคาชุด {_bundle_money(b.get('bundle_price'))} บ. "
+                    f"(ประหยัด {_bundle_money(b.get('saving'))} บ.) · จัดได้ {int(b.get('available_sets') or 0):,} ชุด",
+                    size="xs", color="#374151", margin="xs", wrap=True,
+                ))
+                continue
             body.append(_txt(
                 f"• {str(pr.get('title') or '')[:40]}{tag} — {_promo_price_line(pr)} (ถึง {pr.get('end_date')})",
                 size="xs", color="#374151", margin="xs", wrap=True,

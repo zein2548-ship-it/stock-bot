@@ -7403,9 +7403,10 @@ EXPENSE_CATEGORY_TH = {
     "supplies": "ค่าอุปกรณ์/สำนักงาน",
     "other": "ค่าใช้จ่ายอื่น ๆ",
 }
-EXPENSE_STATUSES = ("pending", "approved", "reimbursed", "rejected", "cancelled")
+EXPENSE_STATUSES = ("draft", "pending", "approved", "reimbursed", "rejected", "cancelled")
 EXPENSE_ACTIVE_STATUSES = ("pending", "approved", "reimbursed")
 EXPENSE_STATUS_TH = {
+    "draft": "ฉบับร่าง",
     "pending": "รออนุมัติ",
     "approved": "อนุมัติแล้ว",
     "reimbursed": "จ่ายคืนแล้ว",
@@ -7548,7 +7549,11 @@ async def create_expense_claim(data: dict[str, Any], actor: dict[str, Any],
             raise ExpenseClaimError("ไม่สามารถบันทึกรายการเบิกแทนผู้อื่นได้", 403)
         owner = target_user
 
-    total = _exp_decimal(data.get("total"), field="ยอดรวม", required=True, positive=True)
+    # A draft from a receipt photo may have an unreadable amount; the owner fixes it before submitting.
+    as_draft = bool(data.get("as_draft"))
+    total = _exp_decimal(data.get("total"), field="ยอดรวม", required=not as_draft, positive=not as_draft)
+    if total is None:
+        total = 0.0
     subtotal = _exp_decimal(data.get("subtotal"), field="ยอดก่อน VAT", required=False, positive=False)
     vat = _exp_decimal(data.get("vat"), field="VAT", required=False, positive=False)
     expense_date = _exp_date(data.get("expense_date"))
@@ -7560,6 +7565,8 @@ async def create_expense_claim(data: dict[str, Any], actor: dict[str, Any],
     note = _exp_txt(data.get("note"), 400)
     scan_id = _exp_txt(data.get("scan_id"), 64)
     image_url = _exp_txt(data.get("image_url"), 600)
+    branch_code = _exp_txt(data.get("branch_code"), 24)
+    legacy_receipt_id = _exp_txt(data.get("legacy_receipt_id"), 40)
     now = _bkk_now_iso()
 
     async with _get_pool().connection() as conn, conn.transaction():
@@ -7594,7 +7601,7 @@ async def create_expense_claim(data: dict[str, Any], actor: dict[str, Any],
             "total": total,
             "payment_ref": payment_ref,
             "note": note,
-            "status": "pending",
+            "status": "draft" if as_draft else "pending",
             "created_at": now,
             "updated_at": now,
             "reviewed_by_id": None,
@@ -7604,8 +7611,41 @@ async def create_expense_claim(data: dict[str, Any], actor: dict[str, Any],
             "reimbursed_at": None,
             "reimbursement_ref": None,
         }
+        if branch_code:
+            state["branch_code"] = branch_code.upper()
+        if legacy_receipt_id:
+            state["legacy_receipt_id"] = legacy_receipt_id
+        if data.get("source"):
+            state["source"] = _exp_txt(data.get("source"), 40)
         await _expense_append(conn, state, actor, line_user_id)
         return state
+
+
+async def submit_expense_claim(claim_id: str, actor: dict[str, Any],
+                               *, line_user_id: str | None = None) -> dict[str, Any]:
+    """Move a draft claim to pending (submitted for approval). Owner or admin only."""
+    if not actor or not actor.get("is_active", True):
+        raise ExpenseClaimError("บัญชีของคุณไม่มีสิทธิ์ใช้งาน", 403)
+    cid = str(claim_id or "").strip()
+    async with _get_pool().connection() as conn, conn.transaction():
+        await _expense_lock(conn, cid)
+        cur = (await _expense_latest(conn)).get(cid)
+        if not cur:
+            raise ExpenseClaimError(f"ไม่พบรายการเบิก {cid}", 404)
+        if actor.get("role") != "admin" and int(cur.get("user_id") or 0) != int(actor["id"]):
+            raise ExpenseClaimError("คุณไม่มีสิทธิ์ส่งรายการเบิกของผู้อื่น", 403)
+        if cur.get("status") == "pending":
+            return cur
+        if cur.get("status") != "draft":
+            raise ExpenseClaimError("ส่งอนุมัติได้เฉพาะรายการฉบับร่างเท่านั้น", 400)
+        if float(cur.get("total") or 0) <= 0:
+            raise ExpenseClaimError("กรุณาระบุยอดรวมก่อนส่งอนุมัติ", 400)
+        new = dict(cur)
+        new["status"] = "pending"
+        new["submitted_at"] = _bkk_now_iso()
+        new["updated_at"] = new["submitted_at"]
+        await _expense_append(conn, new, actor, line_user_id)
+        return new
 
 
 async def update_expense_claim(claim_id: str, changes: dict[str, Any], actor: dict[str, Any],
@@ -7624,8 +7664,8 @@ async def update_expense_claim(claim_id: str, changes: dict[str, Any], actor: di
         if not is_admin:
             if not is_owner:
                 raise ExpenseClaimError("คุณไม่มีสิทธิ์แก้ไขรายการเบิกของผู้อื่น", 403)
-            if cur.get("status") != "pending":
-                raise ExpenseClaimError("แก้ไขได้เฉพาะรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
+            if cur.get("status") not in ("pending", "draft"):
+                raise ExpenseClaimError("แก้ไขได้เฉพาะรายการฉบับร่างหรือรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
         elif cur.get("status") == "cancelled":
             raise ExpenseClaimError("ไม่สามารถแก้ไขรายการที่ยกเลิกแล้วได้", 400)
 
@@ -7672,8 +7712,8 @@ async def cancel_expense_claim(claim_id: str, actor: dict[str, Any],
             raise ExpenseClaimError("คุณไม่มีสิทธิ์ยกเลิกรายการเบิกของผู้อื่น", 403)
         if cur.get("status") == "cancelled":
             return cur, False
-        if not is_admin and cur.get("status") != "pending":
-            raise ExpenseClaimError("ยกเลิกได้เฉพาะรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
+        if not is_admin and cur.get("status") not in ("pending", "draft"):
+            raise ExpenseClaimError("ยกเลิกได้เฉพาะรายการฉบับร่างหรือรายการที่สถานะ รออนุมัติ เท่านั้น", 400)
         if is_admin and cur.get("status") == "reimbursed":
             raise ExpenseClaimError("รายการที่จ่ายคืนแล้วไม่สามารถยกเลิกได้", 400)
         new = dict(cur)
@@ -7818,6 +7858,8 @@ def summarize_expenses(
         year=year, month=month, category=category, status=status,
         min_date=min_date, search=search,
     )
+    if status != "draft":
+        selected = [c for c in selected if c.get("status") != "draft"]
 
     total_active = Decimal("0")
     pending_total = Decimal("0")

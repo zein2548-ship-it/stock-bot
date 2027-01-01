@@ -31,6 +31,9 @@
     .badge.new { background:#dcfce7; color:#166534; }
     .badge.end { background:#f1f5f9; color:#64748b; }
     .prod-row { display:flex; align-items:center; gap:8px; padding:6px; border:1px solid #f1f5f9; border-radius:8px; background:#fafafa; }
+    .promo-collage { display:grid; grid-template-columns:repeat(2, minmax(0,1fr)); gap:2px; background:#f1f5f9; }
+    .promo-collage img { width:100%; height:80px; object-fit:cover; }
+    .bundle-qty { width:64px; margin-left:auto; }
     .prod-thumb { width:40px; height:40px; border-radius:6px; object-fit:cover; background:#e2e8f0; flex-shrink:0; }
     .banner { padding:10px 12px; border-radius:10px; font-size:13px; margin-bottom:12px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
     .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
@@ -81,6 +84,11 @@
         <button id="promoDlgClose" type="button" class="btn small">✕</button>
       </div>
       <input type="hidden" id="pId" />
+      <label>ประเภทโปรโมชั่น</label>
+      <select id="pType">
+        <option value="standard">โปรโมชั่นสินค้า (ราคาโปรต่อสินค้า)</option>
+        <option value="bundle">ชุดสินค้า (bundle) — ราคาเดียวทั้งชุด</option>
+      </select>
       <label>ชื่อโปรโมชั่น *</label>
       <input id="pTitle" required maxlength="160" placeholder="เช่น โปรแรงส่งท้ายเดือน กระเบื้องแกรนิตโต้" />
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px">
@@ -94,6 +102,7 @@
       <label>เลือกสินค้าที่ร่วมรายการ *</label>
       <input id="pSearch" type="search" placeholder="พิมพ์ค้นหา SKU หรือชื่อสินค้า..." />
       <div id="pickerList" class="picker-list"></div>
+      <div id="bundlePreview" class="hint" hidden style="font-size:13px;color:#047857;margin-top:6px"></div>
       <label>เงื่อนไข / หมายเหตุ</label>
       <textarea id="pCond" rows="2" maxlength="500" placeholder="เช่น สั่งขั้นต่ำ 10 กล่อง / จนกว่าของจะหมด"></textarea>
       <label>ลิงก์รูปโปรโมชั่นเพิ่มเติม (ไม่บังคับ — ถ้าเว้นว่างจะใช้รูปสินค้า)</label>
@@ -125,7 +134,7 @@
   (function () {
     var LIFF_ID = "__LIFF_ID__";
     var liffToken = null;
-    var state = { canManage: false, promos: [], products: [], selectedIds: {}, promoRecipients: 0, usage: null };
+    var state = { canManage: false, promos: [], products: [], selectedIds: {}, bundleQty: {}, promoRecipients: 0, usage: null };
     var pushTargetId = null;
     function $(id) { return document.getElementById(id); }
     function showBanner(msg, ok) {
@@ -154,6 +163,15 @@
           var img = document.createElement("img");
           img.className = "promo-hero"; img.src = pr.cover_image; img.alt = pr.title;
           card.appendChild(img);
+        } else if (pr.is_bundle && (pr.collage_images || []).length) {
+          var collage = document.createElement("div");
+          collage.className = "promo-collage";
+          pr.collage_images.slice(0, 4).forEach(function (u) {
+            var ci = document.createElement("img");
+            ci.src = u; ci.alt = pr.title;
+            collage.appendChild(ci);
+          });
+          card.appendChild(collage);
         }
         var body = document.createElement("div");
         body.className = "promo-body";
@@ -170,17 +188,60 @@
         var price = document.createElement("div");
         price.style.cssText = "font-weight:800;color:#dc2626;font-size:15px";
         var parts = [];
-        if (pr.promo_price !== null && pr.promo_price !== undefined) parts.push("ราคาโปร " + Number(pr.promo_price).toLocaleString() + " บาท");
-        if (pr.discount_pct !== null && pr.discount_pct !== undefined) parts.push("ลด " + pr.discount_pct + "%");
-        price.textContent = parts.join(" · ");
-        body.appendChild(price);
+        if (pr.is_bundle && pr.bundle) {
+          var b = pr.bundle;
+          parts.push("ราคาชุด " + Number(b.bundle_price || 0).toLocaleString() + " บาท");
+          price.textContent = parts.join(" · ");
+          body.appendChild(price);
+          var cmp = document.createElement("div");
+          cmp.style.cssText = "font-size:13px;color:#047857";
+          cmp.textContent = "ราคาปกติรวม " + Number(b.normal_total || 0).toLocaleString() + " บาท · ประหยัด " +
+            Number(b.saving || 0).toLocaleString() + " บาท (" + Number(b.saving_pct || 0).toLocaleString() + "%)";
+          body.appendChild(cmp);
+          var sets = document.createElement("div");
+          sets.style.cssText = "font-size:13px;font-weight:700;color:#1d4ed8";
+          sets.textContent = "จัดได้ " + Number(b.available_sets || 0).toLocaleString() + " ชุด";
+          body.appendChild(sets);
+          if (b.margin !== null && b.margin !== undefined) {
+            var mg = document.createElement("div");
+            mg.style.cssText = "font-size:12px;color:#64748b";
+            mg.textContent = "กำไรชุด " + Number(b.margin).toLocaleString() + " บาท (" + Number(b.margin_pct || 0).toLocaleString() + "%)";
+            body.appendChild(mg);
+          }
+        } else {
+          if (pr.promo_price !== null && pr.promo_price !== undefined) parts.push("ราคาโปร " + Number(pr.promo_price).toLocaleString() + " บาท");
+          if (pr.discount_pct !== null && pr.discount_pct !== undefined) parts.push("ลด " + pr.discount_pct + "%");
+          price.textContent = parts.join(" · ");
+          body.appendChild(price);
+        }
 
         var dt = document.createElement("div");
         dt.style.cssText = "font-size:12px;color:#64748b";
         dt.textContent = "📅 " + pr.start_date + " ถึง " + pr.end_date;
         body.appendChild(dt);
 
-        (pr.products || []).forEach(function (p) {
+        if (pr.is_bundle && pr.bundle) {
+          (pr.bundle.items || []).forEach(function (p) {
+            var row = document.createElement("div");
+            row.className = "prod-row";
+            if (p.image_url) {
+              var th = document.createElement("img");
+              th.className = "prod-thumb"; th.src = p.image_url; th.alt = p.name || "";
+              row.appendChild(th);
+            }
+            var info = document.createElement("div");
+            info.style.cssText = "font-size:12px;flex:1";
+            var nm = document.createElement("b");
+            nm.textContent = (p.name || p.sku || "") + " x" + Number(p.qty || 1);
+            var sub = document.createElement("div");
+            sub.style.color = "#64748b";
+            sub.textContent = (p.sku || "") + " · " + Number(p.sale_price || 0).toLocaleString() + " x " + Number(p.qty || 1) +
+              " = " + Number(p.line_total || 0).toLocaleString() + " บ. · คงเหลือ " + Number(p.available_qty || 0).toLocaleString() + " " + (p.unit || "");
+            info.appendChild(nm); info.appendChild(sub);
+            row.appendChild(info);
+            body.appendChild(row);
+          });
+        } else (pr.products || []).forEach(function (p) {
           var row = document.createElement("div");
           row.className = "prod-row";
           if (p.thumbnail_url) {
@@ -210,6 +271,19 @@
           eb.type = "button"; eb.className = "btn small"; eb.textContent = "✏️ แก้ไข";
           eb.addEventListener("click", function () { openPromoModal(pr); });
           acts.appendChild(eb);
+          if (pr.status === "draft") {
+            var pubB = document.createElement("button");
+            pubB.type = "button"; pubB.className = "btn small primary"; pubB.textContent = "🚀 เผยแพร่";
+            pubB.addEventListener("click", async function () {
+              if (!confirm('เผยแพร่โปรโมชั่น "' + pr.title + '" ให้พนักงานเห็น?')) return;
+              try {
+                await api("/api/promotions/" + encodeURIComponent(pr.promo_id), { method: "PUT", body: JSON.stringify({ status: "active" }) });
+                showBanner("✅ เผยแพร่โปรโมชั่นเรียบร้อยแล้ว", true);
+                await loadAll();
+              } catch (err) { showBanner(err.message, false); }
+            });
+            acts.appendChild(pubB);
+          }
           if (pr.status === "active") {
             var endB = document.createElement("button");
             endB.type = "button"; endB.className = "btn small"; endB.textContent = "⏹ จบโปร";
@@ -254,6 +328,7 @@
         cb.type = "checkbox"; cb.style.width = "auto"; cb.checked = !!state.selectedIds[p.id];
         cb.addEventListener("change", function () {
           if (cb.checked) state.selectedIds[p.id] = true; else delete state.selectedIds[p.id];
+          updateBundlePreview();
         });
         row.appendChild(cb);
         if (p.thumbnail_url) {
@@ -264,6 +339,18 @@
         var sp = document.createElement("span");
         sp.textContent = p.sku + " · " + p.name + " (" + Number(p.sale_price || 0).toLocaleString() + " บ.)";
         row.appendChild(sp);
+        if ($("pType").value === "bundle") {
+          var q = document.createElement("input");
+          q.type = "number"; q.min = "1"; q.step = "1"; q.className = "bundle-qty";
+          q.value = state.bundleQty[p.id] || 1;
+          q.setAttribute("aria-label", "จำนวน " + p.sku + " ในชุด");
+          q.addEventListener("click", function (ev) { ev.preventDefault(); });
+          q.addEventListener("input", function () {
+            state.bundleQty[p.id] = Math.max(1, parseInt(q.value, 10) || 1);
+            updateBundlePreview();
+          });
+          row.appendChild(q);
+        }
         box.appendChild(row);
       });
     }
@@ -275,6 +362,9 @@
       }
       state.selectedIds = {};
       var today = new Date().toISOString().slice(0, 10);
+      state.bundleQty = {};
+      $("pType").value = pr && pr.is_bundle ? "bundle" : "standard";
+      if (pr && pr.is_bundle && pr.bundle) (pr.bundle.items || []).forEach(function (it) { state.bundleQty[it.product_id] = it.qty || 1; });
       $("pId").value = pr ? pr.promo_id : "";
       $("promoDlgTitle").textContent = pr ? "✏️ แก้ไขโปรโมชั่น" : "🔥 สร้างโปรโมชั่นใหม่";
       $("pTitle").value = pr ? pr.title : "";
@@ -292,6 +382,26 @@
     }
 
     $("pSearch").addEventListener("input", renderPicker);
+    $("pType").addEventListener("change", function () { renderPicker(); updateBundlePreview(); });
+    function updateBundlePreview() {
+      var box = $("bundlePreview");
+      if (!box) return;
+      if ($("pType").value !== "bundle") { box.hidden = true; return; }
+      box.hidden = false;
+      var total = 0;
+      Object.keys(state.selectedIds).map(Number).forEach(function (id) {
+        var p = state.products.find(function (x) { return Number(x.id) === id; });
+        if (p) total += Number(p.sale_price || 0) * (state.bundleQty[id] || 1);
+      });
+      var bp = $("pPrice").value !== "" ? Number($("pPrice").value) : null;
+      var txt = "ราคาปกติรวม " + total.toLocaleString() + " บาท";
+      if (bp !== null) {
+        var save = total - bp;
+        txt += " · ราคาชุด " + bp.toLocaleString() + " บาท · ประหยัด " + save.toLocaleString() + " บาท (" + (total > 0 ? (save / total * 100).toFixed(1) : "0") + "%)";
+      }
+      box.textContent = txt;
+    }
+    $("pPrice").addEventListener("input", updateBundlePreview);
     $("addPromoBtn").addEventListener("click", function () { openPromoModal(null); });
     $("promoDlgClose").addEventListener("click", function () { $("promoDialog").close(); });
     $("promoDlgCancel").addEventListener("click", function () { $("promoDialog").close(); });
@@ -315,9 +425,13 @@
       e.preventDefault();
       var pids = Object.keys(state.selectedIds).map(Number);
       if (!pids.length) { showBanner("กรุณาเลือกสินค้าอย่างน้อย 1 รายการ", false); return; }
+      var isBundle = $("pType").value === "bundle";
+      if (isBundle && $("pPrice").value === "") { showBanner("กรุณาระบุราคาชุด", false); return; }
       var payload = {
         title: $("pTitle").value.trim(),
         product_ids: pids,
+        promo_type: isBundle ? "bundle" : "standard",
+        items: isBundle ? pids.map(function (id) { return { product_id: id, qty: state.bundleQty[id] || 1 }; }) : undefined,
         promo_price: $("pPrice").value !== "" ? Number($("pPrice").value) : null,
         discount_pct: $("pDiscount").value !== "" ? Number($("pDiscount").value) : null,
         start_date: $("pStart").value,

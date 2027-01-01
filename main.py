@@ -5124,14 +5124,11 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
             try:
                 data, _ct = await line.get_message_content(str(message.get("id") or ""), max_bytes=s.max_upload_bytes)
                 rec = await secretary.process_receipt_image(data, user, line_user_id, s)
-                return [flex.text_message(
-                    f"🧾 เก็บบิลเรียบร้อยแล้ว! ({rec['receipt_id']})\n"
-                    f"🏪 ร้าน: {rec['vendor']}\n"
-                    f"📂 หมวดหมู่: {rec['category']}\n"
-                    f"💰 ยอดเงิน: ฿{rec['amount']:,.2f}\n"
-                    f"📅 เดือน: {rec['month']}\n"
-                    f"ดูสรุปรวมพิมพ์: ดูบิล"
-                )]
+                claim = rec["claim"]
+                web_path = "/admin/expenses" if user.get("role") == "admin" else "/my/expenses"
+                edit_url = _web_url(s, web_path)
+                submit_data = expense_postback(s.action_signing_secret, "exs", user["id"], claim["claim_id"])
+                return [flex.receipt_draft_claim_card(claim, submit_data=submit_data, edit_url=edit_url)]
             except Exception as exc:
                 return [flex.text_message("⚠️ เก็บบิลไม่สำเร็จ: " + str(exc))]
     if line_user_id:
@@ -12422,7 +12419,7 @@ async def quote_line_messages(text: str, user: dict[str, Any], line_user_id: str
 
 
 # ================================================================== UO-26: Per-user personal expense reimbursement
-EXPENSE_ACTS = ("exo", "exf", "exc", "exx", "exd")
+EXPENSE_ACTS = ("exo", "exf", "exc", "exx", "exd", "exs")
 EXPENSE_TTL_SECONDS = 900
 EXPENSE_ADMIN_FORBIDDEN = "หน้านี้สำหรับผู้ดูแลระบบ (admin) เท่านั้น"
 EXPENSE_USER_FORBIDDEN = "บัญชีนี้ไม่มีสิทธิ์ใช้งานระบบเบิกค่าใช้จ่ายส่วนตัว"
@@ -12638,6 +12635,20 @@ async def handle_expense_postback(pact: str, params: dict[str, list[str]], user:
     if pact == "exx":
         await _log(f"[postback] expense cancel prompt {tid}", user, line_user_id, None, "expense_prompt_cancelled")
         return [flex.text_message("ยกเลิกการส่งเบิกค่าใช้จ่ายแล้ว (ยังไม่มีการบันทึก)")]
+
+    if pact == "exs":
+        try:
+            claim = await db.submit_expense_claim(tid, user, line_user_id=line_user_id)
+        except db.ExpenseClaimError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        await _log(f"[postback] expense submit {tid}", user, line_user_id, None, "expense_submitted")
+        return [flex.expense_claim_card(
+            claim,
+            headline="✅ ส่งอนุมัติรายการเบิกแล้ว",
+            cancel_data=expense_postback(s.action_signing_secret, "exd", user["id"], claim["claim_id"]),
+            start_date=s.expense_start_date,
+            start_date_th=db.format_thai_date(s.expense_start_date),
+        )]
 
     if pact == "exd":
         try:
@@ -13043,6 +13054,26 @@ def _register_uo26(app: FastAPI) -> None:
         changes = body.model_dump(exclude_unset=True)
         try:
             claim = await db.update_expense_claim(claim_id, changes, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/my/expenses/{claim_id}/submit")
+    async def my_expenses_submit(request: Request, claim_id: str) -> JSONResponse:
+        _check_admin_csrf(request)
+        me = await _exp_self_user(request)
+        try:
+            claim = await db.submit_expense_claim(claim_id, me)
+        except db.ExpenseClaimError as exc:
+            raise _admin_error(exc.status, exc.message) from exc
+        return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/expenses/{claim_id}/submit")
+    async def admin_expenses_submit(request: Request, claim_id: str) -> JSONResponse:
+        _check_admin_csrf(request)
+        me = await _exp_admin_user(request)
+        try:
+            claim = await db.submit_expense_claim(claim_id, me)
         except db.ExpenseClaimError as exc:
             raise _admin_error(exc.status, exc.message) from exc
         return JSONResponse({"ok": True, "claim": claim}, headers={"Cache-Control": "no-store"})

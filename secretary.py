@@ -698,13 +698,107 @@ async def get_pending_receipt(user_id: int, line_user_id: str) -> dict[str, Any]
     return d
 
 
+RECEIPT_MIGRATION_EVENT = "sec_receipt_migration"
+
+
+def _receipt_category_key(value: Any) -> str:
+    c = str(value or "").strip()
+    if c.lower() in db.EXPENSE_CATEGORIES:
+        return c.lower()
+    for k, th in db.EXPENSE_CATEGORY_TH.items():
+        if c == th:
+            return k
+    return "other"
+
+
+def _safe_receipt_date(value: Any) -> str:
+    s = str(value or "").strip()[:10]
+    try:
+        return date.fromisoformat(s).isoformat()
+    except ValueError:
+        return _now_bkk().date().isoformat()
+
+
+def _claim_to_receipt(c: dict[str, Any]) -> dict[str, Any]:
+    d = str(c.get("expense_date") or "")[:10]
+    cat = str(c.get("category") or "other")
+    return {
+        "receipt_id": c.get("legacy_receipt_id") or c.get("claim_id"),
+        "claim_id": c.get("claim_id"),
+        "user_id": c.get("user_id"),
+        "username": c.get("username"),
+        "branch_code": c.get("branch_code"),
+        "vendor": c.get("merchant") or "ร้านค้า",
+        "category": db.EXPENSE_CATEGORY_TH.get(cat, cat),
+        "category_key": cat,
+        "amount": _money(c.get("total")),
+        "doc_date": d,
+        "month": d[:7],
+        "summary": c.get("description") or c.get("note") or "",
+        "image_url": c.get("image_url"),
+        "status": c.get("status"),
+        "status_th": db.EXPENSE_STATUS_TH.get(str(c.get("status") or ""), c.get("status")),
+        "created_at": c.get("created_at"),
+    }
+
+
+async def migrate_legacy_receipts() -> int:
+    """One-time, idempotent move of old เก็บบิล records (sec_receipt) into draft expense claims."""
+    done = await db.fetch_one(
+        "SELECT id FROM chatbot_logs WHERE response_type = %s ORDER BY id DESC LIMIT 1", (RECEIPT_MIGRATION_EVENT,)
+    )
+    if done:
+        return 0
+    rows = await db._rows_of_type(RECEIPT_EVENT)
+    migrated = {str(c.get("legacy_receipt_id")) for c in (await db._expense_latest()).values() if c.get("legacy_receipt_id")}
+    count = 0
+    users: dict[int, dict[str, Any] | None] = {}
+    for r in rows:
+        if not isinstance(r, dict) or not r.get("receipt_id"):
+            continue
+        rid = str(r["receipt_id"])
+        if rid in migrated:
+            continue
+        try:
+            uid = int(r.get("user_id"))
+        except (TypeError, ValueError):
+            continue
+        if uid not in users:
+            users[uid] = await db.get_user_by_id(uid)
+        owner = users[uid] or {"id": uid, "username": r.get("username") or "", "role": "staff", "is_active": True}
+        actor = dict(owner)
+        actor["is_active"] = True
+        try:
+            await db.create_expense_claim({
+                "as_draft": True,
+                "total": _money(r.get("amount")),
+                "expense_date": _safe_receipt_date(r.get("doc_date")),
+                "category": _receipt_category_key(r.get("category")),
+                "merchant": r.get("vendor"),
+                "description": r.get("summary"),
+                "image_url": r.get("image_url"),
+                "branch_code": r.get("branch_code"),
+                "legacy_receipt_id": rid,
+                "source": "legacy_receipt",
+                "note": f"ย้ายจากเก็บบิลเดิม {rid}",
+            }, actor)
+            migrated.add(rid)
+            count += 1
+        except Exception:
+            log.warning("legacy receipt %s migration failed", rid, exc_info=True)
+            return count
+    await db.log_chat(json.dumps({"done": True, "migrated": count, "at": _now_iso()}, ensure_ascii=False),
+                      None, None, None, RECEIPT_MIGRATION_EVENT)
+    return count
+
+
 async def process_receipt_image(
     data: bytes,
     user: dict[str, Any],
     line_user_id: str | None,
     settings: Any,
 ) -> dict[str, Any]:
-    """OCR a receipt photo via existing Gemini OCR, auto-categorize, upload image, store by month/category."""
+    """OCR a receipt photo and save it as a DRAFT expense claim for this user (branch = user's default)."""
     await branches.ensure_loaded()
     detected = storage.detect_image_type(data)
     if not detected:
@@ -727,47 +821,76 @@ async def process_receipt_image(
     except Exception:
         log.warning("receipt OCR failed, recording minimal receipt", exc_info=True)
 
-    category = ocr.classify_expense_category(extracted) if extracted else "อื่นๆ"
+    category = _receipt_category_key(ocr.classify_expense_category(extracted) if extracted else "other")
     summary = ocr.summarize_expense_items(extracted) if extracted else ""
-    vendor = _clean_text(extracted.get("vendor_name") or extracted.get("counterparty") or "ร้านค้า", 140)
-    total = _money(extracted.get("grand_total") or extracted.get("total_amount") or extracted.get("amount") or 0)
-    doc_date = str(extracted.get("doc_date") or "").strip() or _now_bkk().date().isoformat()
-    month_key = doc_date[:7] if len(doc_date) >= 7 else _now_bkk().strftime("%Y-%m")
+    vendor = _clean_text(
+        extracted.get("party_name") or extracted.get("vendor_name") or extracted.get("merchant")
+        or extracted.get("counterparty") or "ร้านค้า", 140)
+    total = _money(extracted.get("total") or extracted.get("grand_total") or extracted.get("total_amount")
+                   or extracted.get("amount") or 0)
+    doc_date = _safe_receipt_date(extracted.get("doc_date"))
     bcode = branches.default_branch_for_user(user) or branches.DEFAULT_BRANCH_CODE
 
-    rec = {
-        "receipt_id": rec_id,
-        "user_id": int(user["id"]),
-        "username": user.get("username"),
-        "branch_code": bcode,
-        "vendor": vendor,
+    try:
+        await migrate_legacy_receipts()
+    except Exception:
+        log.warning("legacy receipt migration skipped", exc_info=True)
+    claim = await db.create_expense_claim({
+        "as_draft": True,
+        "total": total,
+        "expense_date": doc_date,
         "category": category,
-        "amount": total,
-        "doc_date": doc_date,
-        "month": month_key,
-        "summary": _clean_text(summary, 240),
+        "merchant": vendor,
+        "description": _clean_text(summary, 240),
+        "ref_no": extracted.get("ref_no"),
+        "subtotal": extracted.get("subtotal") if _money(extracted.get("subtotal")) > 0 else None,
+        "vat": extracted.get("vat") if _money(extracted.get("vat")) > 0 else None,
         "image_url": image_url,
-        "created_at": _now_iso(),
-    }
-    await db.log_chat(json.dumps(rec, ensure_ascii=False), int(user["id"]), line_user_id, None, RECEIPT_EVENT)
+        "branch_code": bcode,
+        "source": "secretary_receipt",
+    }, user, line_user_id=line_user_id)
     if line_user_id:
         await clear_pending_receipt(int(user["id"]), line_user_id)
+    rec = _claim_to_receipt(claim)
+    rec["receipt_id"] = rec_id
+    rec["claim"] = claim
     return rec
 
 
 async def list_receipts(user: dict[str, Any], *, month: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
-    rows = await db._rows_of_type(RECEIPT_EVENT)
+    """Receipts = expense claims (own claims; admin sees everyone), plus legacy records not yet migrated."""
+    try:
+        await migrate_legacy_receipts()
+    except Exception:
+        log.warning("legacy receipt migration skipped", exc_info=True)
     is_admin = user.get("role") == "admin"
     uid = int(user["id"])
+    claims = list((await db._expense_latest()).values())
     out: list[dict[str, Any]] = []
-    for d in rows:
-        if not isinstance(d, dict) or not d.get("receipt_id"):
+    migrated: set[str] = set()
+    for c in claims:
+        if c.get("legacy_receipt_id"):
+            migrated.add(str(c["legacy_receipt_id"]))
+        if c.get("status") == "cancelled":
+            continue
+        if not is_admin and int(c.get("user_id") or 0) != uid:
+            continue
+        rec = _claim_to_receipt(c)
+        if month and rec["month"] != month:
+            continue
+        out.append(rec)
+    for d in await db._rows_of_type(RECEIPT_EVENT):
+        if not isinstance(d, dict) or not d.get("receipt_id") or str(d["receipt_id"]) in migrated:
             continue
         if not is_admin and int(d.get("user_id") or 0) != uid:
             continue
         if month and str(d.get("month") or "") != month:
             continue
-        out.append(d)
+        legacy = dict(d)
+        legacy["status"] = "legacy"
+        legacy["status_th"] = "บิลเดิม"
+        legacy["category"] = db.EXPENSE_CATEGORY_TH.get(_receipt_category_key(d.get("category")), d.get("category"))
+        out.append(legacy)
     out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
     return out[:limit]
 
@@ -778,7 +901,7 @@ async def get_receipts_summary(user: dict[str, Any], *, month: str | None = None
     by_cat: dict[str, dict[str, Any]] = {}
     total = 0.0
     for r in recs:
-        cat = str(r.get("category") or "อื่นๆ")
+        cat = str(r.get("category") or "ค่าใช้จ่ายอื่น ๆ")
         amt = _money(r.get("amount"))
         total += amt
         b = by_cat.setdefault(cat, {"category": cat, "count": 0, "total": 0.0})
@@ -2107,7 +2230,7 @@ def build_secretary_shortcuts(user: dict[str, Any], *, base_url: str = "") -> li
         items.append({"icon": "✍️", "label": "เซ็นเอกสาร", "sub": "แนบสัญญา/ส่งเซ็น", "text": "เซ็นเอกสาร"})
 
     if is_admin or permissions.can(user, "ocr.manage") or permissions.can(user, "expenses.use"):
-        items.append({"icon": "🧾", "label": "เก็บบิล", "sub": "ส่งรูปบิล แยกหมวด", "text": "เก็บบิล"})
+        items.append({"icon": "🧾", "label": "เก็บบิล/เบิกค่าใช้จ่าย", "sub": "ส่งรูปบิล สร้างฉบับร่างเบิก", "text": "เก็บบิล"})
 
     if is_admin or permissions.can(user, "expenses.use"):
         items.append({"icon": "💰", "label": "ค่าใช้จ่าย", "sub": "ดูบิลเดือนนี้", "text": "ดูบิล"})
@@ -2319,13 +2442,13 @@ async def try_handle_line_text(
         ]
 
     # 4. เก็บบิล / ดูบิล
-    if raw in ("เก็บบิล", "เก็บบิลค่าใช้จ่าย", "ส่งบิล"):
+    if raw in ("เก็บบิล", "เก็บบิลค่าใช้จ่าย", "ส่งบิล", "เก็บบิล/เบิกค่าใช้จ่าย"):
         deny = await _require_sec()
         if deny:
             return deny
         if line_user_id:
             await set_pending_receipt(int(user["id"]), line_user_id)
-        return [flex.text_message("🧾 ส่งรูปบิล/ใบเสร็จเข้ามาได้เลยครับ บอทจะอ่านยอดด้วย AI แยกหมวดหมู่ และจัดเก็บตามเดือนให้ทันที (ดูสรุปพิมพ์: ดูบิล)")]
+        return [flex.text_message("🧾 ส่งรูปบิล/ใบเสร็จเข้ามาได้เลยครับ บอทจะอ่านยอดด้วย AI แยกหมวดหมู่ และบันทึกเป็นรายการเบิกค่าใช้จ่ายฉบับร่างให้ตรวจสอบก่อนกดส่งอนุมัติ (ดูสรุปพิมพ์: ดูบิล)")]
 
     if raw == "ดูบิล" or raw.startswith("ดูบิล "):
         deny = await _require_sec()
@@ -2337,9 +2460,35 @@ async def try_handle_line_text(
         lines = [f"รวมทั้งหมด: {s_data['count']} บิล · ฿{_fmt_money(s_data['total'])}"]
         for c in s_data["by_category"]:
             lines.append(f"• {c['category']}: {c['count']} บิล (฿{_fmt_money(c['total'])})")
+        drafts = [r for r in s_data["recent"] if r.get("status") == "draft"]
+        if s_data["recent"]:
+            lines.append("")
+            lines.append("รายการล่าสุด (จากรายการเบิกค่าใช้จ่าย):")
+            for r in s_data["recent"][:6]:
+                cid = f" {r['claim_id']}" if r.get("claim_id") else ""
+                lines.append(f"• {r.get('doc_date')} {r.get('vendor')} ฿{_fmt_money(r.get('amount'))} · {r.get('status_th') or ''}{cid}")
         if not s_data["by_category"]:
             lines.append("ยังไม่มีบิลที่เก็บไว้ในเดือนนี้ พิมพ์ 'เก็บบิล' แล้วส่งรูปได้เลย")
-        return [flex.secretary_info_card(f"🧾 สรุปบิลเดือน {s_data['month']}", "แยกตามหมวดหมู่อัตโนมัติ", lines, msg_buttons=[("📸 เก็บบิลเพิ่ม", "เก็บบิล")])]
+        btns = [("📸 เก็บบิลเพิ่ม", "เก็บบิล")]
+        for r in drafts[:2]:
+            btns.append((f"📤 ส่งอนุมัติ {str(r['claim_id'])[-4:]}", f"ส่งอนุมัติเบิก {r['claim_id']}"))
+        return [flex.secretary_info_card(f"🧾 สรุปบิลเดือน {s_data['month']}", "แยกตามหมวดหมู่อัตโนมัติ", lines, msg_buttons=btns)]
+
+    if raw.startswith("ส่งอนุมัติเบิก"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        cid = raw[len("ส่งอนุมัติเบิก"):].strip().upper()
+        if not cid:
+            return [flex.text_message("ระบุรหัสรายการเบิกด้วยครับ เช่น ส่งอนุมัติเบิก EX-...")]
+        try:
+            claim = await db.submit_expense_claim(cid, user, line_user_id=line_user_id)
+        except db.ExpenseClaimError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+        return [flex.text_message(
+            f"✅ ส่งรายการเบิก {claim['claim_id']} เพื่ออนุมัติแล้ว\n"
+            f"🏪 {claim.get('merchant') or '-'} · ฿{_money(claim.get('total')):,.2f} · {db.EXPENSE_STATUS_TH.get(claim.get('status'), claim.get('status'))}"
+        )]
 
     # 5. ตั้งเตือน / รายการเตือน / ลบเตือน
     if raw in ("รายการเตือน", "ดูเตือน", "เตือนของฉัน"):
@@ -2483,8 +2632,59 @@ async def try_handle_line_text(
             lines.append(f"• {it['name']} ({it['sku']}) — คงเหลือ {it['stock']:g} {it['unit']} · ขาย 30 วัน: {it['sold_30d']:g} · แนะนำโปร ฿{_fmt_money(it['suggested_promo'])}")
         if not lines:
             lines = ["ยังไม่มีสินค้าคงเหลือที่เข้าเกณฑ์แนะนำจัดโปรครับ"]
+        pairs = await get_bundle_pair_suggestions(user, settings)
+        can_manage = user.get("role") == "admin" or permissions.can(user, "promo.manage")
+        lines.append("")
+        lines.append("🧩 คู่แนะนำจัดชุด")
+        msg_btns: list[tuple[str, str]] = []
+        if not pairs:
+            lines.append("ยังไม่พบคู่สินค้าที่แนะนำจัดชุดครับ")
+        for i, pr in enumerate(pairs, 1):
+            a, b = pr["items"]
+            sets = f" · จัดได้ {pr['available_sets']:,} ชุด" if pr.get("available_sets") is not None else ""
+            lines.append(
+                f"{i}) {a['name']} ({a['sku']}) + {b['name']} ({b['sku']})\n"
+                f"   {pr['reason']}\n"
+                f"   ปกติรวม ฿{_fmt_money(pr['normal_total'])} → ราคาชุดแนะนำ ฿{_fmt_money(pr['bundle_price'])} "
+                f"(ประหยัด ฿{_fmt_money(pr['saving'])} / {pr['saving_pct']:g}%){sets}"
+            )
+            if can_manage:
+                msg_btns.append((f"📦 สร้างโปรชุด {i}", pr["command"]))
+        if pairs and can_manage:
+            lines.append("กดปุ่มด้านล่าง หรือพิมพ์ เช่น " + pairs[0]["command"])
+        elif pairs:
+            lines.append("สร้างโปรชุดได้ที่หน้าจัดการโปรโมชั่น (ต้องมีสิทธิ์จัดการโปรโมชั่น)")
         uri_btns = [("🔥 เปิดหน้าจัดการโปรโมชั่น", p["promo_admin_url"])] if p["promo_admin_url"].startswith("https://") else []
-        return [flex.secretary_info_card("🔥 แนะนำสินค้าควรจัดโปร", "เรียงจากสินค้าค้างสต็อกนาน/ยอดออกน้อยสุด 30 วัน", lines, uri_buttons=uri_btns)]
+        return [flex.secretary_info_card("🔥 แนะนำสินค้าควรจัดโปร", "สินค้าค้างสต็อก + คู่แนะนำจัดชุด", lines,
+                                         uri_buttons=uri_btns, msg_buttons=msg_btns or None)]
+
+    if raw.startswith("สร้างโปรชุด"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        try:
+            res = await create_bundle_promo_from_command(user, raw)
+        except SecretaryError as exc:
+            if exc.status_code == 403 and base.startswith("https://"):
+                return [flex.secretary_info_card("⛔ สร้างโปรชุดไม่ได้", exc.message, ["สร้างโปรชุดได้ที่หน้าจัดการโปรโมชั่น"],
+                                                 uri_buttons=[("🔥 เปิดหน้าจัดการโปรโมชั่น", f"{base}/admin/promotions")])]
+            return [flex.text_message(exc.message)]
+        except Exception as exc:
+            msg = getattr(exc, "message", None) or "สร้างโปรชุดไม่สำเร็จ"
+            return [flex.text_message("⚠️ " + str(msg))]
+        rec = res["promotion"]
+        names = " + ".join(f"{r['name']} ({r['sku']})" for r in res["items"])
+        pct = round(res["saving"] / res["normal_total"] * 100, 1) if res["normal_total"] > 0 else 0
+        lines = [
+            f"รหัสโปร: {rec['promo_id']}",
+            f"สินค้า: {names}",
+            f"ราคาปกติรวม ฿{_fmt_money(res['normal_total'])}",
+            f"ราคาชุด ฿{_fmt_money(res['bundle_price'])} (ประหยัด ฿{_fmt_money(res['saving'])} / {pct:g}%)",
+            f"ระยะเวลา: {rec['start_date']} ถึง {rec['end_date']}",
+        ]
+        uri_btns = [("🔥 เปิดหน้าจัดการโปรโมชั่น", f"{base}/admin/promotions")] if base.startswith("https://") else []
+        lines.append("สถานะ: ฉบับร่าง — ยังไม่แสดงให้พนักงานเห็น จนกว่าจะเผยแพร่ที่หน้าโปรโมชั่น")
+        return [flex.secretary_info_card("📦 สร้างโปรชุดฉบับร่างแล้ว", "ตรวจสอบ แก้ไข และเผยแพร่ได้ที่หน้าโปรโมชั่น", lines, uri_buttons=uri_btns)]
 
     # 11. หาไฟล์
     if raw == "หาไฟล์":
@@ -2599,3 +2799,257 @@ async def handle_line_contract_upload(
         flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
         flex.text_message(f"✅ อัปโหลดเอกสาร {doc['doc_id']} เรียบร้อยแล้ว!\n🔗 ลิงก์ให้ลูกค้าเซ็น:\n{cust_url}"),
     ]
+
+
+# ==================================================================
+# UO-63: bundle pair suggestions (คู่แนะนำจัดชุด) and bundle draft creation
+# ==================================================================
+_PAIR_COMPLEMENTS: list[tuple[tuple[str, ...], tuple[str, ...], str]] = [
+    (("สุขภัณฑ์", "ชักโครก", "โถสุขภัณฑ์", "toilet"), ("ฉีดชำระ", "สายฉีด", "ฝักบัว", "อ่างล้างหน้า", "อ่างล้าง", "ก๊อก"), "สุขภัณฑ์กับอุปกรณ์ห้องน้ำที่ใช้คู่กัน"),
+    (("กระเบื้อง", "tile"), ("กาวยาแนว", "ยาแนว", "กาวซีเมนต์", "ปูนซีเมนต์ขาว"), "กระเบื้องกับวัสดุติดตั้ง"),
+    (("อ่างอาบน้ำ", "bathtub"), ("ก๊อก", "ฝักบัว", "สะดืออ่าง"), "อ่างอาบน้ำกับก๊อก/ฝักบัว"),
+]
+
+
+def nice_bundle_price(total: float, discount: float = 0.08) -> float:
+    """Discount the normal total (default 8%, within 5-10%) and round down to a nice number."""
+    import math
+
+    if total <= 0:
+        return 0.0
+    raw = total * (1.0 - discount)
+    step = 10 if raw >= 1000 else (5 if raw >= 100 else 1)
+    nice = math.floor(raw / step) * step
+    # Keep the discount within 5-10% when rounding allows it.
+    if nice <= 0 or (total - nice) / total > 0.10:
+        nice = math.ceil(total * 0.90 / step) * step
+    if (total - nice) / total < 0.05:
+        lower = math.floor(total * 0.95 / step) * step
+        if lower > 0 and (total - lower) / total <= 0.10:
+            nice = lower
+    return float(nice)
+
+
+async def _visible_stock_by_product(user: dict[str, Any]) -> dict[int, int] | None:
+    """Available stock per product in the user's visible warehouses. None means all warehouses."""
+    await permissions.ensure_loaded()
+    ids: list[int] | None = None
+    if user.get("role") != "admin":
+        vis = permissions.visible_warehouse_codes(user)
+        if vis is not None:
+            rows = await db.list_warehouses(include_quarantine=True)
+            ids = [int(w["id"]) for w in rows if str(w["code"]).upper() in vis]
+        elif user.get("role") == "sales":
+            ids = [int(w["id"]) for w in await db.list_user_assigned_warehouses(int(user["id"]))]
+    sql = (
+        "SELECT i.product_id, COALESCE(SUM(i.available_qty), 0) AS avail "
+        "FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id "
+        "WHERE w.is_active AND upper(w.code) <> 'WH-RTN'"
+    )
+    params: tuple[Any, ...] = ()
+    if ids is not None:
+        if not ids:
+            return {}
+        sql += " AND i.warehouse_id = ANY(%s)"
+        params = (ids,)
+    rows = await db.fetch_all(sql + " GROUP BY i.product_id", params)
+    return {int(r["product_id"]): max(0, int(r["avail"] or 0)) for r in rows}
+
+
+async def get_bundle_pair_suggestions(
+    user: dict[str, Any], settings: Any = None, *, limit: int = 4
+) -> list[dict[str, Any]]:
+    from itertools import combinations
+
+    stock = await _visible_stock_by_product(user)
+    rows = await db.fetch_all(
+        """
+        SELECT p.id, p.sku, p.name, p.sale_price, p.unit, c.name AS category
+        FROM products p LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.is_active = TRUE
+        """
+    )
+    prods = {int(r["id"]): r for r in rows}
+    scores: dict[tuple[int, int], dict[str, Any]] = {}
+
+    def add_basket(pids: set[int], weight: float, source: str) -> None:
+        pids = {p for p in pids if p in prods}
+        if len(pids) < 2 or len(pids) > 30:
+            return
+        for a, b in combinations(sorted(pids), 2):
+            s = scores.setdefault((a, b), {"count": 0.0, "sources": set()})
+            s["count"] += weight
+            s["sources"].add(source)
+
+    # 1) OUT movements sharing a reference number.
+    try:
+        mv = await db.fetch_all(
+            """
+            SELECT ref_no, array_agg(DISTINCT product_id) AS pids
+            FROM stock_movements
+            WHERE movement_type = 'OUT' AND COALESCE(ref_no, '') <> ''
+              AND created_at >= NOW() - INTERVAL '180 days'
+            GROUP BY ref_no
+            """
+        )
+        for r in mv:
+            add_basket({int(x) for x in (r["pids"] or [])}, 2.0, "เอกสารเดียวกัน")
+    except Exception:
+        log.debug("pair ref_no query skipped", exc_info=True)
+
+    # 2) Same day, same user OUT movements.
+    try:
+        mv = await db.fetch_all(
+            """
+            SELECT created_by, (created_at AT TIME ZONE 'Asia/Bangkok')::date AS d,
+                   array_agg(DISTINCT product_id) AS pids
+            FROM stock_movements
+            WHERE movement_type = 'OUT' AND created_at >= NOW() - INTERVAL '180 days'
+            GROUP BY created_by, (created_at AT TIME ZONE 'Asia/Bangkok')::date
+            """
+        )
+        for r in mv:
+            add_basket({int(x) for x in (r["pids"] or [])}, 1.0, "ขายวันเดียวกัน")
+    except Exception:
+        log.debug("pair same-day query skipped", exc_info=True)
+
+    # 3) Quotation line items.
+    try:
+        for q in (await quotes.latest_quotes()).values():
+            if q.get("deleted") or q.get("status") in ("cancelled", "rejected"):
+                continue
+            pids = set()
+            for it in q.get("items") or []:
+                try:
+                    if it.get("product_id"):
+                        pids.add(int(it["product_id"]))
+                except (TypeError, ValueError):
+                    continue
+            add_basket(pids, 2.0, "ใบเสนอราคาเดียวกัน")
+    except Exception:
+        log.debug("pair quote scan skipped", exc_info=True)
+
+    def in_stock(pid: int) -> bool:
+        return stock is None or stock.get(pid, 0) > 0
+
+    ranked = sorted(
+        ((k, v) for k, v in scores.items() if in_stock(k[0]) and in_stock(k[1])),
+        key=lambda kv: (-kv[1]["count"], kv[0]),
+    )
+    pairs: list[dict[str, Any]] = []
+    used: set[tuple[int, int]] = set()
+    for (a, b), v in ranked[:limit]:
+        used.add((a, b))
+        pairs.append({"a": a, "b": b, "reason": "มักถูกซื้อด้วยกัน (" + ", ".join(sorted(v["sources"])) + ")",
+                      "count": v["count"], "kind": "cooccurrence"})
+
+    # 4) Category-complement fallback.
+    if len(pairs) < limit:
+        def text_of(p: dict[str, Any]) -> str:
+            return f"{p.get('name') or ''} {p.get('category') or ''}".lower()
+
+        for left, right, why in _PAIR_COMPLEMENTS:
+            ls = [pid for pid, p in prods.items() if any(k in text_of(p) for k in left)
+                  and not any(k in text_of(p) for k in right) and in_stock(pid)]
+            rs = [pid for pid, p in prods.items() if any(k in text_of(p) for k in right) and in_stock(pid)]
+            ls.sort(key=lambda pid: -(stock.get(pid, 0) if stock else 0))
+            rs.sort(key=lambda pid: -(stock.get(pid, 0) if stock else 0))
+            for a in ls[:2]:
+                for b in rs[:1]:
+                    key = (min(a, b), max(a, b))
+                    if a == b or key in used:
+                        continue
+                    used.add(key)
+                    pairs.append({"a": key[0], "b": key[1], "reason": why, "count": 0, "kind": "complement"})
+                    if len(pairs) >= limit:
+                        break
+                if len(pairs) >= limit:
+                    break
+            if len(pairs) >= limit:
+                break
+
+    out: list[dict[str, Any]] = []
+    for pr in pairs[:limit]:
+        items = []
+        total = 0.0
+        sets: int | None = None
+        for pid in (pr["a"], pr["b"]):
+            p = prods[pid]
+            price = _money(p.get("sale_price"))
+            total += price
+            avail = stock.get(pid, 0) if stock is not None else None
+            if avail is not None:
+                sets = avail if sets is None else min(sets, avail)
+            items.append({"product_id": pid, "sku": p.get("sku"), "name": p.get("name"),
+                          "sale_price": price, "unit": p.get("unit") or "ชิ้น", "available_qty": avail})
+        total = round(total, 2)
+        bundle_price = nice_bundle_price(total)
+        out.append({
+            "items": items,
+            "normal_total": total,
+            "bundle_price": bundle_price,
+            "saving": round(total - bundle_price, 2),
+            "saving_pct": round((total - bundle_price) / total * 100, 1) if total > 0 else 0,
+            "available_sets": sets,
+            "reason": pr["reason"],
+            "kind": pr["kind"],
+            "command": f"สร้างโปรชุด {items[0]['sku']}+{items[1]['sku']} {bundle_price:g}",
+        })
+
+    # Optional Gemini re-ranking/explanations; deterministic result is kept on any failure.
+    if out and settings is not None and len(out) > 1:
+        try:
+            listing = "\n".join(
+                f"{i}. {x['items'][0]['name']} + {x['items'][1]['name']} ({x['reason']})" for i, x in enumerate(out, 1)
+            )
+            ans = await call_gemini_text(
+                "จัดลำดับคู่สินค้าที่เหมาะจัดเป็นชุดโปรโมชั่น จากน่าสนใจมากไปน้อย "
+                "ตอบเป็นตัวเลขลำดับคั่นด้วยจุลภาคเท่านั้น เช่น 2,1,3\n" + listing,
+                settings, timeout=6.0,
+            )
+            order = [int(n) for n in re.findall(r"\d+", str(ans or ""))]
+            if sorted(set(order)) == list(range(1, len(out) + 1)) and len(order) == len(out):
+                out = [out[i - 1] for i in order]
+        except Exception:
+            log.debug("gemini pair ranking skipped", exc_info=True)
+    return out
+
+
+async def create_bundle_promo_from_command(user: dict[str, Any], text: str) -> dict[str, Any]:
+    from app import sales_suite
+
+    await permissions.ensure_loaded()
+    if not (user.get("role") == "admin" or permissions.can(user, "promo.manage")):
+        raise SecretaryError("⛔ บัญชีนี้ไม่มีสิทธิ์สร้างโปรโมชั่น (ต้องมีสิทธิ์จัดการโปรโมชั่น)", 403)
+    body = text[len("สร้างโปรชุด"):].strip()
+    m = re.match(r"^(\S+(?:\s*\+\s*\S+)+)(?:\s+([\d,]+(?:\.\d+)?))?$", body)
+    if not m:
+        raise SecretaryError("รูปแบบไม่ถูกต้องครับ เช่น สร้างโปรชุด SKU-101+SKU-201 25")
+    skus = [s.strip().upper() for s in m.group(1).split("+") if s.strip()]
+    rows = await db.fetch_all(
+        "SELECT id, sku, name, sale_price FROM products WHERE upper(sku) = ANY(%s) AND is_active = TRUE", (skus,)
+    )
+    by_sku = {str(r["sku"]).upper(): r for r in rows}
+    missing = [s for s in skus if s not in by_sku]
+    if missing:
+        raise SecretaryError("ไม่พบสินค้า: " + ", ".join(missing), 404)
+    chosen = [by_sku[s] for s in dict.fromkeys(skus)]
+    if len(chosen) < 2:
+        raise SecretaryError("โปรชุดต้องมีสินค้าอย่างน้อย 2 รายการครับ")
+    total = round(sum(_money(r.get("sale_price")) for r in chosen), 2)
+    price = float(m.group(2).replace(",", "")) if m.group(2) else nice_bundle_price(total)
+    if price <= 0:
+        raise SecretaryError("ราคาชุดต้องมากกว่า 0")
+    today = _now_bkk().date()
+    rec = await sales_suite.create_promotion(user, {
+        "title": "ชุด " + " + ".join(str(r["name"]) for r in chosen)[:140],
+        "promo_type": "bundle",
+        "items": [{"product_id": int(r["id"]), "qty": 1} for r in chosen],
+        "bundle_price": price,
+        "start_date": today.isoformat(),
+        "end_date": (today + timedelta(days=30)).isoformat(),
+        "conditions": "สร้างจากคำแนะนำจัดโปรสินค้า",
+        "status": "draft",
+    })
+    return {"promotion": rec, "normal_total": total, "bundle_price": price,
+            "saving": round(total - price, 2), "items": chosen}

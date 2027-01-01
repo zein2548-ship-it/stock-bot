@@ -532,10 +532,63 @@ async def _load_all_promotions() -> dict[str, dict[str, Any]]:
     return latest
 
 
+def _parse_bundle_items(raw: Any) -> list[dict[str, int]]:
+    if not isinstance(raw, list) or not raw:
+        raise SalesSuiteError("กรุณาเลือกสินค้าในชุดอย่างน้อย 1 รายการ")
+    items: list[dict[str, int]] = []
+    seen: set[int] = set()
+    for it in raw[:20]:
+        if isinstance(it, dict):
+            pid_raw, qty_raw = it.get("product_id"), it.get("qty", 1)
+        else:
+            pid_raw, qty_raw = it, 1
+        try:
+            pid = int(pid_raw)
+        except (TypeError, ValueError):
+            raise SalesSuiteError("รายการสินค้าในชุดไม่ถูกต้อง") from None
+        if pid <= 0:
+            raise SalesSuiteError("รายการสินค้าในชุดไม่ถูกต้อง")
+        if qty_raw in (None, ""):
+            qty_raw = 1
+        try:
+            qty_f = float(qty_raw)
+        except (TypeError, ValueError):
+            raise SalesSuiteError("จำนวนสินค้าในชุดไม่ถูกต้อง") from None
+        if qty_f != int(qty_f) or not (1 <= qty_f <= 9999):
+            raise SalesSuiteError("จำนวนสินค้าในชุดต้องเป็นจำนวนเต็ม 1–9,999")
+        if pid in seen:
+            for old in items:
+                if old["product_id"] == pid:
+                    old["qty"] += int(qty_f)
+            continue
+        seen.add(pid)
+        items.append({"product_id": pid, "qty": int(qty_f)})
+    return items
+
+
 def _parse_promo_fields(fields: dict[str, Any]) -> dict[str, Any]:
     title = _clean(fields.get("title"), 160)
     if not title:
         raise SalesSuiteError("กรุณาระบุชื่อโปรโมชั่น")
+    promo_type = str(fields.get("promo_type") or "standard").strip().lower()
+    if promo_type in ("bundle", "ชุด", "ชุดสินค้า"):
+        promo_type = "bundle"
+    elif promo_type in ("", "standard", "product", "products"):
+        promo_type = "standard"
+    else:
+        raise SalesSuiteError("ประเภทโปรโมชั่นไม่ถูกต้อง")
+    bundle_items: list[dict[str, int]] = []
+    if promo_type == "bundle":
+        raw_items = fields.get("items")
+        if raw_items is None and isinstance(fields.get("product_ids"), list):
+            raw_items = [{"product_id": x, "qty": 1} for x in fields["product_ids"]]
+        bundle_items = _parse_bundle_items(raw_items)
+        fields = dict(fields)
+        fields["product_ids"] = [it["product_id"] for it in bundle_items]
+        if fields.get("bundle_price") not in (None, ""):
+            fields["promo_price"] = fields.get("bundle_price")
+        if fields.get("promo_price") in (None, ""):
+            raise SalesSuiteError("กรุณาระบุราคาชุด")
     raw_pids = fields.get("product_ids")
     if not isinstance(raw_pids, list) or not raw_pids:
         raise SalesSuiteError("กรุณาเลือกสินค้าอย่างน้อย 1 รายการ")
@@ -581,7 +634,7 @@ def _parse_promo_fields(fields: dict[str, Any]) -> dict[str, Any]:
     if image_url and not (image_url.startswith("https://") or image_url.startswith("http://") or image_url.startswith("/")):
         raise SalesSuiteError("ลิงก์รูปภาพต้องขึ้นต้นด้วย https:// หรือ /")
 
-    return {
+    out = {
         "title": title,
         "product_ids": product_ids,
         "promo_price": promo_price,
@@ -591,6 +644,14 @@ def _parse_promo_fields(fields: dict[str, Any]) -> dict[str, Any]:
         "conditions": conditions,
         "image_url": image_url,
     }
+    if promo_type == "bundle":
+        out["promo_type"] = "bundle"
+        out["items"] = bundle_items
+        out["bundle_price"] = promo_price
+    else:
+        out["promo_type"] = "standard"
+        out["items"] = []
+    return out
 
 
 async def create_promotion(actor: dict[str, Any], fields: dict[str, Any]) -> dict[str, Any]:
@@ -600,7 +661,7 @@ async def create_promotion(actor: dict[str, Any], fields: dict[str, Any]) -> dic
     rec = {
         "promo_id": pid,
         **clean,
-        "status": "active",
+        "status": "draft" if str(fields.get("status") or "").strip().lower() == "draft" else "active",
         "created_by": str(actor.get("username") or ""),
         "created_at": now.isoformat(),
         "updated_at": now.isoformat(),
@@ -619,9 +680,22 @@ async def update_promotion(promo_id: str, actor: dict[str, Any], fields: dict[st
     cur = promos.get(pid)
     if not cur:
         raise SalesSuiteError("ไม่พบโปรโมชั่นนี้", 404)
+    fields = dict(fields)
+    # Status-only updates (e.g. publishing a draft) keep every stored field.
+    for k in ("title", "product_ids", "promo_price", "discount_pct", "start_date", "end_date",
+              "conditions", "image_url", "bundle_price"):
+        if k not in fields and k in cur:
+            fields[k] = cur[k]
+    if fields.get("promo_type") == "bundle" or (not fields.get("promo_type") and cur.get("promo_type") == "bundle"):
+        if fields.get("promo_price") in (None, "") and fields.get("bundle_price") not in (None, ""):
+            fields["promo_price"] = fields["bundle_price"]
+    if not fields.get("promo_type"):
+        fields["promo_type"] = cur.get("promo_type") or "standard"
+        if fields["promo_type"] == "bundle" and fields.get("items") is None and not fields.get("product_ids"):
+            fields["items"] = cur.get("items")
     clean = _parse_promo_fields(fields)
     status = str(fields.get("status") or cur.get("status") or "active")
-    if status not in ("active", "ended"):
+    if status not in ("active", "ended", "draft"):
         status = cur.get("status") or "active"
     now = now_bkk()
     updated = {
@@ -727,6 +801,48 @@ async def _enrich_promo_products(
     return out
 
 
+async def _bundle_stock(
+    product_ids: list[int],
+    allowed_warehouse_ids: set[int] | None,
+) -> dict[int, int]:
+    """Available quantity per product within active, non-quarantine, visible warehouses."""
+    if not product_ids:
+        return {}
+    if allowed_warehouse_ids is not None and not allowed_warehouse_ids:
+        return {pid: 0 for pid in product_ids}
+    sql = (
+        "SELECT i.product_id, COALESCE(SUM(i.available_qty), 0) AS avail "
+        "FROM inventory i JOIN warehouses w ON w.id = i.warehouse_id "
+        "WHERE i.product_id = ANY(%s) AND w.is_active AND upper(w.code) <> 'WH-RTN'"
+    )
+    params: list[Any] = [product_ids]
+    if allowed_warehouse_ids is not None:
+        sql += " AND i.warehouse_id = ANY(%s)"
+        params.append(list(allowed_warehouse_ids))
+    rows = await db.fetch_all(sql + " GROUP BY i.product_id", tuple(params))
+    out = {pid: 0 for pid in product_ids}
+    for r in rows:
+        out[int(r["product_id"])] = max(0, int(r["avail"] or 0))
+    return out
+
+
+def _bundle_items_of(pr: dict[str, Any]) -> list[dict[str, int]]:
+    items = pr.get("items")
+    if isinstance(items, list) and items:
+        out = []
+        for it in items:
+            try:
+                if isinstance(it, dict):
+                    out.append({"product_id": int(it["product_id"]), "qty": max(1, int(it.get("qty") or 1))})
+                else:
+                    out.append({"product_id": int(it), "qty": 1})
+            except (KeyError, TypeError, ValueError):
+                continue
+        if out:
+            return out
+    return [{"product_id": int(pid), "qty": 1} for pid in (pr.get("product_ids") or [])]
+
+
 async def list_promotions(
     *,
     active_only: bool = False,
@@ -744,6 +860,20 @@ async def list_promotions(
     prod_map = await _enrich_promo_products(
         all_pids, allowed_warehouse_ids=allowed_warehouse_ids, can_view_cost=can_view_cost
     )
+    bundle_pids = sorted({
+        it["product_id"]
+        for pr in promos.values() if pr.get("promo_type") == "bundle"
+        for it in _bundle_items_of(pr)
+    })
+    bundle_stock = await _bundle_stock(bundle_pids, allowed_warehouse_ids) if bundle_pids else {}
+    costs: dict[int, float] = {}
+    if can_view_cost and bundle_pids:
+        try:
+            for pid, c in (await db.latest_costs()).items():
+                if c.get("cost_price") is not None:
+                    costs[int(pid)] = float(c["cost_price"])
+        except Exception:
+            costs = {}
 
     out: list[dict[str, Any]] = []
     for pr in promos.values():
@@ -778,7 +908,60 @@ async def list_promotions(
         if not cover_image and products:
             cover_image = products[0].get("thumbnail_url") or products[0].get("image_url") or ""
 
-        if pr.get("status") == "ended":
+        bundle: dict[str, Any] | None = None
+        collage: list[str] = []
+        if pr.get("promo_type") == "bundle":
+            by_id = {int(p["id"]): p for p in products}
+            b_items: list[dict[str, Any]] = []
+            normal_total = 0.0
+            sets: int | None = None
+            cost_total = 0.0
+            cost_known = True
+            for it in _bundle_items_of(pr):
+                pm = by_id.get(it["product_id"])
+                if not pm:
+                    continue
+                qty = it["qty"]
+                line = round(float(pm.get("sale_price") or 0) * qty, 2)
+                normal_total += line
+                avail = bundle_stock.get(it["product_id"], 0)
+                can_make = avail // qty
+                sets = can_make if sets is None else min(sets, can_make)
+                if it["product_id"] in costs:
+                    cost_total += costs[it["product_id"]] * qty
+                else:
+                    cost_known = False
+                img = str(pm.get("thumbnail_url") or pm.get("image_url") or "")
+                if img and img not in collage:
+                    collage.append(img)
+                b_items.append({
+                    "product_id": it["product_id"], "qty": qty, "sku": pm.get("sku"),
+                    "name": pm.get("name"), "unit": pm.get("unit"),
+                    "sale_price": pm.get("sale_price"), "line_total": line,
+                    "available_qty": avail, "image_url": img,
+                })
+            normal_total = round(normal_total, 2)
+            price = pr.get("bundle_price", pr.get("promo_price"))
+            if price is None and pr.get("discount_pct") is not None:
+                price = round(normal_total * (1 - float(pr["discount_pct"]) / 100.0), 2)
+            price = float(price or 0)
+            saving = round(normal_total - price, 2)
+            bundle = {
+                "items": b_items,
+                "normal_total": normal_total,
+                "bundle_price": price,
+                "saving": saving,
+                "saving_pct": round(saving / normal_total * 100.0, 1) if normal_total > 0 else 0.0,
+                "available_sets": int(sets or 0),
+            }
+            if can_view_cost and cost_known and b_items:
+                bundle["cost_total"] = round(cost_total, 2)
+                bundle["margin"] = round(price - cost_total, 2)
+                bundle["margin_pct"] = round((price - cost_total) / price * 100.0, 1) if price > 0 else 0.0
+
+        if pr.get("status") == "draft":
+            state_label = "ฉบับร่าง (ยังไม่เผยแพร่)"
+        elif pr.get("status") == "ended":
             state_label = "จบโปรแล้ว"
         elif today > ed:
             state_label = "หมดเขตแล้ว"
@@ -800,6 +983,10 @@ async def list_promotions(
             "is_new": is_new,
             "days_left": days_left,
             "state_label": state_label,
+            "promo_type": "bundle" if bundle is not None else "standard",
+            "is_bundle": bundle is not None,
+            "bundle": bundle,
+            "collage_images": [] if (pr.get("image_url") or "").strip() else collage[:4],
         })
 
     # Sort: active first, ending_soon & new first, then soonest end_date
@@ -1243,6 +1430,8 @@ async def send_promo_blast(
     promo = next((p for p in promos if p["promo_id"] == pid), None)
     if not promo:
         raise SalesSuiteError("ไม่พบโปรโมชั่นนี้", 404)
+    if promo.get("status") == "draft":
+        raise SalesSuiteError("โปรโมชั่นนี้ยังเป็นฉบับร่าง กรุณาเผยแพร่ก่อนส่งแจ้งเตือน", 400)
 
     await permissions.ensure_loaded()
     all_users = await db.list_active_line_users()
