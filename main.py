@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage
+from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1042,16 +1042,37 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers={"Cache-Control": "no-store"},
         )
 
+    async def _inactive_history_warehouses(user: dict[str, Any]) -> list[dict[str, Any]]:
+        rows = await db.fetch_all(
+            "SELECT id, code, name FROM warehouses WHERE NOT is_active ORDER BY code")
+        if not rows or user.get("role") == "admin":
+            return rows
+        await permissions.ensure_loaded()
+        vis = permissions.visible_warehouse_codes(user)
+        if vis is not None:
+            return [w for w in rows if str(w["code"]).upper() in vis]
+        if user.get("role") != "sales":
+            return rows
+        assigned = await db.fetch_all(
+            "SELECT warehouse_id FROM user_warehouses WHERE user_id=%s", (int(user["id"]),))
+        ids = {int(w["warehouse_id"]) for w in assigned}
+        return [w for w in rows if int(w["id"]) in ids]
+
     @app.get("/api/admin/warehouses")
-    async def admin_warehouses(request: Request, include_quarantine: bool = False) -> JSONResponse:
+    async def admin_warehouses(request: Request, include_quarantine: bool = False,
+                               history: bool = False) -> JSONResponse:
         me = await require_feature(request, "stock.web|admin.users")
         wh_ids, wh_codes = await _sales_warehouse_scope(me)
         want_q = bool(include_quarantine) or (wh_codes is not None and "WH-RTN" in wh_codes)
         rows = await (db.list_warehouses(include_quarantine=True) if want_q else db.list_warehouses())
         if wh_codes is not None:
             rows = [w for w in rows if str(w["code"]).upper() in wh_codes]
+        items = [{"id": w["id"], "code": w["code"], "name": w["name"]} for w in rows]
+        if history:
+            items.extend({"id": w["id"], "code": w["code"], "name": w["name"], "is_active": False}
+                         for w in await _inactive_history_warehouses(me))
         return JSONResponse(
-            {"ok": True, "warehouses": [{"id": w["id"], "code": w["code"], "name": w["name"]} for w in rows]},
+            {"ok": True, "warehouses": items},
             headers={"Cache-Control": "no-store"},
         )
 
@@ -1378,6 +1399,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if movement_type and movement_type.strip() and movement_type.strip().upper() not in db.MOVEMENT_TYPES:
             raise _admin_error(400, "ประเภทความเคลื่อนไหวไม่ถูกต้อง")
         _, wh_codes = await _sales_warehouse_scope(me)
+        if wh_codes is not None:
+            wh_codes = set(wh_codes) | {
+                str(w["code"]).upper() for w in await _inactive_history_warehouses(me)}
         rows = await db.list_stock_movements(search, warehouse_code, movement_type, ref_no, limit)
         if wh_codes is not None:
             rows = [r for r in rows if str(r.get("warehouse_code") or "").upper() in wh_codes]
@@ -1852,7 +1876,79 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_warehouses_manage(request: Request) -> JSONResponse:
         await require_admin(request)
         rows = await db.list_warehouses_admin(include_inactive=True)
-        return JSONResponse({"ok": True, "warehouses": [_warehouse_admin_item(w) for w in rows]},
+        await branches.ensure_loaded(force=True)
+        mapping = stock_breakdown.branch_map()
+        totals = await db.fetch_all(
+            """
+            SELECT warehouse_id, COALESCE(SUM(on_hand_qty),0) AS on_hand,
+                   COALESCE(SUM(reserved_qty),0) AS reserved, COALESCE(SUM(incoming_qty),0) AS incoming
+            FROM inventory GROUP BY warehouse_id
+            """)
+        by_id = {int(t["warehouse_id"]): t for t in totals}
+        items = []
+        for w in rows:
+            item = _warehouse_admin_item(w)
+            br = stock_breakdown.branch_of(str(w["code"]), mapping)
+            t = by_id.get(int(w["id"])) or {}
+            item.update({
+                "branch_code": br["code"], "branch_name": br["name"],
+                "total_on_hand": int(t.get("on_hand") or 0),
+                "total_reserved": int(t.get("reserved") or 0),
+                "total_incoming": int(t.get("incoming") or 0),
+                "protected": str(w["code"]).upper() == db.QUARANTINE_WAREHOUSE_CODE,
+            })
+            items.append(item)
+        return JSONResponse({
+            "ok": True, "warehouses": items,
+            "branches": [{"code": b["code"], "name": b["name"]} for b in branches.list_branches()],
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/warehouses")
+    async def admin_warehouse_create(request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        raw_code = body.get("code")
+        if not isinstance(raw_code, str):
+            raise _admin_error(400, "กรุณากรอกรหัสคลัง")
+        code = raw_code.strip().upper()
+        if not re.fullmatch(r"[A-Z0-9-]{2,20}", code):
+            raise _admin_error(400, "รหัสคลังต้องมี 2–20 ตัว ใช้ได้เฉพาะภาษาอังกฤษ A–Z ตัวเลข และเครื่องหมาย -")
+        if code == db.QUARANTINE_WAREHOUSE_CODE:
+            raise _admin_error(409, "รหัส WH-RTN เป็นรหัสสงวนสำหรับคลังรับคืนสินค้า")
+        raw_name = body.get("name")
+        if not isinstance(raw_name, str):
+            raise _admin_error(400, "กรุณากรอกชื่อคลัง")
+        name = " ".join(raw_name.split())
+        if not name or len(name) > 150 or any(ord(ch) < 32 for ch in name):
+            raise _admin_error(400, "ชื่อคลังต้องไม่ว่าง และยาวไม่เกิน 150 ตัวอักษร")
+        raw_loc = body.get("location")
+        if raw_loc is not None and not isinstance(raw_loc, str):
+            raise _admin_error(400, "ที่ตั้งคลังไม่ถูกต้อง")
+        location = (raw_loc or "").strip()
+        if len(location) > 500:
+            raise _admin_error(400, "ที่ตั้ง/คำอธิบายคลังยาวเกิน 500 ตัวอักษร")
+        raw_branch = body.get("branch_code")
+        if raw_branch is not None and not isinstance(raw_branch, str):
+            raise _admin_error(400, "สาขาที่เลือกไม่ถูกต้อง")
+        branch = (raw_branch or "").strip().upper() or None
+        try:
+            wh = await warehouse_admin.create(code, name, location or None, branch, int(me["id"]))
+        except warehouse_admin.WarehouseError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "warehouse": _warehouse_admin_item(wh), "message": "เพิ่มคลังเรียบร้อย"},
+                            status_code=201, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/admin/warehouses/{warehouse_id}")
+    async def admin_warehouse_delete(warehouse_id: int, request: Request) -> JSONResponse:
+        me = await require_admin(request)
+        _check_admin_csrf(request)
+        try:
+            wh = await warehouse_admin.delete(warehouse_id, int(me["id"]))
+        except warehouse_admin.WarehouseError as exc:
+            raise _admin_error(exc.status, exc.message) from None
+        return JSONResponse({"ok": True, "deleted": {"id": warehouse_id, "code": wh["code"]},
+                             "message": f"ลบคลัง {wh['code']} เรียบร้อย"},
                             headers={"Cache-Control": "no-store"})
 
     @app.put("/api/admin/warehouses/{warehouse_id}")
@@ -1887,8 +1983,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if res["status"] == "not_found":
             raise _admin_error(404, "ไม่พบคลังนี้")
         msg = "บันทึกการแก้ไขคลังเรียบร้อย" if res["status"] == "updated" else "ไม่มีการเปลี่ยนแปลง"
+        warning = ""
+        if current["is_active"] and payload.is_active is False:
+            totals = await db.fetch_one(
+                "SELECT COALESCE(SUM(on_hand_qty),0) AS on_hand, COALESCE(SUM(reserved_qty),0) AS reserved, "
+                "COALESCE(SUM(incoming_qty),0) AS incoming FROM inventory WHERE warehouse_id=%s",
+                (warehouse_id,),
+            ) or {}
+            on_hand = int(totals.get("on_hand") or 0)
+            reserved = int(totals.get("reserved") or 0)
+            incoming = int(totals.get("incoming") or 0)
+            if on_hand or reserved or incoming:
+                warning = (f"ปิดการใช้งานคลัง {current['code']} แล้ว แต่ยังมีสต็อกคงเหลือ {on_hand:,} หน่วย "
+                           f"(จอง {reserved:,}, กำลังเข้า {incoming:,})")
+                msg = warning
         return JSONResponse({"ok": True, "warehouse": _warehouse_admin_item(res["warehouse"]),
-                             "changed": res["status"] == "updated", "changes": res["changes"], "message": msg},
+                             "changed": res["status"] == "updated", "changes": res["changes"], "message": msg,
+                             "warning": warning},
                             headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/stock/transfer")
@@ -7678,6 +7789,8 @@ AUDIT_ACTION_LABELS = {
     "PHOTO_ADD": "🖼️ เพิ่มรูปสินค้า",
     "PHOTO_DELETE": "🗑️ ลบรูปสินค้า",
     "WAREHOUSE_EDIT": "🏬 แก้ไขคลัง",
+    "WAREHOUSE_CREATE": "🏬 เพิ่มคลัง",
+    "WAREHOUSE_DELETE": "🏬 ลบคลัง",
     "PERMISSION_CHANGE": "🔐 เปลี่ยนสิทธิ์ผู้ใช้",
     "LOW_STOCK_ALERT": "⚠️ แจ้งเตือนสินค้าใกล้หมด",
     "SHIPMENT_CREATE": "🚚 สร้างรายการจัดส่ง",
@@ -7894,6 +8007,12 @@ async def build_audit_events(df: Any, dt: Any) -> list[dict[str, Any]]:
             target = str(d.get("code") or "-")
             sku = None
             details = _diff_text(d.get("changes") or {}) or "แก้ไขคลัง"
+            if d.get("action") == "create":
+                action = "WAREHOUSE_CREATE"
+                details = "เพิ่มคลัง " + target
+            elif d.get("action") == "delete":
+                action = "WAREHOUSE_DELETE"
+                details = "ลบคลัง " + target
         elif rt == db.PRODUCT_PERM_EVENT:
             action = "PERMISSION_CHANGE"
             d = data or {}

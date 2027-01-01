@@ -18,6 +18,9 @@ Default behavior:
 """
 from __future__ import annotations
 
+import asyncio
+import copy
+import functools
 import json
 import re
 from datetime import datetime, timezone
@@ -53,7 +56,8 @@ _loaded = False
 _branches: dict[str, dict[str, Any]] = {DEFAULT_BRANCH_CODE: dict(_DEFAULT_BRANCH)}
 _group_perms: dict[str, dict[str, dict[str, bool]]] = {}
 _user_perms: dict[int, dict[str, Any]] = {}  # uid -> {"mode": "inherit"|"custom", "branches": {...}}
-_active_line_branch: dict[int, str] = {}     # uid -> branch_code
+_active_line_branch: dict[int, str] = {}
+write_lock = asyncio.Lock()     # uid -> branch_code
 
 
 def _now_iso() -> str:
@@ -151,6 +155,22 @@ async def ensure_loaded(force: bool = False) -> None:
             pass
     if DEFAULT_BRANCH_CODE not in brs:
         brs[DEFAULT_BRANCH_CODE] = dict(_DEFAULT_BRANCH)
+    # Legacy snapshots may contain the same warehouse in several branches.
+    # Keep the assignment previously used by stock views: active non-HQ, then other non-HQ, then HQ.
+    _seen_wh: set[str] = set()
+    for _b in sorted(brs.values(), key=lambda b: (
+        1 if b["code"] == DEFAULT_BRANCH_CODE else 0,
+        0 if b.get("is_active", True) else 1,
+        b["code"],
+    )):
+        _unique: list[str] = []
+        for _w in _b.get("warehouse_codes") or []:
+            _wc = str(_w).upper()
+            if _wc not in _seen_wh:
+                _seen_wh.add(_wc)
+                _unique.append(_wc)
+        if _unique != list(_b.get("warehouse_codes") or []):
+            _b["warehouse_codes"] = _unique
 
     gperms: dict[str, dict[str, dict[str, bool]]] = {}
     grow = await db.fetch_one(
@@ -265,6 +285,70 @@ async def _persist_branches(actor_id: int) -> None:
     )
 
 
+def _serialized_write(fn: Any) -> Any:
+    @functools.wraps(fn)
+    async def wrapper(*args: Any, **kwargs: Any) -> Any:
+        async with write_lock:
+            return await fn(*args, **kwargs)
+    return wrapper
+
+
+async def _validated_branch_warehouses(fields: dict[str, Any], previous: set[str] | None = None) -> list[str]:
+    previous = previous or set()
+    raw = fields.get("warehouse_codes")
+    if raw is None:
+        return []
+    if not isinstance(raw, list):
+        raise ValueError("รายการคลังสินค้าไม่ถูกต้อง")
+    codes = _clean_wh_codes(raw)
+    for item in raw:
+        value = str(item or "").strip().upper()
+        if value and value not in codes:
+            raise ValueError("รหัสคลังสินค้าไม่ถูกต้อง")
+    if codes and getattr(db, "_pool", None) is not None:
+        rows = await db.fetch_all("SELECT upper(code) AS code FROM warehouses")
+        existing = {r["code"] for r in rows}
+        missing = [c for c in codes if c not in existing and c not in previous]
+        if missing:
+            raise ValueError("ไม่พบคลังสินค้า: " + ", ".join(missing))
+        # Drop legacy references to warehouses that no longer exist.
+        codes = [c for c in codes if c in existing]
+    return codes
+
+
+async def _save_exclusive_branch(br: dict[str, Any], actor_id: int, assign: bool) -> None:
+    """Persist one snapshot in which every warehouse belongs to at most one branch."""
+    previous = copy.deepcopy(_branches)
+    code = br["code"]
+    _branches[code] = dict(br)
+    # The branch being explicitly saved owns its selected warehouses.
+    preferred = code if assign else None
+    ordered = list(_branches.values())
+    ordered.sort(key=lambda b: (
+        0 if b["code"] == preferred else 1,
+        0 if b.get("is_active", True) else 1,
+        1 if b["code"] == DEFAULT_BRANCH_CODE else 0,
+        b["code"],
+    ))
+    seen: set[str] = set()
+    for b in ordered:
+        unique: list[str] = []
+        for raw in b.get("warehouse_codes") or []:
+            w = str(raw).strip().upper()
+            if w and w not in seen:
+                seen.add(w)
+                unique.append(w)
+        if unique != list(b.get("warehouse_codes") or []):
+            _branches[b["code"]] = dict(b, warehouse_codes=unique)
+    try:
+        await _persist_branches(actor_id)
+    except Exception:
+        _branches.clear()
+        _branches.update(previous)
+        raise
+
+
+@_serialized_write
 async def create_branch(fields: dict[str, Any], actor_id: int) -> dict[str, Any]:
     await ensure_loaded(force=True)
     code = _clean_code(fields.get("code"))
@@ -278,7 +362,7 @@ async def create_branch(fields: dict[str, Any], actor_id: int) -> dict[str, Any]
     tax_no = _clean_tax_no(fields.get("tax_branch_no"))
     address = str(fields.get("address") or "").strip()[:400]
     phone = str(fields.get("phone") or "").strip()[:60]
-    wh_codes = _clean_wh_codes(fields.get("warehouse_codes"))
+    wh_codes = await _validated_branch_warehouses(fields)
     br = {
         "code": code,
         "name": name,
@@ -289,11 +373,11 @@ async def create_branch(fields: dict[str, Any], actor_id: int) -> dict[str, Any]
         "is_active": True,
         "is_default": False,
     }
-    _branches[code] = br
-    await _persist_branches(actor_id)
-    return dict(br)
+    await _save_exclusive_branch(br, actor_id, assign=True)
+    return dict(_branches[code])
 
 
+@_serialized_write
 async def update_branch(code: str, fields: dict[str, Any], actor_id: int) -> dict[str, Any]:
     await ensure_loaded(force=True)
     c = _clean_code(code)
@@ -312,14 +396,37 @@ async def update_branch(code: str, fields: dict[str, Any], actor_id: int) -> dic
     if "phone" in fields:
         br["phone"] = str(fields.get("phone") or "").strip()[:60]
     if "warehouse_codes" in fields:
-        br["warehouse_codes"] = _clean_wh_codes(fields.get("warehouse_codes"))
+        br["warehouse_codes"] = await _validated_branch_warehouses(
+            fields, {str(w).upper() for w in (_branches[c].get("warehouse_codes") or [])})
     if "is_active" in fields and c != DEFAULT_BRANCH_CODE:
         br["is_active"] = bool(fields.get("is_active"))
-    _branches[c] = br
-    await _persist_branches(actor_id)
-    return dict(br)
+
+    assign = "warehouse_codes" in fields
+    # Saving an existing branch resends its whole list. If legacy data contains duplicates,
+    # preserve the effective owner unless the requested list actually adds that warehouse.
+    if assign:
+        old = {str(w).upper() for w in (_branches[c].get("warehouse_codes") or [])}
+        newly = set(br.get("warehouse_codes") or []) - old
+        kept: list[str] = []
+        for w in br.get("warehouse_codes") or []:
+            if w in newly:
+                kept.append(w)
+                continue
+            owners = [b for b in _branches.values()
+                      if w in {str(x).upper() for x in (b.get("warehouse_codes") or [])}]
+            owners.sort(key=lambda b: (
+                0 if b.get("is_active", True) else 1,
+                1 if b["code"] == DEFAULT_BRANCH_CODE else 0,
+                b["code"],
+            ))
+            if not owners or owners[0]["code"] == c:
+                kept.append(w)
+        br["warehouse_codes"] = kept
+    await _save_exclusive_branch(br, actor_id, assign=assign)
+    return dict(_branches[c])
 
 
+@_serialized_write
 async def delete_branch(code: str, actor_id: int) -> dict[str, Any]:
     await ensure_loaded(force=True)
     c = _clean_code(code)

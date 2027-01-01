@@ -130,14 +130,39 @@
       return d;
     }
 
+    var preservedInactive = [];
+
+    function otherBranchForWarehouse(code) {
+      var c = String(code).toUpperCase();
+      return branches.find(function (b) {
+        return b.code !== editingCode && (b.warehouse_codes || []).some(function (w) { return String(w).toUpperCase() === c; });
+      }) || null;
+    }
+
     function renderWhCheckboxes(selected) {
       var box = $("fWhBoxes"); box.textContent = "";
       var set = {}; (selected || []).forEach(function (w) { set[String(w).toUpperCase()] = true; });
+      var active = {};
+      warehouses.forEach(function (w) { active[String(w.code).toUpperCase()] = true; });
+      preservedInactive = editingCode ? (selected || []).filter(function (w) {
+        return !active[String(w).toUpperCase()] && !otherBranchForWarehouse(w);
+      }) : [];
       if (!warehouses.length) { box.appendChild(el("span", "hint", "ยังไม่มีคลังสินค้า")); return; }
       warehouses.forEach(function (w) {
         var lb = el("label");
         var cb = el("input"); cb.type = "checkbox"; cb.value = w.code; cb.checked = !!set[String(w.code).toUpperCase()];
-        lb.appendChild(cb); lb.appendChild(document.createTextNode(" " + w.code + " · " + w.name));
+        var other = otherBranchForWarehouse(w.code);
+        var label = " " + w.code + " · " + w.name;
+        if (other) label += " (อยู่สาขา " + (other.name || other.code) + ")";
+        cb.addEventListener("change", function () {
+          if (!cb.checked) return;
+          var owner = otherBranchForWarehouse(w.code);
+          if (owner) {
+            var promptText = "คลัง " + w.code + " อยู่สาขา " + (owner.name || owner.code) + String.fromCharCode(10) + "ย้ายคลังนี้มาสาขานี้?";
+            if (!window.confirm(promptText)) cb.checked = false;
+          }
+        });
+        lb.appendChild(cb); lb.appendChild(document.createTextNode(label));
         box.appendChild(lb);
       });
     }
@@ -206,6 +231,7 @@
       e.preventDefault();
       var whs = [];
       $("fWhBoxes").querySelectorAll("input[type=checkbox]:checked").forEach(function (cb) { whs.push(cb.value); });
+      if (editingCode) preservedInactive.forEach(function (w) { if (whs.indexOf(w) === -1) whs.push(w); });
       var body = {
         code: $("fCode").value.trim(), name: $("fName").value.trim(),
         tax_branch_no: $("fTax").value.trim(), phone: $("fPhone").value.trim(),

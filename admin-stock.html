@@ -120,7 +120,27 @@
       .topbar h1 { font-size: 16px; flex-basis: 100%; }
     }
     .whcard { background:#fff; border:1px solid var(--border); border-radius:14px; padding:14px; }
-    .whcard h3 { margin:0 0 4px; font-size:16px; }
+    .whcard h3 { margin:0; font-size:16px; }
+    #whList { grid-template-columns: repeat(auto-fill, minmax(min(100%, 320px), 1fr)); }
+    #whSection .whcard { min-width:0; overflow-wrap:anywhere; display:flex; flex-direction:column; gap:6px; }
+    #whSection .whcard.inactive { background:#f9fafb; }
+    .wh-manage-head, .wh-card-head { display:flex; justify-content:space-between; align-items:center; gap:10px; }
+    .wh-manage-head { margin-bottom:8px; flex-wrap:wrap; }
+    .wh-manage-head h2 { margin:0; font-size:20px; }
+    .wh-status { flex:none; border-radius:999px; padding:4px 10px; font-size:12px; font-weight:700; background:#dcfce7; color:#166534; }
+    .wh-status.off { background:#e5e7eb; color:#4b5563; }
+    .wh-actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; padding-top:10px; border-top:1px solid var(--border); }
+    .wh-actions .btn { cursor:pointer; }
+    .btn.wh-warn { background:#fef3c7; color:#92400e; }
+    .btn.wh-danger { background:#fee2e2; color:#991b1b; }
+    #whSection .banner { margin-bottom:10px; }
+    @media (max-width:600px) {
+      #whList { grid-template-columns:minmax(0,1fr); }
+      .wh-manage-head h2 { font-size:18px; }
+      .wh-actions .btn { flex:1 1 auto; }
+      #whAddDialog { width:calc(100% - 24px); max-width:calc(100% - 24px); box-sizing:border-box; }
+      #whAddDialog input, #whAddDialog textarea, #whAddDialog select { width:100%; box-sizing:border-box; }
+    }
     .lowcard { background:#fff7ed; border:1px solid #fdba74; border-radius:14px; padding:12px; }
     #lowCount:empty { display:none; }
     #lowCount { background:#dc2626; color:#fff; border-radius:999px; padding:0 7px; font-size:12px; }
@@ -225,7 +245,12 @@
 
       <!-- ---------- warehouses ---------- -->
       <section id="whSection" hidden>
-        <p class="hint">แก้ไขชื่อคลัง ที่ตั้ง/คำอธิบาย และสถานะเปิดใช้งานได้ที่นี่ · รหัสคลัง (code) ถูกล็อกไว้เพื่อไม่ให้กระทบข้อมูลเดิม · ชื่อใหม่จะแสดงทันทีใน LINE และหน้าเว็บ</p>
+        <div class="wh-manage-head">
+          <h2>🏬 จัดการคลังสินค้า</h2>
+          <button id="whAddBtn" type="button" class="btn primary">➕ เพิ่มคลัง</button>
+        </div>
+        <p class="hint">คลังที่ปิดการใช้งานจะไม่แสดงในตัวเลือกตัดสต็อก แต่ยังคงอยู่ในประวัติ · ลบได้เฉพาะคลังที่ไม่มีสต็อกและไม่มีประวัติการใช้งาน · รหัสคลังเปลี่ยนไม่ได้หลังสร้าง</p>
+        <div id="whManageMsg" class="banner" role="status" aria-live="polite" hidden></div>
         <div id="whList" class="cards" style="display:grid"></div>
       </section>
 
@@ -484,6 +509,26 @@
     </form>
   </dialog>
 
+  <dialog id="whAddDialog" aria-labelledby="whAddTitle">
+    <form id="whAddForm" class="modal-body" novalidate>
+      <h2 id="whAddTitle">➕ เพิ่มคลัง</h2>
+      <label for="waCode">รหัสคลัง <span class="req">*</span></label>
+      <input id="waCode" type="text" maxlength="20" minlength="2" pattern="[A-Z0-9\-]{2,20}" autocomplete="off" autocapitalize="characters" placeholder="เช่น WH-03" required />
+      <p class="hint">2–20 ตัว ใช้ภาษาอังกฤษ ตัวเลข และ - ระบบจะเปลี่ยนเป็นตัวพิมพ์ใหญ่</p>
+      <label for="waName">ชื่อคลัง <span class="req">*</span></label>
+      <input id="waName" type="text" maxlength="150" autocomplete="off" required />
+      <label for="waLoc">ที่ตั้ง / คำอธิบาย</label>
+      <textarea id="waLoc" maxlength="500"></textarea>
+      <label for="waBranch">ผูกกับสาขา (ไม่บังคับ)</label>
+      <select id="waBranch"></select>
+      <div id="waError" class="banner form-error" role="alert" hidden></div>
+      <div class="modal-actions">
+        <button type="button" class="btn" data-close="whAddDialog">ยกเลิก</button>
+        <button id="waSaveBtn" type="submit" class="btn primary">เพิ่มคลัง</button>
+      </div>
+    </form>
+  </dialog>
+
   <div id="toasts" aria-live="polite"></div>
 
   <script>
@@ -564,7 +609,7 @@
       function showBanner(id, text, warn) {
         var b = $(id);
         b.textContent = text || "";
-        b.className = "banner" + (warn ? " warn" : "") + (["rError", "aError", "tError", "wError", "vError", "relError"].indexOf(id) !== -1 ? " form-error" : "");
+        b.className = "banner" + (warn ? " warn" : "") + (["rError", "aError", "tError", "wError", "waError", "vError", "relError"].indexOf(id) !== -1 ? " form-error" : "");
         b.hidden = !text;
       }
 
@@ -625,6 +670,15 @@
         var pr = await api("/api/admin/products?limit=1000");
         state.products = pr.products || [];
         ["invWh", "movWh", "rsvWh"].forEach(function (id) { fillWarehouseSelect($(id), true); });
+        var historyWarehouses = await api("/api/admin/warehouses?history=true");
+        (historyWarehouses.warehouses || []).filter(function (w) { return w.is_active === false; }).forEach(function (w) {
+          var sel = $("movWh");
+          var previous = sel.value;
+          var op = el("option", "", w.code + (w.name && w.name !== w.code ? " — " + w.name : "") + " (ปิดการใช้งาน)");
+          op.value = w.code;
+          sel.appendChild(op);
+          if (previous) sel.value = previous;
+        });
         ["rWh", "aWh"].forEach(function (id) { fillWarehouseSelect($(id), false); });
         ["rSku", "aSku"].forEach(function (id) { fillProductSelect($(id)); });
       }
@@ -790,7 +844,7 @@
         if (typeof d.close === "function") { if (d.open) d.close(); }
         else d.removeAttribute("open");
       }
-      function closeAllDialogs() { ["receiveDialog", "adjustDialog", "transferDialog", "whDialog", "reserveDialog", "releaseDialog", "exportDialog"].forEach(closeDialog); }
+      function closeAllDialogs() { ["receiveDialog", "adjustDialog", "transferDialog", "whDialog", "whAddDialog", "reserveDialog", "releaseDialog", "exportDialog"].forEach(closeDialog); }
 
       function findItem(sku, wh) {
         return state.inventory.filter(function (x) { return x.sku === sku && x.warehouse_code === wh; })[0] || null;
@@ -1009,6 +1063,7 @@
         if (!state.whEdit || state.busy) return;
         var name = $("wName").value.trim();
         if (!name) { showBanner("wError", "กรุณากรอกชื่อคลัง"); return; }
+        if (state.whEdit.is_active && !$("wActive").checked && !confirmWarehouseDeactivate(state.whEdit)) return;
         state.busy = true;
         $("wSaveBtn").disabled = true;
         try {
@@ -1017,14 +1072,66 @@
           } });
           closeDialog("whDialog");
           toast(data.message || "บันทึกแล้ว", "ok");
-          await loadWarehousesManage();
-          await loadBase();
-          await loadInventory();
+          await refreshWarehouseViews();
+          whManageMessage(data.warning || "", !!data.warning);
         } catch (err) {
           handleApiError(err, "wError");
         } finally {
           state.busy = false;
           $("wSaveBtn").disabled = false;
+        }
+      });
+
+      $("whAddBtn").addEventListener("click", async function () {
+        try {
+          var data = await api("/api/admin/warehouses/manage");
+          $("whAddForm").reset();
+          var sel = $("waBranch");
+          clear(sel);
+          var initial = el("option", "", "ไม่ระบุ (สำนักงานใหญ่)");
+          initial.value = "";
+          sel.appendChild(initial);
+          (data.branches || []).forEach(function (b) {
+            var o = el("option", "", b.code + " — " + b.name);
+            o.value = b.code;
+            sel.appendChild(o);
+          });
+          showBanner("waError", "");
+          openDialog("whAddDialog");
+          $("waCode").focus();
+        } catch (err) { handleApiError(err); }
+      });
+
+      $("waCode").addEventListener("input", function () {
+        var input = $("waCode");
+        var upper = input.value.toUpperCase();
+        if (input.value !== upper) input.value = upper;
+      });
+
+      $("whAddForm").addEventListener("submit", async function (ev) {
+        ev.preventDefault();
+        if (state.busy) return;
+        var code = $("waCode").value.trim().toUpperCase();
+        var name = $("waName").value.trim();
+        if (!/^[A-Z0-9-]{2,20}$/.test(code)) {
+          showBanner("waError", "รหัสคลังต้องมี 2–20 ตัว ใช้ได้เฉพาะภาษาอังกฤษ A–Z ตัวเลข และเครื่องหมาย -"); return;
+        }
+        if (!name) { showBanner("waError", "กรุณากรอกชื่อคลัง"); return; }
+        state.busy = true;
+        $("waSaveBtn").disabled = true;
+        try {
+          var data = await api("/api/admin/warehouses", { method: "POST", body: {
+            code: code, name: name, location: $("waLoc").value.trim(), branch_code: $("waBranch").value
+          } });
+          closeDialog("whAddDialog");
+          toast(data.message || "เพิ่มคลังแล้ว", "ok");
+          await refreshWarehouseViews();
+          whManageMessage(data.message || "เพิ่มคลังแล้ว", false);
+        } catch (err) {
+          handleApiError(err, "waError");
+        } finally {
+          state.busy = false;
+          $("waSaveBtn").disabled = false;
         }
       });
 
@@ -1174,22 +1281,105 @@
         $("lowEmpty").hidden = items.length !== 0;
       }
 
+      function whManageMessage(text, warn) {
+        var b = $("whManageMsg");
+        b.textContent = text || "";
+        b.className = "banner" + (warn ? " warn" : "");
+        b.hidden = !text;
+      }
+
+      async function refreshWarehouseViews() {
+        await loadWarehousesManage();
+        await loadBase();
+        await loadInventory();
+      }
+
+      function confirmWarehouseDeactivate(w) {
+        var onHand = Number(w.total_on_hand || 0);
+        var reserved = Number(w.total_reserved || 0);
+        var incoming = Number(w.total_incoming || 0);
+        var msg = "ต้องการปิดการใช้งานคลัง " + w.code + " " + w.name + " ?";
+        if (onHand || reserved || incoming) {
+          msg += "\n\n⚠️ คลังนี้ยังมีสต็อกคงเหลือ " + fmt(onHand) + " หน่วย (จอง " + fmt(reserved) +
+                 ", กำลังเข้า " + fmt(incoming) + ")";
+        }
+        msg += "\n\nเมื่อปิดใช้งาน คลังนี้จะไม่แสดงในตัวเลือกตัดสต็อก แต่ประวัติยังคงอยู่";
+        return window.confirm(msg);
+      }
+
+      async function toggleWarehouse(w, btn) {
+        if (state.busy) return;
+        if (w.is_active && !confirmWarehouseDeactivate(w)) return;
+        state.busy = true;
+        btn.disabled = true;
+        try {
+          var data = await api("/api/admin/warehouses/" + w.id, { method: "PUT", body: { is_active: !w.is_active } });
+          var msg = data.warning || ((w.is_active ? "ปิดการใช้งานคลัง " : "เปิดใช้งานคลัง ") + w.code + " แล้ว");
+          toast(msg, "ok");
+          await refreshWarehouseViews();
+          whManageMessage(msg, !!data.warning);
+        } catch (err) {
+          if (err.status === 401) handleApiError(err);
+          else whManageMessage(err.message, true);
+        } finally {
+          state.busy = false;
+          btn.disabled = false;
+        }
+      }
+
+      async function deleteWarehouse(w, btn) {
+        if (state.busy) return;
+        if (!window.confirm("ยืนยันลบคลัง " + w.code + " " + w.name + " ?\nการลบไม่สามารถย้อนกลับได้ และคลังจะถูกนำออกจากสาขาและสิทธิ์ผู้ใช้")) return;
+        state.busy = true;
+        btn.disabled = true;
+        try {
+          var data = await api("/api/admin/warehouses/" + w.id, { method: "DELETE" });
+          toast(data.message || "ลบคลังแล้ว", "ok");
+          await refreshWarehouseViews();
+          whManageMessage(data.message || "ลบคลังแล้ว", false);
+        } catch (err) {
+          if (err.status === 401) handleApiError(err);
+          else whManageMessage(err.message, true);
+        } finally {
+          state.busy = false;
+          btn.disabled = false;
+        }
+      }
+
       async function loadWarehousesManage() {
         var data = await api("/api/admin/warehouses/manage");
         state.allWarehouses = data.warehouses || [];
+        state.whBranches = data.branches || [];
         var box = $("whList");
         clear(box);
+        if (!state.allWarehouses.length) box.appendChild(el("div", "empty", "ยังไม่มีคลังสินค้า"));
         state.allWarehouses.forEach(function (w) {
-          var c = el("div", "whcard");
-          var h = el("h3", "", w.name);
-          c.appendChild(h);
-          c.appendChild(el("div", "hint", "รหัสคลัง: " + w.code + (w.is_active ? "" : " · ปิดใช้งาน")));
+          var c = el("div", "whcard" + (w.is_active ? "" : " inactive"));
+          c.setAttribute("data-warehouse", w.code);
+          var head = el("div", "wh-card-head");
+          head.appendChild(el("h3", "", w.name));
+          head.appendChild(el("span", "wh-status" + (w.is_active ? "" : " off"), w.is_active ? "เปิดใช้งานอยู่" : "ปิดการใช้งาน"));
+          c.appendChild(head);
+          c.appendChild(el("div", "hint", "รหัสคลัง: " + w.code));
           c.appendChild(el("div", "", "ที่ตั้ง/คำอธิบาย: " + (w.location || "-")));
-          var btn = el("button", "btn small primary", "✏️ แก้ไขคลัง");
-          btn.type = "button";
-          btn.style.marginTop = "8px";
-          btn.addEventListener("click", function () { openWarehouseEdit(w); });
-          c.appendChild(btn);
+          c.appendChild(el("div", "", "สาขา: " + (w.branch_name || "-")));
+          c.appendChild(el("div", "hint", "สต็อกคงเหลือ: " + fmt(w.total_on_hand || 0) + " หน่วย"));
+          var actions = el("div", "wh-actions");
+          function action(cls, label, handler) {
+            var b = el("button", "btn small " + cls, label);
+            b.type = "button";
+            b.addEventListener("click", function () { handler(b); });
+            actions.appendChild(b);
+          }
+          action("blue", "✏️ แก้ไขคลัง", function () { openWarehouseEdit(w); });
+          action(w.is_active ? "wh-warn" : "primary", w.is_active ? "⏸️ ปิดการใช้งาน" : "✅ เปิดใช้งาน",
+                 function (b) { toggleWarehouse(w, b); });
+          if (w.protected || String(w.code).toUpperCase() === "WH-RTN") {
+            actions.appendChild(el("span", "hint", "คลังรับคืนของระบบ ลบไม่ได้"));
+          } else {
+            action("wh-danger", "🗑️ ลบคลัง", function (b) { deleteWarehouse(w, b); });
+          }
+          c.appendChild(actions);
           box.appendChild(c);
         });
       }
