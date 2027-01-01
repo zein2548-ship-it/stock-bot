@@ -7,10 +7,12 @@ Cost prices are NEVER exposed unless explicitly permitted.
 """
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
 import secrets
+import time
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any
@@ -1173,25 +1175,306 @@ async def list_groups() -> list[dict[str, Any]]:
     return out
 
 
+_GROUP_PROFILE_CACHE: dict[tuple[str, str], tuple[float, str | None]] = {}
+_PROFILE_TTL = 6 * 3600
+_PROFILE_FAIL_TTL = 300
+
+
+def _short_line_user(line_user_id: str | None) -> str:
+    return str(line_user_id)[:10] if line_user_id else "สมาชิก"
+
+
+def _unknown_group_sender(name: Any, line_user_id: str | None) -> bool:
+    value = str(name or "").strip()
+    if not value or value == "สมาชิก":
+        return True
+    if line_user_id:
+        uid = str(line_user_id)
+        return value in (uid, uid[:8], uid[:10]) and bool(
+            re.fullmatch(r"U[0-9A-Za-z_-]{10,}", uid)
+        )
+    return False
+
+
+async def group_member_display_name(
+    group_id: str,
+    line_user_id: str | None,
+    *,
+    line: Any = None,
+    settings: Any = None,
+) -> str | None:
+    """Resolve a LINE group member's display name, caching successes and failures."""
+    if not group_id or not line_user_id:
+        return None
+    key = (str(group_id), str(line_user_id))
+    now = time.monotonic()
+    cached = _GROUP_PROFILE_CACHE.get(key)
+    if cached and cached[0] > now:
+        return cached[1]
+
+    getter = getattr(line, "get_group_member_profile", None) if line is not None else None
+    token = str(getattr(settings, "line_channel_access_token", "") or "") if settings is not None else ""
+    if not callable(getter) and (line is not None or not token):
+        return None
+
+    name = None
+    try:
+        if callable(getter):
+            raw = await getter(str(group_id), str(line_user_id))
+        else:
+            from urllib.parse import quote
+
+            url = (
+                "https://api.line.me/v2/bot/group/"
+                f"{quote(str(group_id), safe='')}/member/{quote(str(line_user_id), safe='')}"
+            )
+            async with httpx.AsyncClient(timeout=3.0) as client:
+                resp = await client.get(url, headers={"Authorization": f"Bearer {token}"})
+                raw = resp.json().get("displayName") if resp.status_code == 200 else None
+        if isinstance(raw, str) and raw.strip():
+            name = _clean_text(raw, 80)
+    except Exception as exc:
+        log.info("LINE group member profile unavailable: %s", type(exc).__name__)
+
+    if len(_GROUP_PROFILE_CACHE) >= 2000:
+        for k in list(_GROUP_PROFILE_CACHE):
+            if _GROUP_PROFILE_CACHE[k][0] <= now:
+                _GROUP_PROFILE_CACHE.pop(k, None)
+        if len(_GROUP_PROFILE_CACHE) >= 2000:
+            _GROUP_PROFILE_CACHE.pop(next(iter(_GROUP_PROFILE_CACHE)), None)
+    _GROUP_PROFILE_CACHE[key] = (
+        time.monotonic() + (_PROFILE_TTL if name else _PROFILE_FAIL_TTL),
+        name,
+    )
+    return name
+
+
+_LINK_DATE = r"(?:\d{1,2}/\d{1,2}/\d{4})"
+_LINK_RANGE_RE = re.compile(rf"({_LINK_DATE})\s*[-–—]\s*({_LINK_DATE})")
+_LINK_DATE_RE = re.compile(rf"^({_LINK_DATE})(?:-({_LINK_DATE}))?$")
+_LINK_RELATIVE_DATES = ("วันนี้", "เมื่อวานนี้", "เมื่อวาน", "สัปดาห์นี้", "เดือนนี้")
+
+
+def _parse_link_date(value: str) -> date:
+    day, month, year = (int(p) for p in value.split("/"))
+    if year >= 2400:
+        year -= 543
+    try:
+        return date(year, month, day)
+    except ValueError:
+        raise SecretaryError(f"วันที่ {value} ไม่ถูกต้องครับ กรุณาใช้รูปแบบ วัน/เดือน/ปี เช่น 01/01/2570") from None
+
+
+def _link_datetime(value: Any) -> datetime | None:
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        try:
+            dt = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+        except (TypeError, ValueError):
+            return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=BKK_TZ)
+    return dt.astimezone(BKK_TZ)
+
+
+def _format_link_date(d: date | datetime) -> str:
+    return f"{d.day:02d}/{d.month:02d}/{(d.year + 543) % 100:02d}"
+
+
+def parse_group_link_query(query: str = "", now: datetime | None = None) -> dict[str, Any]:
+    current = _link_datetime(now) if now is not None else _now_bkk()
+    assert current is not None
+    today = current.date()
+    q = str(query or "").strip()
+    q = q.translate(str.maketrans("๐๑๒๓๔๕๖๗๘๙", "0123456789"))
+    q = _LINK_RANGE_RE.sub(lambda m: f"{m.group(1)}-{m.group(2)}", q)
+    tokens = re.findall(r'จาก["“][^"”]*["”]|["“][^"”]*["”]|\S+', q)
+
+    words: list[str] = []
+    periods: list[tuple[date, date]] = []
+    date_labels: list[str] = []
+
+    def date_filter(token: str) -> tuple[date, date, str] | None:
+        t = token[len("วันที่"):] if token.startswith("วันที่") and len(token) > len("วันที่") else token
+        if t == "วันนี้":
+            return today, today, t
+        if t in ("เมื่อวาน", "เมื่อวานนี้"):
+            d = today - timedelta(days=1)
+            return d, d, "เมื่อวาน"
+        if t == "สัปดาห์นี้":
+            start = today - timedelta(days=today.weekday())
+            return start, start + timedelta(days=6), t
+        if t == "เดือนนี้":
+            start = today.replace(day=1)
+            nxt = (start.replace(day=28) + timedelta(days=4)).replace(day=1)
+            return start, nxt - timedelta(days=1), t
+        m = _LINK_DATE_RE.fullmatch(t)
+        if m:
+            start = _parse_link_date(m.group(1))
+            end = _parse_link_date(m.group(2)) if m.group(2) else start
+            if end < start:
+                raise SecretaryError("ช่วงวันที่ไม่ถูกต้องครับ วันที่เริ่มต้นต้องไม่มากกว่าวันที่สิ้นสุด")
+            label = _format_link_date(start)
+            if m.group(2):
+                label += "-" + _format_link_date(end)
+            return start, end, label
+        return None
+
+    # Extract dates first so a following date terminates the sender name.
+    for i, token in enumerate(tokens):
+        if token == "วันที่" and i + 1 < len(tokens):
+            try:
+                following = date_filter(tokens[i + 1])
+            except SecretaryError:
+                following = None
+            if following:
+                continue
+        parsed_date = date_filter(token)
+        if parsed_date:
+            # "จาก 01/01/2027" introduces a date, not a sender.
+            if words and words[-1] == "จาก":
+                words.pop()
+            start, end, label = parsed_date
+            periods.append((start, end))
+            if label not in date_labels:
+                date_labels.append(label)
+        else:
+            words.append(token)
+
+    sender = ""
+    keywords: list[str] = []
+    i = 0
+
+    def unquote(s: str) -> str:
+        if len(s) >= 2 and ((s[0] == '"' and s[-1] == '"') or (s[0] == "“" and s[-1] == "”")):
+            return s[1:-1].strip()
+        return s
+
+    remaining_sender_tail: list[str] = []
+    sender_index = -1
+    while i < len(words):
+        word = words[i]
+        if word == "จาก" or (word.startswith("จาก") and not sender):
+            if sender:
+                keywords.append(unquote(word))
+                i += 1
+                continue
+            attached = word[len("จาก"):]
+            if attached:
+                sender_raw = attached
+            else:
+                i += 1
+                sender_raw = words[i] if i < len(words) else ""
+            sender = unquote(sender_raw).lstrip("@").strip()
+            if not sender:
+                raise SecretaryError("กรุณาระบุชื่อผู้ส่งหลังคำว่า 'จาก' เช่น หาลิงก์ drive จาก Aor")
+            quoted = sender_raw != unquote(sender_raw)
+            if not quoted:
+                sender_index = len(keywords)
+                remaining_sender_tail = [unquote(w) for w in words[i + 1:]]
+        else:
+            keywords.append(unquote(word))
+        i += 1
+
+    start_date = max((p[0] for p in periods), default=None)
+    end_date = min((p[1] for p in periods), default=None)
+    filters: list[str] = []
+    keyword = " ".join(k for k in keywords if k)
+    if keyword:
+        filters.append(f"คำค้น: {keyword}")
+    if sender:
+        filters.append(f"ผู้ส่ง: {sender}")
+    if date_labels:
+        filters.append("วันที่: " + ", ".join(date_labels))
+    return {
+        "keyword": keyword,
+        "sender": sender,
+        "start": start_date,
+        "end": end_date,
+        "filters": filters,
+        "bare": not q,
+        "_sender_tail": remaining_sender_tail,
+        "_sender_index": sender_index,
+        "_keywords": keywords,
+    }
+
+
+def _link_snippet(text: str, keyword: str, limit: int = 110) -> str:
+    cleaned = _clean_text(URL_RE.sub(" ", text or ""), 1000)
+    cleaned = " ".join(cleaned.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    pos = -1
+    low = cleaned.lower()
+    for term in ([keyword] if keyword else []) + keyword.split():
+        pos = low.find(term.lower())
+        if pos >= 0:
+            break
+    if pos < 0:
+        return cleaned[:limit].rstrip() + "…"
+    start = max(0, pos - 30)
+    end = min(len(cleaned), start + limit)
+    start = max(0, end - limit)
+    return ("…" if start else "") + cleaned[start:end].strip() + ("…" if end < len(cleaned) else "")
+
+
+def _describe_link_filters(filters: dict[str, Any]) -> str:
+    return " · ".join(filters.get("filters") or []) or "ไม่มีตัวกรอง (ค้นหาลิงก์ทั้งหมดในกลุ่ม)"
+
+
 async def record_group_message(
     group_id: str,
     line_user_id: str | None,
     sender_name: str,
     text: str,
+    *,
+    line: Any = None,
+    settings: Any = None,
+    username: str | None = None,
 ) -> bool:
     """Store a LINE group message ONLY if an admin has enabled that group."""
     if not group_id or not text or not await is_group_enabled(group_id):
         return False
+    account_name = _clean_text(sender_name or "", 80)
+    display = await group_member_display_name(group_id, line_user_id, line=line, settings=settings)
+    if not display:
+        display = (_short_line_user(line_user_id) if _unknown_group_sender(account_name, line_user_id)
+                   else account_name)
     links = URL_RE.findall(text)[:10]
     rec = {
         "group_id": str(group_id),
         "line_user_id": line_user_id,
-        "sender": _clean_text(sender_name or "สมาชิก", 80),
+        "sender": _clean_text(display or "สมาชิก", 80),
         "text": _clean_text(text, 800),
         "links": links,
         "ts": _now_iso(),
     }
-    await db.log_chat(json.dumps(rec, ensure_ascii=False), None, line_user_id, None, GROUP_MSG_EVENT)
+    if username:
+        rec["username"] = _clean_text(username, 80)
+    if account_name and account_name != display and not _unknown_group_sender(account_name, line_user_id):
+        rec["account_name"] = account_name
+
+    # db.log_chat stores at most 2,000 characters; keep the JSON valid within that limit.
+    def dump() -> str:
+        return json.dumps(rec, ensure_ascii=False)
+
+    while len(dump()) > 2000:
+        excess = len(dump()) - 2000
+        if len(rec["text"]) > 160:
+            rec["text"] = rec["text"][:max(160, len(rec["text"]) - excess)]
+        elif len(rec["links"]) > 1:
+            rec["links"].pop()
+        elif rec["text"]:
+            rec["text"] = rec["text"][:max(0, len(rec["text"]) - excess)]
+        elif rec.get("account_name") or rec.get("username"):
+            rec.pop("account_name", None)
+            rec.pop("username", None)
+        elif rec["links"]:
+            rec["links"] = []
+        else:
+            break
+    await db.log_chat(dump(), None, line_user_id, None, GROUP_MSG_EVENT)
     return True
 
 
@@ -1233,20 +1516,171 @@ async def summarize_group(group_id: str, settings: Any, *, limit: int = 50) -> d
     return {"enabled": True, "summary": ai_summary, "links": links[:10], "count": len(msgs)}
 
 
-async def search_group_links(group_id: str, query: str = "") -> list[dict[str, Any]]:
-    msgs = await get_group_messages(group_id, limit=200)
-    q_low = (query or "").strip().lower()
-    out = []
-    for m in reversed(msgs):
-        m_links = m.get("links") or []
-        if not m_links:
+async def search_group_links(
+    group_id: str,
+    query: str = "",
+    *,
+    settings: Any = None,
+    now: datetime | None = None,
+    filters: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    f = filters if filters is not None else parse_group_link_query(query, now=now)
+    rows = await db.fetch_all(
+        "SELECT id, created_at, raw_query FROM chatbot_logs "
+        "WHERE response_type=%s AND strpos(raw_query, %s) > 0 ORDER BY id DESC",
+        (GROUP_MSG_EVENT, json.dumps({"group_id": str(group_id)}, ensure_ascii=False)[1:-1]),
+    )
+    msgs: list[dict[str, Any]] = []
+    for row in rows:
+        try:
+            d = json.loads(row["raw_query"] or "{}")
+        except (TypeError, ValueError):
             continue
-        hay = (str(m.get("text") or "") + " " + " ".join(m_links)).lower()
-        if q_low and q_low not in hay:
+        if isinstance(d, dict) and str(d.get("group_id") or "") == str(group_id):
+            if not d.get("ts") and row.get("created_at"):
+                d["ts"] = row["created_at"]
+            msgs.append(d)
+
+    # At most the latest 2,000 stored messages in this group.
+    msgs = msgs[:2000]
+    link_msgs = [m for m in msgs if m.get("links")]
+    uids = list({str(m["line_user_id"]) for m in link_msgs if m.get("line_user_id")})
+    users: dict[str, dict[str, Any]] = {}
+    if uids:
+        user_rows = await db.fetch_all(
+            "SELECT line_user_id, username, full_name FROM users WHERE line_user_id = ANY(%s)",
+            (uids,),
+        )
+        users = {str(u["line_user_id"]): u for u in user_rows}
+
+    known: dict[str, str] = {}
+    for m in msgs:
+        uid = str(m.get("line_user_id") or "")
+        name = str(m.get("sender") or "")
+        if uid and not _unknown_group_sender(name, uid):
+            known.setdefault(uid, name)
+
+    # Resolve legacy messages that were stored before display names were captured.
+    missing: list[str] = []
+    for m in link_msgs:
+        uid = str(m.get("line_user_id") or "")
+        if uid and _unknown_group_sender(m.get("sender"), uid) and uid not in missing:
+            missing.append(uid)
+
+    resolved: dict[str, str] = {}
+
+    async def resolve(uid: str) -> None:
+        if uid in resolved or not uid:
+            return
+        if known.get(uid):
+            resolved[uid] = known[uid]
+            return
+        u = users.get(uid) or {}
+        account = u.get("full_name") or u.get("username")
+        profile = await group_member_display_name(group_id, uid, settings=settings)
+        resolved[uid] = profile or str(account or _short_line_user(uid))
+
+    # Fetch legacy profiles concurrently, with a bounded number of requests.
+    sem = asyncio.Semaphore(5)
+
+    async def bounded(uid: str) -> None:
+        async with sem:
+            await resolve(uid)
+
+    await asyncio.gather(*(bounded(uid) for uid in missing[:20]))
+
+    def sender_info(m: dict[str, Any]) -> tuple[str, list[str]]:
+        uid = str(m.get("line_user_id") or "")
+        stored = str(m.get("sender") or "")
+        u = users.get(uid) or {}
+        display = stored
+        if _unknown_group_sender(stored, uid):
+            display = resolved.get(uid) or str(u.get("full_name") or u.get("username") or _short_line_user(uid))
+        aliases = [stored, display, str(m.get("username") or ""), str(m.get("account_name") or ""),
+                   str(u.get("username") or ""), str(u.get("full_name") or "")]
+        return display, [a.casefold() for a in aliases if a]
+
+    prepared = [(m, *sender_info(m)) for m in link_msgs]
+
+    sender = str(f.get("sender") or "")
+    keyword = str(f.get("keyword") or "")
+    # Support unquoted multi-word names when the stored names confirm the longer match.
+    tail = f.get("_sender_tail") or []
+    if sender and tail:
+        all_aliases = [a for _, _, aliases in prepared for a in aliases]
+        for count in range(len(tail), 0, -1):
+            candidate = " ".join([sender, *tail[:count]])
+            if any(candidate.casefold() in a for a in all_aliases):
+                sender = candidate
+                idx = int(f.get("_sender_index", 0))
+                kw = list(f.get("_keywords") or [])
+                keyword = " ".join(kw[:idx] + kw[idx + count:])
+                f["sender"] = sender
+                f["keyword"] = keyword
+                f["filters"] = [
+                    *([f"คำค้น: {keyword}"] if keyword else []),
+                    f"ผู้ส่ง: {sender}",
+                    *[x for x in f.get("filters", []) if x.startswith("วันที่:")],
+                ]
+                break
+
+    limit = 10 if f.get("bare") else 15
+    terms = keyword.casefold().split()
+    candidates: list[tuple[datetime, int, dict[str, Any]]] = []
+    order = 0
+    for m, display, aliases in prepared:
+        dt = _link_datetime(m.get("ts"))
+        if f.get("start") is not None or f.get("end") is not None:
+            if dt is None:
+                continue
+            if f.get("start") is not None and dt.date() < f["start"]:
+                continue
+            if f.get("end") is not None and dt.date() > f["end"]:
+                continue
+        if sender and not any(sender.casefold() in a for a in aliases):
             continue
-        for u in m_links:
-            out.append({"url": u, "sender": m.get("sender"), "ts": m.get("ts"), "context": str(m.get("text") or "")[:100]})
-    return out[:15]
+        text = str(m.get("text") or "")
+        links = [str(u) for u in (m.get("links") or []) if u]
+        hay = (text + " " + " ".join(links)).casefold()
+        if terms and not all(t in hay for t in terms):
+            continue
+        for url in links:
+            order -= 1
+            candidates.append((
+                dt or datetime.min.replace(tzinfo=timezone.utc),
+                order,
+                {"url": url, "sender": display, "ts": dt.isoformat() if dt else "",
+                 "context": _link_snippet(text, keyword)},
+            ))
+    candidates.sort(key=lambda c: (c[0], c[1]), reverse=True)
+    return [c[2] for c in candidates[:limit]]
+
+
+def format_group_links(found: list[dict[str, Any]], filters: dict[str, Any]) -> list[str]:
+    if not found:
+        return [f"ไม่พบลิงก์ที่ตรงกันในกลุ่มนี้ครับ\nตัวกรองที่ใช้: {_describe_link_filters(filters)}"]
+    blocks = [f"🔗 ลิงก์ที่พบ {len(found)} รายการ"]
+    for i, x in enumerate(found, 1):
+        dt = _link_datetime(x.get("ts"))
+        when = f"{_format_link_date(dt)} {dt:%H:%M}" if dt else "ไม่ทราบวันที่"
+        lines = [f"{i}) {when} · {x.get('sender') or 'สมาชิก'}"]
+        if x.get("context"):
+            lines.append(f'   "{x["context"]}"')
+        lines.append(f"   {x['url']}")
+        blocks.append("\n".join(lines))
+
+    messages: list[str] = []
+    current = ""
+    for block in blocks:
+        joined = current + ("\n\n" if current else "") + block
+        if len(joined.encode("utf-16-le")) // 2 > 4800 and current:
+            messages.append(current)
+            current = block
+        else:
+            current = joined
+    if current:
+        messages.append(current)
+    return messages[:5]
 
 
 # ==================================================================
@@ -1744,11 +2178,12 @@ async def try_handle_line_text(
             return [flex.text_message("\n\n".join(lines)[:4500])]
         if raw.startswith("หาลิงก์"):
             q = raw[len("หาลิงก์"):].strip()
-            found = await search_group_links(group_id, q)
-            if not found:
-                return [flex.text_message("ไม่พบลิงก์ที่ตรงกันในกลุ่มนี้ครับ")]
-            lines = [f"• {x['url']} ({x['sender']})" for x in found[:10]]
-            return [flex.text_message("🔗 ลิงก์ที่พบในกลุ่ม:\n" + "\n".join(lines))]
+            try:
+                filters = parse_group_link_query(q)
+                found = await search_group_links(group_id, q, settings=settings, filters=filters)
+            except SecretaryError as exc:
+                return [flex.text_message(exc.message)]
+            return [flex.text_message(part) for part in format_group_links(found, filters)]
 
     # Helper to check ai.secretary permission
     async def _require_sec() -> list[dict[str, Any]] | None:
@@ -2108,7 +2543,14 @@ async def try_handle_line_text(
             "1. เชิญบอทเข้ากลุ่มงานที่ต้องการ\n"
             "2. ให้แอดมินพิมพ์ 'เปิดกลุ่มงาน' ในกลุ่มนั้น (บอทจะเก็บข้อความเฉพาะกลุ่มที่แอดมินเปิดเท่านั้น)\n"
             "3. พิมพ์ 'สรุปกลุ่ม' เพื่อให้ AI สรุปแชทและงานที่ต้องทำ\n"
-            "4. พิมพ์ 'หาลิงก์ <คำค้น>' เพื่อค้นหาลิงก์เก่าในกลุ่ม"
+            "4. พิมพ์ 'หาลิงก์' เพื่อดูลิงก์ล่าสุด 10 ลิงก์ หรือค้นหาลิงก์ตามคำค้น ผู้ส่ง และวันที่\n"
+            "   • หาลิงก์ drive\n"
+            "   • หาลิงก์ จาก Aor (ค้นชื่อผู้ส่งหรือชื่อผู้ใช้)\n"
+            "   • หาลิงก์ drive จาก Aor สัปดาห์นี้ (แสดงสูงสุด 15 ลิงก์ล่าสุด)\n"
+            "   • ใช้วันที่ได้: วันนี้, เมื่อวาน, สัปดาห์นี้, เดือนนี้ เช่น หาลิงก์ เมื่อวาน\n"
+            "   • หาลิงก์ 01/01/2570 หรือ หาลิงก์ 01/01/2027\n"
+            "   • หาลิงก์ 01/01/2570-07/01/2570 (ค้นช่วงวันที่)\n"
+            "   หากชื่อผู้ส่งมีหลายคำ ให้ใส่ในเครื่องหมายคำพูด เช่น หาลิงก์ จาก \"Aor Smith\""
         )]
 
     return None

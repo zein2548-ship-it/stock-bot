@@ -5482,7 +5482,11 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
                 try:
                     _gu = await db.get_user_by_line_id(line_user_id) if line_user_id else None
                     _sname = (_gu.get("full_name") or _gu.get("username")) if _gu else (str(line_user_id or "สมาชิก")[:10])
-                    await secretary.record_group_message(str(source["groupId"]), line_user_id, str(_sname), _gtxt)
+                    await secretary.record_group_message(
+                        str(source["groupId"]), line_user_id, str(_sname), _gtxt,
+                        line=line, settings=s if line is not None else None,
+                        username=str(_gu["username"]) if _gu and _gu.get("username") else None,
+                    )
                 except Exception:
                     log.debug("group message log skipped", exc_info=True)
         return await handle_text(event, line_user_id, s)

@@ -73,6 +73,30 @@ class LineClient:
             return False
         return True
 
+    async def get_group_member_profile(self, group_id: str, user_id: str) -> str | None:
+        """Return the display name of a LINE group member, or None if unavailable."""
+        if not group_id or not user_id:
+            return None
+        from urllib.parse import quote
+
+        url = (
+            f"{LINE_API}/v2/bot/group/{quote(str(group_id), safe='')}"
+            f"/member/{quote(str(user_id), safe='')}"
+        )
+        try:
+            resp = await self._client.get(
+                url, headers={"Authorization": f"Bearer {self._token}"}, timeout=3.0
+            )
+            if resp.status_code != 200:
+                log.info("LINE group member profile returned %s", resp.status_code)
+                return None
+            data = resp.json()
+            name = data.get("displayName") if isinstance(data, dict) else None
+            return name.strip() if isinstance(name, str) and name.strip() else None
+        except (httpx.HTTPError, ValueError) as exc:
+            log.info("LINE group member profile unavailable: %s", type(exc).__name__)
+            return None
+
     async def verify_id_token(self, id_token: str, client_id: str) -> dict[str, Any] | None:
         """Verify a LIFF/LINE Login ID token. Returns claims (incl. 'sub' = LINE user id) or None."""
         if not id_token or not client_id:
