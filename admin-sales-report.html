@@ -498,7 +498,7 @@
       try { me = await api("/api/admin/sales-report/me"); }
       catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; return; }
       $("loginView").hidden = true; $("dashView").hidden = false;
-      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("whoAmI").textContent = me.user.fullName + " (" + (me.user.groupLabel || me.user.role) + ")";
       syncPickers(me.today);
       $("fromPicker").value = me.today; $("toPicker").value = me.today;
       var url = new URLSearchParams(window.location.search);

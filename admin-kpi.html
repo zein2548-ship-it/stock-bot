@@ -329,7 +329,7 @@
       try { me = await api("/api/admin/kpi/me"); }
       catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; return; }
       $("loginView").hidden = true; $("dashView").hidden = false;
-      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("whoAmI").textContent = me.user.fullName + " (" + (me.user.groupLabel || me.user.role) + ")";
       $("dFrom").value = me.today; $("dTo").value = me.today;
       $("mgrFilters").hidden = !me.canViewAll;
       if (me.canViewAll) {

@@ -236,7 +236,7 @@
       try {
         var me = await api("/api/me/permissions");
         $("loginView").hidden = true; $("dashView").hidden = false;
-        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + me.user.role + ")";
+        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + (me.user.groupLabel || me.user.role) + ")";
         if (window.refreshAdminNav) window.refreshAdminNav();
         await loadAll();
       } catch (_) { $("loginView").hidden = false; $("dashView").hidden = true; }

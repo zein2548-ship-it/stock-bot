@@ -189,6 +189,14 @@
       .cat-group { break-inside: avoid-page; border-color: #94a3b8; }
       .cat-group > summary { background: #f1f5f9 !important; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
     }
+      body.category-report-only #panelCatalog,
+    body.category-report-only #tabBtnCatalog,
+    body.category-report-only #addBtn,
+    body.category-report-only #fabAdd,
+    body.category-report-only #importBtn,
+    body.category-report-only #catManageBtn,
+    body.category-report-only #imageMaintenance { display: none !important; }
+    @media print { #categoryReportOnlyNotice { display: none !important; } }
   </style>
 </head>
 <body>
@@ -243,6 +251,7 @@
       </div>
     </nav>
     <main class="page">
+      <div id="categoryReportOnlyNotice" class="banner" role="status" hidden style="margin-bottom:14px;padding:12px 16px;background:#fffbeb;color:#92400e;border:1px solid #fcd34d;border-radius:10px">คุณมีสิทธิ์ดูรายงานหมวดสินค้าเท่านั้น หากต้องการแก้ไขสินค้าและรูป ให้ผู้ดูแลระบบเปิดสิทธิ์ 'แก้ไขสินค้า' ให้กลุ่มของคุณ</div>
       <div class="prod-tabs" role="tablist" aria-label="มุมมองหน้าสินค้า">
         <button id="tabBtnCatalog" data-perm-any="products.edit,products.delete" type="button" class="prod-tab active" role="tab" aria-selected="true" data-tab="catalog">🏷️ จัดการสินค้า</button>
         <button id="tabBtnReport" data-perm="reports.category" type="button" class="prod-tab" role="tab" aria-selected="false" data-tab="report">📊 รายงานตามหมวดหมู่</button>
@@ -583,6 +592,9 @@
       // ---------------------------------------------------------- views
       function showLogin(message) {
         state.me = null;
+        state.categoryReportOnly = false;
+        document.body.classList.remove("category-report-only");
+        $("categoryReportOnlyNotice").hidden = true;
         $("dashView").hidden = true;
         $("loginView").hidden = false;
         showBanner("loginError", message || "");
@@ -592,10 +604,9 @@
       function showDash() {
         $("loginView").hidden = true;
         $("dashView").hidden = false;
-        var labels = { admin: "admin", warehouse: "พนักงานคลัง", sales: "ฝ่ายขาย" };
         $("whoAmI").textContent = (state.me.full_name || state.me.username);
         var badge = $("roleBadge");
-        if (badge) badge.textContent = labels[state.me.role] || state.me.role || "";
+        if (badge) badge.textContent = state.me.groupLabel || "";
         var isAdmin = state.me.role === "admin";
         if ($("navStock")) $("navStock").hidden = !isAdmin;
         if ($("navUsers")) $("navUsers").hidden = !isAdmin;
@@ -629,6 +640,7 @@
       }
 
       async function loadCategories() {
+        if (state.categoryReportOnly) return;
         var data = await api("/api/admin/categories");
         state.categories = data.categories || [];
         fillCategorySelect($("catFilter"), true);
@@ -636,6 +648,7 @@
       }
 
       async function loadProducts() {
+        if (state.categoryReportOnly) return;
         var data = await api("/api/admin/catalog" + qs({
           search: $("searchBox").value, category_id: $("catFilter").value,
           missing_image: state.missingOnly ? "true" : "", limit: 1000
@@ -665,7 +678,30 @@
         return img;
       }
 
+      function isCategoryReportOnly(data) {
+        var p = data && data.permissions;
+        if (!p || !data.user || data.user.role === "admin") return false;
+        return !!p["reports.category"] &&
+          !["products.edit", "products.delete", "products.import", "products.categories"].some(function (k) { return !!p[k]; });
+      }
+      async function loadProductsMe() {
+        try {
+          return await api("/api/admin/me");
+        } catch (err) {
+          if (err.status !== 403) throw err;
+          var access = await api("/api/me/permissions").catch(function () { return null; });
+          if (!isCategoryReportOnly(access)) throw err;
+          return {
+            ok: true, user: access.user, permissions: access.permissions,
+            canEditProducts: false, canDeleteProducts: false,
+            canManageLogistics: !!(access.permissions["logistics.manage"]),
+            storageUploadEnabled: true
+          };
+        }
+      }
+
       function canEdit() {
+        if (state.categoryReportOnly) return false;
         if (!state.me) return true;
         if (state.me.role === "admin") return true;
         if (typeof state.me.canEditProducts === "boolean") return state.me.canEditProducts;
@@ -678,6 +714,35 @@
       }
 
       function applyPerms() {
+        var reportOnly = !!state.categoryReportOnly;
+        document.body.classList.toggle("category-report-only", reportOnly);
+        $("categoryReportOnlyNotice").hidden = !reportOnly;
+        ["addBtn", "fabAdd", "importBtn", "catManageBtn", "tabBtnCatalog"].forEach(function (id) {
+          var control = $(id);
+          if (!control) return;
+          if (reportOnly) {
+            control.disabled = true;
+            control.hidden = true;
+            control.setAttribute("data-report-disabled", "1");
+          } else if (control.getAttribute("data-report-disabled")) {
+            control.disabled = false;
+            control.removeAttribute("data-report-disabled");
+          }
+        });
+        if (reportOnly) {
+          $("panelCatalog").hidden = true;
+          $("imageMaintenance").hidden = true;
+          document.querySelectorAll("#panelCatalog input, #panelCatalog select, #panelCatalog button, #panelCatalog textarea").forEach(function (c) {
+            if (!c.disabled) { c.disabled = true; c.setAttribute("data-report-catalog-disabled", "1"); }
+          });
+          window.dispatchEvent(new CustomEvent("products-report-only"));
+          return;
+        }
+        document.querySelectorAll("[data-report-catalog-disabled]").forEach(function (c) {
+          c.disabled = false;
+          c.removeAttribute("data-report-catalog-disabled");
+        });
+        if ($("panelReport").hidden) $("panelCatalog").hidden = false;
         var show = canEdit();
         $("addBtn").hidden = !show;
         $("fabAdd").hidden = !show;
@@ -870,6 +935,7 @@
 
       // ---------------------------------------------------------- dialogs
       function openDialog(id) {
+        if (state.categoryReportOnly && id !== "specDialog") return;
         var d = $(id);
         if (typeof d.showModal === "function") { if (!d.open) d.showModal(); }
         else d.setAttribute("open", "");
@@ -1112,10 +1178,11 @@
         $("loginBtn").disabled = true;
         try {
           var data = await api("/api/admin/login", { method: "POST", body: { username: username, password: password } });
-          var meData = await api("/api/admin/me");
-          state.me = Object.assign({}, meData.user, { canEditProducts: meData.canEditProducts, canDeleteProducts: meData.canDeleteProducts });
+          var meData = await loadProductsMe();
+          state.categoryReportOnly = isCategoryReportOnly(meData);
+          state.me = Object.assign({}, meData.user, { groupLabel: meData.groupLabel || meData.user.groupLabel, canEditProducts: meData.canEditProducts, canDeleteProducts: meData.canDeleteProducts });
           state.canLogistics = meData.canManageLogistics !== false;
-          if (meData.canEditProducts === false && meData.canDeleteProducts === false && meData.canManageLogistics) { location.replace("/admin/logistics"); return; }
+          if (!state.categoryReportOnly && meData.canEditProducts === false && meData.canDeleteProducts === false && meData.canManageLogistics) { location.replace("/admin/logistics"); return; }
           state.storageEnabled = !!meData.storageUploadEnabled;
           $("loginPassword").value = "";
           showDash();
@@ -1237,12 +1304,13 @@
       // ---------------------------------------------------------- boot
       (async function boot() {
         try {
-          var data = await api("/api/admin/me");
-          state.me = Object.assign({}, data.user, { canEditProducts: data.canEditProducts, canDeleteProducts: data.canDeleteProducts });
+          var data = await loadProductsMe();
+          state.categoryReportOnly = isCategoryReportOnly(data);
+          state.me = Object.assign({}, data.user, { groupLabel: data.groupLabel || data.user.groupLabel, canEditProducts: data.canEditProducts, canDeleteProducts: data.canDeleteProducts });
           state.canLogistics = data.canManageLogistics !== false;
           state.storageEnabled = !!data.storageUploadEnabled;
           // UO-19: logistics-only accounts (no product permission) go to the logistics page
-          if (data.canEditProducts === false && data.canDeleteProducts === false) {
+          if (!state.categoryReportOnly && data.canEditProducts === false && data.canDeleteProducts === false) {
             if (data.canManageLogistics) { location.replace("/admin/logistics"); return; }
           }
           showDash();
@@ -1603,7 +1671,7 @@
       }
 
       function setTab(tab) {
-        var isRep = tab === "report";
+        var isRep = tab === "report" || document.body.classList.contains("category-report-only");
         $("panelCatalog").hidden = isRep;
         $("panelReport").hidden = !isRep;
         $("tabBtnCatalog").classList.toggle("active", !isRep);
@@ -1614,6 +1682,8 @@
         if (isRep) loadCategoryReport();
       }
 
+      window.addEventListener("products-report-only", function () { setTab("report"); });
+      if (document.body.classList.contains("category-report-only")) setTab("report");
       $("tabBtnCatalog").addEventListener("click", function () { setTab("catalog"); });
       $("tabBtnReport").addEventListener("click", function () { setTab("report"); });
       $("repApplyBtn").addEventListener("click", function () { loadCategoryReport(); });

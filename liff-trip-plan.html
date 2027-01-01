@@ -239,7 +239,7 @@
         if (group && u.group !== group) return;
         var o = document.createElement("option");
         o.value = String(u.id);
-        o.textContent = u.full_name + " (" + (u.groupName || u.role) + ")";
+        o.textContent = u.full_name + " (" + (u.groupLabel || u.groupName || u.role) + ")";
         sel.appendChild(o);
         if (o.value === previous) keep = true;
       });
@@ -568,7 +568,7 @@
       }
       $("loginView").hidden = true;
       $("dashView").hidden = false;
-      $("whoAmI").textContent = me.user.fullName + " (" + me.user.role + ")";
+      $("whoAmI").textContent = me.user.fullName + " (" + (me.user.groupLabel || me.user.role) + ")";
       $("addPlanBtn").hidden = !me.canOwn;
       todayStr = me.today || todayStr;
       selectedDate = todayStr;

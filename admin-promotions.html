@@ -366,7 +366,7 @@
       try {
         var d = await api("/api/promotions");
         $("loginView").hidden = true; $("dashView").hidden = false;
-        $("whoAmI").textContent = d.user.fullName;
+        $("whoAmI").textContent = d.user.fullName + (d.user.groupLabel ? " · " + d.user.groupLabel : "");
         state.canManage = !!d.canManage;
         state.promos = d.promotions || [];
         state.promoRecipients = d.promoRecipients || 0;

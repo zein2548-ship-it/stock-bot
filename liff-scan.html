@@ -936,7 +936,7 @@
         $("signinCard").classList.add("hidden");
         $("scanCard").classList.remove("hidden");
         var u = state.me.user || {};
-        $("who").textContent = (u.fullName || u.username || "") + " · " + (u.roleLabel || u.role || "");
+        $("who").textContent = (u.fullName || u.username || "") + " · " + (u.groupLabel || u.roleLabel || u.role || "");
         if (state.liffReady && state.inLiff) $("lineScanBtn").classList.remove("hidden");
         renderRecent();
         var code = deepLinkCode();

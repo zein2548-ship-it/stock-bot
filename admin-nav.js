@@ -5,6 +5,14 @@
   function applyPerms(data) {
     if (!data || !data.ok) return;
     window.__ME_PERMS__ = data;
+    // Pages whose own code does not populate a user header use the shared identity.
+    if (/^\/admin\/(attendance|guide)\/?$/.test(window.location.pathname || "") && data.user) {
+      var sharedWho = document.getElementById("whoAmI");
+      if (sharedWho) {
+        sharedWho.textContent = (data.user.full_name || data.user.username || "") +
+          (data.user.groupLabel ? " · " + data.user.groupLabel : "");
+      }
+    }
     var perms = data.permissions || {};
     var navItems = Array.isArray(data.nav) ? data.nav : [];
     var curPath = (window.location.pathname || "").replace(/\/+$/, "") || "/";

@@ -619,7 +619,8 @@
     function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
     function showDash() {
       $("loginView").hidden = true; $("dashView").hidden = false;
-      $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.roleLabel ? " · " + state.roleLabel : "");
+      var displayGroupLabel = state.displayGroupLabel || state.me.groupLabel || state.roleLabel || "";
+      $("whoAmI").textContent = (state.me.full_name || state.me.username) + (displayGroupLabel ? " · " + displayGroupLabel : "");
       document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
       document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
       document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });
@@ -629,7 +630,7 @@
       var me = await api("/api/admin/quote/me");
       state.me = me.user; state.isAdmin = !!me.isAdmin; state.today = me.today;
       state.canLogi = !!me.canManageLogistics; state.canProducts = !!me.canManageProducts; state.canOcr = !!me.canManageOcr;
-      state.roleLabel = me.roleLabel;
+      state.roleLabel = me.roleLabel; state.displayGroupLabel = me.groupLabel || me.user.groupLabel || me.roleLabel;
     }
 
     /* ---------- list ---------- */

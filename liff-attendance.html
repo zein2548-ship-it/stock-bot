@@ -527,7 +527,7 @@
         state.user = data.user;
         state.checkinToken = data.checkinToken || "";
         state.maxAccuracyM = data.maxAccuracyM || 200;
-        $("userLabel").textContent = (data.user.fullName || data.user.username) + " (" + data.user.roleLabel + ")";
+        $("userLabel").textContent = (data.user.fullName || data.user.username) + " (" + (data.user.groupLabel || data.user.roleLabel || "") + ")";
         renderToday(data.todayRecords || []);
         if (!data.canCheckin) {
           showBanner("⛔ บัญชีของคุณไม่มีสิทธิ์" + MODE_TEXT[state.checkinType].action + " (ผู้ดูแลระบบปิดสิทธิ์ไว้)", "error");

@@ -275,7 +275,7 @@
       }
       function showDash() {
         $("loginView").hidden = true; $("forbiddenView").hidden = true; $("dashView").hidden = false;
-        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.groupLabel ? " · " + state.me.groupLabel : "");
       }
 
       function actorText(it) {

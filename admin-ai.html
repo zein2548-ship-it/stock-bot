@@ -330,7 +330,7 @@
         if (!me.user || me.user.role !== "admin") throw new Error("admin only");
         $("loginView").hidden = true;
         $("dashView").hidden = false;
-        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + me.user.role + ")";
+        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + (me.user.groupLabel || me.user.role) + ")";
         if (window.refreshAdminNav) window.refreshAdminNav();
         await load();
       } catch (_) {

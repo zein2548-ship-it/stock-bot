@@ -264,7 +264,8 @@
       function showLogin(msg) { state.me = null; $("dashView").hidden = true; $("loginView").hidden = false; showBanner("loginError", msg || ""); $("loginPassword").value = ""; }
       function showDash() {
         $("loginView").hidden = true; $("dashView").hidden = false;
-        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.roleLabel ? " · " + state.me.roleLabel : "");
+        var displayGroupLabel = state.me.groupLabel || state.me.roleLabel || "";
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (displayGroupLabel ? " · " + displayGroupLabel : "");
         document.querySelectorAll("[data-nav=admin]").forEach(function (a) { a.hidden = !state.isAdmin; });
         document.querySelectorAll("[data-nav=products]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canProducts); });
         document.querySelectorAll("[data-nav=logistics]").forEach(function (a) { a.hidden = !(state.isAdmin || state.canLogi); });

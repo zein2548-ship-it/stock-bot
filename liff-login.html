@@ -148,7 +148,7 @@
           document.getElementById("password").value = "";
           setSession(data.sessionToken);
           var linked = data.lineLinked ? " และผูกกับบัญชี LINE แล้ว" : " (ยังไม่ได้ผูกบัญชี LINE)";
-          setMsg("เข้าสู่ระบบสำเร็จ ✅ " + (data.user ? data.user.fullName : "") + linked, "ok");
+          setMsg("เข้าสู่ระบบสำเร็จ ✅ " + (data.user ? data.user.fullName + (data.user.groupLabel ? " · " + data.user.groupLabel : "") : "") + linked, "ok");
           form.classList.add("hidden");
           logoutBtn.classList.remove("hidden");
           if (inLiff) closeBtn.classList.remove("hidden");

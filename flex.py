@@ -868,7 +868,8 @@ def menu_card(
     tips: list[str] | None = None,
 ) -> dict[str, Any]:
     role = user.get("role") or "viewer"
-    role_label = group_label or {"admin": "ผู้ดูแลระบบ", "warehouse": "พนักงานคลัง", "sales": "ฝ่ายขาย", "viewer": "ผู้ดูข้อมูล"}.get(role, role)
+    from app import permissions
+    role_label = group_label or permissions.user_group_label(user)
     name = user.get("full_name") or user.get("username") or "-"
 
     if sections is not None:

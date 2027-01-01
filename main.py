@@ -277,13 +277,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await db.create_session(user["id"], hash_token(token), s.session_ttl_hours, platform, device)
         login_limiter.reset(key)
 
+        await permissions.ensure_loaded()
         return JSONResponse(
             {
                 "ok": True,
                 "sessionToken": token,
                 "expiresInHours": s.session_ttl_hours,
                 "lineLinked": bool(line_user_id),
-                "user": {"username": user["username"], "fullName": user["full_name"], "role": user["role"]},
+                "user": {"username": user["username"], "fullName": user["full_name"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -389,7 +390,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {"ok": True, "branchAccess": branches.user_branch_summary(dict(target), permissions.user_group_id(int(target["id"])) or target["role"]),
                 "branchConfig": _uo53_branch_config(),
                 "user": {"id": target["id"], "username": target["username"],
-                                     "full_name": target.get("full_name"), "role": target["role"],
+                                     "full_name": target.get("full_name"), "role": target["role"], "groupLabel": permissions.user_group_label(target),
                                      "is_active": bool(target.get("is_active", True))},
                 "items": items, "features": permissions.features_public(),
                 "group": permissions.user_group_id(int(target["id"])),
@@ -466,7 +467,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         for g in groups:
             ids = set(members.get(g["id"], []))
             g["members"] = [{"id": u["id"], "username": u["username"], "full_name": u.get("full_name"),
-                             "role": u["role"]} for u in users if int(u["id"]) in ids]
+                             "role": u["role"], "groupLabel": permissions.user_group_display(u)} for u in users if int(u["id"]) in ids]
             g["memberCount"] = len(g["members"])
         builtin = []
         for role in permissions.ROLES:
@@ -551,7 +552,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "id": int(u["id"]),
                     "username": u["username"],
                     "full_name": u.get("full_name") or u["username"],
-                    "role": u["role"],
+                    "role": u["role"], "groupLabel": permissions.user_group_display(u),
                     "aiEnabled": await ai_agent.is_user_ai_enabled(int(u["id"])),
                 })
         return {"ok": True, **cfg, "usage": usage, "eligibleUsers": eligible}
@@ -920,7 +921,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         resp = JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
-                                  "full_name": user["full_name"], "role": user["role"]}},
+                                  "full_name": user["full_name"], "role": user["role"], "groupLabel": permissions.user_group_label(user)}},
             headers={"Cache-Control": "no-store"},
         )
         resp.set_cookie(
@@ -956,7 +957,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await permissions.ensure_loaded()
         return JSONResponse(
             {"ok": True, "user": {"id": user["id"], "username": user["username"],
-                                  "full_name": user["full_name"], "role": user["role"]},
+                                  "full_name": user["full_name"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
              "canManageUsers": is_admin, "canManageStock": permissions.can(user, "stock.web"),
              "permissions": {f["key"]: permissions.can(user, f["key"]) for f in permissions.FEATURES},
              "canManageProducts": bool(user.get("can_edit_products")),
@@ -965,7 +966,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
              "canManageLogistics": bool(_can_logi),
              "canManageOcr": bool(await db.can_manage_ocr(user)),
              "canViewCost": bool(await db.can_view_cost(user)),
-             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled},
             headers={"Cache-Control": "no-store"},
         )
@@ -2018,7 +2019,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "username": user["username"],
                 "fullName": user.get("full_name") or user["username"],
                 "role": user["role"],
-                "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+                "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             },
             "canCheckin": can_checkin,
             "checkinToken": token,
@@ -2144,13 +2145,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "uniqueUsers": len({int(r["user_id"]) for r in active_recs}),
             "voided": sum(1 for r in recs if r.get("voided")),
         }
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True,
             "records": recs,
             "dailySummary": daily,
             "stats": stats,
             "users": [
-                {"id": int(u["id"]), "username": u["username"], "fullName": u.get("full_name") or u["username"], "role": u["role"]}
+                {"id": int(u["id"]), "username": u["username"], "fullName": u.get("full_name") or u["username"], "role": u["role"], "groupLabel": permissions.user_group_display(u)}
                 for u in users_all
             ],
         }, headers={"Cache-Control": "no-store"})
@@ -2242,7 +2244,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 if u.get("is_active"):
                     g = sales_suite.trip_user_group(dict(u))
                     staff.append({"id": int(u["id"]), "username": u["username"],
-                                  "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                                  "full_name": u.get("full_name") or u["username"], "role": u["role"], "groupLabel": permissions.user_group_display(u),
                                   "group": g["key"], "groupName": g["name"]})
             groups = sales_suite.trip_groups()
         return JSONResponse({
@@ -2252,7 +2254,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "id": int(user["id"]),
                 "username": user["username"],
                 "fullName": user.get("full_name") or user["username"],
-                "role": user["role"],
+                "role": user["role"], "groupLabel": permissions.user_group_label(user),
             },
             "canOwn": can_own,
             "canViewAll": can_all,
@@ -2414,7 +2416,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             promo_recipients = sum(1 for u in all_line if permissions.can(u, "promo.view"))
         return JSONResponse({
             "ok": True,
-            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "canManage": can_manage,
             "promotions": promos,
             "promoRecipients": promo_recipients,
@@ -2533,7 +2535,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         has_line = bool((full_user or {}).get("line_user_id"))
         return JSONResponse({
             "ok": True,
-            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"], "hasLineLinked": has_line},
+            "user": {"id": int(user["id"]), "username": user["username"], "fullName": user.get("full_name") or user["username"], "role": user["role"], "groupLabel": permissions.user_group_label(user), "hasLineLinked": has_line},
             "settings": cfg,
             "usage": usage,
             "history": history,
@@ -2598,10 +2600,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def scan_me(request: Request, authorization: str | None = Header(default=None)) -> JSONResponse:
         user, mode = await require_scan_user(request, authorization)
         p = await _scan_permissions(user)
+        await permissions.ensure_loaded()
         return JSONResponse({"ok": True, "authMode": mode,
                              "user": {"id": user["id"], "username": user["username"],
-                                      "fullName": user.get("full_name"), "role": user["role"],
-                                      "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"])},
+                                      "fullName": user.get("full_name"), "role": user["role"], "groupLabel": permissions.user_group_label(user),
+                                      "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),},
                              "permissions": {k: v for k, v in p.items() if k != "warehouses"},
                              "warehouses": p["warehouses"]}, headers={"Cache-Control": "no-store"})
 
@@ -2635,6 +2638,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         min_level = int(product.get("min_stock_level") or 0)
         image = flex.product_image(product)
         price = product.get("sale_price")
+        await permissions.ensure_loaded()
         body = {
             "ok": True, "found": True, "code": q, "matchedBy": matched_by, "authMode": mode,
             "product": {
@@ -2652,7 +2656,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "permissions": {k: v for k, v in p.items() if k != "warehouses"},
             "warehouses": p["warehouses"],
             "suggestedRef": {"receive": _scan_ref("IN"), "deduct": _scan_ref("OUT"), "transfer": _scan_ref("TR")},
-            "user": {"username": user["username"], "role": user["role"]},
+            "user": {"username": user["username"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
         }
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
@@ -2998,11 +3002,12 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     async def admin_logistics_me(request: Request) -> JSONResponse:
         user, is_admin = await _logistics_me(request)
         product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        await permissions.ensure_loaded()
         return JSONResponse({"ok": True, "user": {"id": user["id"], "username": user["username"],
-                                                  "full_name": user["full_name"], "role": user["role"]},
+                                                  "full_name": user["full_name"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
                              "isAdmin": is_admin, "canManageLogistics": user["canManageLogistics"],
                              "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
-                             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+                             "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
                              "storageUploadEnabled": request.app.state.settings.storage_upload_enabled,
                              "publicBaseUrl": _web_base(request.app.state.settings) or request.app.state.settings.public_base_url or ""},
                             headers={"Cache-Control": "no-store"})
@@ -3283,7 +3288,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for u in users:
                 g = sales_suite.trip_user_group(dict(u))
                 staff.append({"id": int(u["id"]), "username": u["username"],
-                              "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                              "full_name": u.get("full_name") or u["username"], "role": u["role"], "groupLabel": permissions.user_group_display(u),
                               "group": g["key"], "groupName": g["name"]})
             groups = sales_suite.trip_groups()
         vis_wh = permissions.visible_warehouse_codes(user)
@@ -3296,7 +3301,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse({
             "ok": True,
             "user": {"id": int(user["id"]), "username": user["username"],
-                     "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+                     "fullName": user.get("full_name") or user["username"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "canOwn": can_own,
             "canViewAll": can_all,
             "canEditTargets": user.get("role") == "admin",
@@ -3405,7 +3410,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             for u in users:
                 g = sales_suite.trip_user_group(dict(u))
                 staff.append({"id": int(u["id"]), "username": u["username"],
-                              "full_name": u.get("full_name") or u["username"], "role": u["role"],
+                              "full_name": u.get("full_name") or u["username"], "role": u["role"], "groupLabel": permissions.user_group_display(u),
                               "group": g["key"], "groupName": g["name"]})
             groups = sales_suite.trip_groups()
         vis_wh = permissions.visible_warehouse_codes(user)
@@ -3420,7 +3425,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             "ok": True,
             "branches": [{"code": b["code"], "name": b["name"]} for b in branches.user_visible_branches(user)],
             "user": {"id": int(user["id"]), "username": user["username"],
-                     "fullName": user.get("full_name") or user["username"], "role": user["role"]},
+                     "fullName": user.get("full_name") or user["username"], "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "canViewAll": can_all,
             "canViewCost": can_cost,
             "staff": staff,
@@ -3551,15 +3556,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
         s: Settings = request.app.state.settings
         provider = s.effective_ocr_provider
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
-                                 "role": user["role"]},
+                                 "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "isAdmin": user["role"] == "admin",
             "canManageOcr": await db.can_manage_ocr(user),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
             "canStock": permissions.can(user, "stock.web") or user["role"] in ("admin", "warehouse"),
-            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             "aiConfigured": bool(provider), "aiProvider": provider or None,
             "aiNotice": None if provider else ocr.UNCONFIGURED_MSG,
             "storageUploadEnabled": s.storage_upload_enabled,
@@ -3767,15 +3773,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         user = await _uo21_user(request)
         product_perms = await db.get_product_permissions(int(user["id"]), user["role"])
         whs = await db.list_warehouses()
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
-                                 "role": user["role"]},
+                                 "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "isAdmin": user["role"] == "admin",
             "canManageProducts": bool(product_perms["can_edit_products"] or product_perms["can_delete_products"]),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageOcr": await db.can_manage_ocr(user),
             "rma": rma_caps(user), "stocktake": st_caps(user),
-            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             "storageUploadEnabled": request.app.state.settings.storage_upload_enabled,
             "warehouses": [{"code": w["code"], "name": w["name"]} for w in whs],
             "reasons": db.RMA_REASON_TH, "resolutions": db.RMA_RESOLUTION_TH,
@@ -4184,7 +4191,7 @@ def _admin_user_summary(u: dict[str, Any]) -> dict[str, Any]:
         "username": u["username"],
         "email": u.get("email"),
         "full_name": u["full_name"],
-        "role": u["role"],
+        "role": u["role"], "groupLabel": permissions.user_group_display(u),
         "is_active": bool(u["is_active"]),
         "line_linked": bool(u.get("line_linked")),
         "warehouse_codes": list(u.get("warehouse_codes") or []),
@@ -4987,7 +4994,8 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind == "login":
         if user:
             await _log(text, user, line_user_id, None, "login_already")
-            return [flex.text_message(f"คุณเข้าสู่ระบบอยู่แล้วในชื่อ {user['full_name']} ({flex.ROLE_LABELS.get(user['role'], user['role'])})")]
+            await permissions.ensure_loaded()
+            return [flex.text_message(f"คุณเข้าสู่ระบบอยู่แล้วในชื่อ {user['full_name']} ({permissions.user_group_label(user)})")]
         await _log(text, None, line_user_id, None, "login_prompt")
         return [flex.login_prompt_card(s.liff_url)]
 
@@ -10472,14 +10480,15 @@ def _register_uo22(app: FastAPI) -> None:
         perms = await db.get_product_permissions(int(user["id"]), user["role"])
         whs = await db.list_warehouses()
         sups = await db.list_suppliers(include_inactive=False)
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
-                                 "role": user["role"]},
+                                 "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "isAdmin": user["role"] == "admin", "canViewCost": cc, "caps": po_caps(user, cc),
             "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageOcr": await db.can_manage_ocr(user),
-            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             "warehouses": [{"code": w["code"], "name": w["name"]} for w in whs],
             "suppliers": [_supplier_out(x) for x in sups], "statuses": db.PO_STATUS_TH,
         }, headers={"Cache-Control": "no-store"})
@@ -11047,14 +11056,15 @@ def _register_uo23(app: FastAPI) -> None:
     async def ar_me(request: Request) -> JSONResponse:
         user = await _ar_view_user(request)
         perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
-                                 "role": user["role"]},
+                                 "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "isAdmin": user["role"] == "admin", "caps": ar_caps(user),
             "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageOcr": await db.can_manage_ocr(user),
-            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             "statuses": db.AR_STATUS_TH, "buckets": db.AR_BUCKET_TH, "methods": db.AR_METHOD_TH,
         }, headers={"Cache-Control": "no-store"})
 
@@ -11578,14 +11588,15 @@ def _register_uo24(app: FastAPI) -> None:
         if not caps["canView"]:
             raise _admin_error(403, QUOTE_FORBIDDEN_MSG)
         perms = await db.get_product_permissions(int(user["id"]), user["role"])
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True, "user": {"id": user["id"], "username": user["username"], "full_name": user["full_name"],
-                                 "role": user["role"]},
+                                 "role": user["role"], "groupLabel": permissions.user_group_label(user)},
             "isAdmin": user["role"] == "admin", "caps": caps,
             "canManageProducts": bool(perms["can_edit_products"] or perms["can_delete_products"]),
             "canManageLogistics": await db.can_manage_logistics(user),
             "canManageOcr": await db.can_manage_ocr(user),
-            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]),
+            "roleLabel": flex.ROLE_LABELS.get(user["role"], user["role"]), "groupLabel": permissions.user_group_label(user),
             "statuses": quotes.QUOTE_STATUS_TH, "vatModes": quotes.VAT_MODE_TH,
             "today": quotes.bkk_today().isoformat(),
         }, headers={"Cache-Control": "no-store"})
@@ -12231,11 +12242,12 @@ def _register_uo26(app: FastAPI) -> None:
         summary = db.summarize_expenses(all_claims, user_id=user_id, **flt)
         users_raw = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users ORDER BY id ASC")
         users = [{"id": u["id"], "username": u["username"], "full_name": u.get("full_name") or u["username"],
-                  "role": u["role"], "is_active": u.get("is_active", True)} for u in users_raw]
+                  "role": u["role"], "groupLabel": permissions.user_group_display(u), "is_active": u.get("is_active", True)} for u in users_raw]
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True,
             "mode": "admin",
-            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"]},
+            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"], "groupLabel": permissions.user_group_label(me)},
             "start_date": s.expense_start_date,
             "start_date_th": db.format_thai_date(s.expense_start_date),
             "categories": db.EXPENSE_CATEGORY_TH,
@@ -12390,10 +12402,11 @@ def _register_uo26(app: FastAPI) -> None:
         flt = _parse_filter_params(s, date_from, date_to, year, month, category, status, search, include_before_start)
         own_claims = await db.list_expense_claims(user_id=int(me["id"]))
         summary = db.summarize_expenses(own_claims, user_id=int(me["id"]), **flt)
+        await permissions.ensure_loaded()
         return JSONResponse({
             "ok": True,
             "mode": "self",
-            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"]},
+            "user": {"id": me["id"], "username": me["username"], "full_name": me.get("full_name"), "role": me["role"], "groupLabel": permissions.user_group_label(me)},
             "start_date": s.expense_start_date,
             "start_date_th": db.format_thai_date(s.expense_start_date),
             "categories": db.EXPENSE_CATEGORY_TH,
@@ -15685,7 +15698,7 @@ def _uo37_user_card(user: dict[str, Any], own: bool, s: Settings | None = None,
     title = "🔐 สิทธิ์ของฉัน" if own else f"🔐 สิทธิ์ของ {user.get('username')}"
     has_custom_grp = role != "admin" and permissions.user_group_id(user.get("id"))
     sub_text = (f"{user.get('full_name') or ''} · กลุ่ม {permissions.user_group_label(user)}"
-                if has_custom_grp else f"{user.get('full_name') or ''} · ตำแหน่ง {permissions.role_label(role)}")
+                if has_custom_grp else f"{user.get('full_name') or ''} · ตำแหน่ง {permissions.user_group_label(user)}")
     if not user.get("is_active", True):
         sub_text += " · ปิดใช้งาน"
     body: list[dict[str, Any]] = [

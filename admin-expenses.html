@@ -547,7 +547,7 @@
 
           $("startDateBadge").textContent = "📅 เริ่มเก็บยอดตั้งแต่ " + STATE.startDateTh;
           $("beforeStartLabel").textContent = "รวมรายการที่วันที่ใบเสร็จอยู่ก่อนวันที่เริ่มเก็บยอด (" + STATE.startDateTh + ")";
-          $("userBadge").textContent = (meta.user && (meta.user.full_name || meta.user.username)) || "";
+          $("userBadge").textContent = meta.user ? ((meta.user.full_name || meta.user.username || "") + (meta.user.groupLabel ? " · " + meta.user.groupLabel : "")) : "";
 
           if (IS_SELF) {
             $("pageTitle").textContent = "🧾 ค่าใช้จ่ายส่วนตัวของฉัน";

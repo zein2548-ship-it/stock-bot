@@ -618,7 +618,7 @@
         $("loginView").hidden = true;
         $("forbiddenView").hidden = true;
         $("dashView").hidden = false;
-        $("whoAmI").textContent = "ผู้ดูแล: " + (state.me.full_name || state.me.username);
+        $("whoAmI").textContent = (state.me.full_name || state.me.username) + (state.me.groupLabel ? " · " + state.me.groupLabel : "");
       }
 
       function handleApiError(err, bannerId) {
@@ -673,7 +673,7 @@
         }
         return choice;
       }
-      function displayGroup(u) { return u.groupLabel || builtinLabel(u.role); }
+      function displayGroup(u) { return u.groupLabel || u.groupName || builtinLabel(u.role); }
       function populateFormRole(selected) {
         var sel = $("fRole");
         clear(sel);
@@ -1916,7 +1916,7 @@
       Array.prototype.forEach.call(pick.options, function (o) {
         if (String(o.value) === String(d.user.id)) {
           o.textContent = d.user.username + " · " + (d.user.full_name || "") + " (" +
-            (d.group ? d.groupLabel : (d.roleLabel || label(d.user.role))) + ")" +
+            (d.groupLabel || d.roleLabel || label(d.user.role)) + ")" +
             (d.user.is_active === false ? " [ปิด]" : "");
         }
       });
