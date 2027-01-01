@@ -22,6 +22,8 @@ BKK_TZ = timezone(timedelta(hours=7))
 
 ESIGN_DOC_EVENT = "esign_doc"
 ESIGN_PENDING_UPLOAD_EVENT = "esign_pending_upload"
+REPAIR_EVENT = "esign_quote_repair_uo64"
+
 
 DEFAULT_EXPIRY_DAYS = 30
 MAX_SIGNATURE_BYTES = 2 * 1024 * 1024  # 2 MB
@@ -118,6 +120,152 @@ def decode_signature_data_url(data_url: str) -> bytes:
     return img_bytes
 
 
+def customer_from_draft(dc: Any) -> dict[str, Any]:
+    """Map a secretary draft customer (including legacy {'name': ...}) to quotation fields."""
+    dc = dc if isinstance(dc, dict) else {}
+    limits = {"company_name": 200, "project_name": 200, "contact_name": 200, "phone": 60,
+              "email": 200, "address": 500, "tax_id": 30}
+    out = {k: str(dc.get(k) or "").strip()[:n] or None for k, n in limits.items()}
+    if not out["company_name"]:
+        fallback = dc.get("name") or dc.get("contact_name") or "ลูกค้าทั่วไป"
+        out["company_name"] = str(fallback).strip()[:200] or "ลูกค้าทั่วไป"
+    return out
+
+
+def _empty_customer(customer: Any) -> bool:
+    return not quotes.customer_name(customer)
+
+
+_repair_done = False
+
+
+async def repair_legacy_quotes(*, force: bool = False) -> dict[str, Any]:
+    """One-time, idempotent repair of secretary quotations and their e-sign documents."""
+    global _repair_done
+    if _repair_done and not force:
+        return {"skipped": True, "quotes": 0, "docs": 0}
+
+    async with db._get_pool().connection() as conn:
+        async with conn.transaction():
+            await quotes._lock(conn)
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('esign_doc_lock'))")
+            cur = await conn.execute(
+                "SELECT id FROM chatbot_logs WHERE response_type = %s LIMIT 1", (REPAIR_EVENT,)
+            )
+            if await cur.fetchone():
+                _repair_done = True
+                return {"skipped": True, "quotes": 0, "docs": 0}
+
+            all_q = quotes._latest_map(await db._rows_of_type(quotes.QUOTE_EVENT, conn))
+            docs = await _load_all_docs(conn)
+            drafts: dict[str, dict[str, Any]] = {}
+            for d in await db._rows_of_type("sec_quote_draft", conn):
+                if d.get("draft_id"):
+                    drafts[str(d["draft_id"]).upper()] = d
+
+            recovered_names: dict[str, str] = {}
+            fixed_q = 0
+            now = _now_iso()
+            signed_qids = {
+                str(d.get("quote_id") or "")
+                for d in docs.values()
+                if not d.get("deleted") and (d.get("customer_sig") or d.get("internal_sig"))
+            }
+            for draft in drafts.values():
+                if draft.get("status") != "confirmed" or not draft.get("quote_id"):
+                    continue
+                qid = str(draft["quote_id"])
+                q = all_q.get(qid)
+                if not q or q.get("deleted"):
+                    continue
+                updated = dict(q)
+                changed = False
+                dc = draft.get("customer") if isinstance(draft.get("customer"), dict) else {}
+                if _empty_customer(q.get("customer")) and quotes.customer_name(dc):
+                    recovered = customer_from_draft(dc)
+                    existing = dict(q.get("customer") or {})
+                    for k, v in recovered.items():
+                        if not existing.get(k) and v:
+                            existing[k] = v
+                    updated["customer"] = existing
+                    if not updated.get("customer_id") and dc.get("customer_id"):
+                        updated["customer_id"] = str(dc["customer_id"])[:40]
+                    recovered_names[qid] = quotes.customer_name(existing)
+                    changed = True
+
+                # The same legacy confirmation also dropped the confirmed bill discount.
+                # Restore it only when nobody signed and the quotation was never edited.
+                draft_discount = float(draft.get("discount_value") or 0)
+                qt = quotes.quote_totals(q)
+                if (draft_discount > 0 and not float(qt.get("overall_discount_amount") or 0)
+                        and q.get("last_event") == "create" and qid not in signed_qids
+                        and q.get("items")):
+                    restored = quotes.compute_totals(
+                        q["items"], draft.get("discount_type") or "amount", draft_discount,
+                        q.get("vat_mode") or draft.get("vat_mode") or "exclude",
+                    )
+                    if abs(float(restored["grand_total"]) - float(draft.get("grand_total") or 0)) < 0.01:
+                        updated["totals"] = restored
+                        changed = True
+
+                if changed:
+                    updated["last_event"] = "repair_customer"
+                    updated["updated_at"] = quotes._now()
+                    updated["updated_by"] = "system"
+                    await db._uo21_append(conn, quotes.QUOTE_EVENT, updated, None, None)
+                    all_q[qid] = updated
+                    fixed_q += 1
+
+            fixed_d = 0
+            for did, d in docs.items():
+                if d.get("deleted") or d.get("doc_type") != "quotation":
+                    continue
+                qid = str(d.get("quote_id") or "")
+                q = all_q.get(qid)
+                if not q:
+                    continue
+                updated = dict(d)
+                grand = float(quotes.quote_totals(q).get("grand_total") or 0)
+                changed = False
+                if d.get("grand_total") is None or abs(float(d.get("grand_total") or 0) - grand) >= 0.005:
+                    updated["grand_total"] = grand
+                    changed = True
+                cname = quotes.customer_name(q.get("customer"))
+                old_name = str(d.get("customer_name") or "")
+                if cname and (qid in recovered_names or old_name in ("", "ลูกค้า")):
+                    clean = _clean_text(cname, 160)
+                    qno = d.get("quote_no") or q.get("quote_no")
+                    old_title = str(d.get("title") or "")
+                    if not old_title or old_title == f"ใบเสนอราคา {qno} - {old_name or 'ลูกค้า'}":
+                        new_title = f"ใบเสนอราคา {qno} - {clean}"
+                        if new_title != old_title:
+                            updated["title"] = new_title
+                            changed = True
+                    if clean != old_name:
+                        updated["customer_name"] = clean
+                        changed = True
+                if changed:
+                    updated["updated_at"] = now
+                    await _append_doc(conn, updated, None)
+                    fixed_d += 1
+
+            result = {"quotes": fixed_q, "docs": fixed_d, "at": now}
+            await db._uo21_append(conn, REPAIR_EVENT, result, None, None)
+    _repair_done = True
+    if fixed_q or fixed_d:
+        log.info("repaired legacy secretary quotations: quotes=%s esign_docs=%s", fixed_q, fixed_d)
+    return {"skipped": False, **result}
+
+
+async def ensure_repaired() -> None:
+    if _repair_done:
+        return
+    try:
+        await repair_legacy_quotes()
+    except Exception:
+        log.exception("legacy secretary quotation repair failed; will retry")
+
+
 async def get_or_create_for_quote(
     quote: dict[str, Any],
     actor: dict[str, Any],
@@ -148,7 +296,7 @@ async def get_or_create_for_quote(
             doc_id = _next_doc_id(latest)
             now_dt = _now_bkk()
             cust = quote.get("customer") or {}
-            cust_name = _clean_text(cust.get("name") or "ลูกค้า", 160)
+            cust_name = _clean_text(quotes.customer_name(cust) or "ลูกค้า", 160)
             branch_code = branches.normalize_branch_code(quote.get("branch_code"))
             doc: dict[str, Any] = {
                 "doc_id": doc_id,
@@ -158,7 +306,7 @@ async def get_or_create_for_quote(
                 "title": f"ใบเสนอราคา {qno} - {cust_name}",
                 "customer_name": cust_name,
                 "branch_code": branch_code,
-                "grand_total": float(quote.get("grand_total") or 0),
+                "grand_total": float(quotes.quote_totals(quote).get("grand_total") or 0),
                 "file_url": None,
                 "file_mime": None,
                 "file_name": None,
@@ -244,6 +392,7 @@ async def get_by_token(token: str) -> dict[str, Any] | None:
     tok = str(token or "").strip()
     if not tok or len(tok) < 12:
         return None
+    await ensure_repaired()
     latest = await _load_all_docs()
     for d in latest.values():
         if not d.get("deleted") and d.get("public_token") == tok:
@@ -274,6 +423,7 @@ async def list_docs(
     query: str | None = None,
     limit: int = 100,
 ) -> list[dict[str, Any]]:
+    await ensure_repaired()
     await branches.ensure_loaded()
     latest = await _load_all_docs()
     vis = branches.visible_branch_codes(user) if user is not None else None
@@ -360,50 +510,66 @@ async def record_signature(
             return updated
 
 
-async def build_public_payload(doc: dict[str, Any], *, base_url: str = "") -> dict[str, Any]:
-    """Build sanitized public JSON payload for public-sign.html (never leaks internal_token or cost)."""
+async def build_public_payload(
+    doc: dict[str, Any],
+    *,
+    base_url: str = "",
+    env_promptpay_id: str = "",
+    env_promptpay_name: str = "",
+) -> dict[str, Any]:
+    """Build sanitized public JSON payload, using the same quotation view as /quote/<token>."""
     quote_view = None
+    display_doc = doc
     if doc.get("doc_type") == "quotation" and doc.get("quote_id"):
         try:
             q = await quotes.get_quote(str(doc["quote_id"]))
-            # public_view strips cost and sensitive internal fields
-            profile = await quotes.get_profile()
-            b_info = branches.branch_print_info(q.get("branch_code"), profile)
-            quote_view = {
+            quote_view = await quotes.public_view(
+                q, env_promptpay_id=env_promptpay_id, env_promptpay_name=env_promptpay_name
+            )
+            # Keep the separate quotation share token out of the signing page.
+            pp = quote_view.get("promptpay")
+            if pp and pp.get("enabled"):
+                from app import promptpay
+                pp = dict(pp)
+                png = promptpay.render_qr_png(pp["payload"])
+                pp["png_path"] = "data:image/png;base64," + base64.b64encode(png).decode("ascii")
+                quote_view["promptpay"] = pp
+            totals = quote_view.get("totals") or {}
+            customer = dict(quote_view.get("customer") or {})
+            cname = quotes.customer_name(customer) or str(doc.get("customer_name") or "")
+            customer["name"] = cname
+            quote_view["customer"] = customer
+            grand = float(totals.get("grand_total") or 0)
+            profile = quote_view.get("profile") or {}
+            branch = quote_view.get("branch") or {}
+            # Compatibility aliases for any existing consumer; canonical fields remain totals/customer.
+            quote_view.update({
                 "quote_id": q.get("quote_id"),
-                "quote_no": q.get("quote_no"),
-                "issue_date": q.get("issue_date"),
-                "valid_until": q.get("valid_until"),
-                "branch_name": b_info.get("company_name") or profile.get("company_name") or "",
-                "branch_address": b_info.get("address") or profile.get("address") or "",
-                "branch_phone": b_info.get("phone") or profile.get("phone") or "",
-                "branch_tax_id": b_info.get("tax_id") or profile.get("tax_id") or "",
+                "branch_name": profile.get("company_name") or "",
+                "branch_address": branch.get("address") or profile.get("address") or "",
+                "branch_phone": branch.get("phone") or profile.get("phone") or "",
+                "branch_tax_id": profile.get("tax_id") or "",
                 "logo_url": profile.get("logo_url"),
-                "customer": q.get("customer") or {},
-                "items": [
-                    {
-                        "sku": it.get("sku"),
-                        "name": it.get("name"),
-                        "unit": it.get("unit") or "ชิ้น",
-                        "qty": it.get("qty"),
-                        "unit_price": it.get("unit_price"),
-                        "discount_amount": it.get("discount_amount"),
-                        "line_total": it.get("line_total"),
-                        "image_url": it.get("image_url"),
-                    }
-                    for it in (q.get("items") or [])
-                ],
-                "subtotal": q.get("subtotal"),
-                "discount_amount": q.get("discount_amount"),
-                "vat_mode": q.get("vat_mode"),
-                "vat_amount": q.get("vat_amount"),
-                "grand_total": q.get("grand_total"),
-                "baht_text": quotes.baht_text(q.get("grand_total") or 0),
+                "subtotal": totals.get("subtotal") or 0,
+                "discount_amount": totals.get("overall_discount_amount") or 0,
+                "vat_mode": totals.get("vat_mode") or q.get("vat_mode"),
+                "vat_amount": totals.get("vat_amount") or 0,
+                "grand_total": grand,
+                "baht_text": totals.get("baht_text") or quotes.baht_text(grand),
                 "notes": q.get("notes") or "",
-            }
+            })
+            display_doc = dict(doc)
+            if cname:
+                display_doc["customer_name"] = cname
+                if not display_doc.get("title") or str(display_doc.get("title")).startswith(
+                    f"ใบเสนอราคา {q.get('quote_no')} - "
+                ):
+                    display_doc["title"] = f"ใบเสนอราคา {q.get('quote_no')} - {cname}"
         except Exception:
             log.warning("failed to load quote for esign doc %s", doc.get("doc_id"))
+            quote_view = None
 
+    doc = display_doc
     base = (base_url or "").rstrip("/")
     tok = doc.get("public_token") or ""
     return {
@@ -533,3 +699,27 @@ async def get_pending_upload(user_id: int, line_user_id: str) -> dict[str, Any] 
     except Exception:
         pass
     return d
+
+
+def render_sign_page(static_dir: Any) -> str:
+    """Compose the signing page from the standard public quotation template."""
+    from pathlib import Path
+
+    base = Path(static_dir)
+    template = (base / "public-quote.html").read_text(encoding="utf-8")
+    sign = (base / "public-sign.html").read_text(encoding="utf-8")
+
+    def part(name: str) -> str:
+        start = f"<!-- SIGN-{name}:start -->"
+        end = f"<!-- SIGN-{name}:end -->"
+        i = sign.index(start) + len(start)
+        j = sign.index(end, i)
+        return sign[i:j]
+
+    if template.count("<body>") != 1:
+        raise RuntimeError("quotation template body missing")
+    template = template.replace("<body>", '<body data-signing="1">\n' + part("EXTRA"), 1)
+    template = template.replace("</head>", part("STYLE") + "\n</head>", 1)
+    template = template.replace("<title>ใบเสนอราคา</title>", "<title>เซ็นเอกสารออนไลน์ — E-Signature</title>", 1)
+    template = template.replace("</body>", part("PAD") + "\n" + part("SCRIPT") + "\n</body>", 1)
+    return template

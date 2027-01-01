@@ -206,6 +206,10 @@
       if (!box.firstChild) { box.appendChild(el("div", "k", "")); box.appendChild(el("div", "v", "-")); }
     }
     function render(q) {
+      ["logoWrap", "meta", "cust", "det", "items", "totals", "signs"].forEach(function (id) { $(id).replaceChildren(); });
+      $("stamp").hidden = true;
+      $("ppBox").hidden = true;
+      $("ppDl").hidden = true;
       var p = q.profile || {};
       var br = q.branch || {};
       $("coName").textContent = (p.company_name || "") + (br.display_title ? (" — " + br.display_title) : "");
@@ -225,7 +229,7 @@
       });
       if (q.status === "expired") { $("stamp").hidden = false; $("stamp").textContent = "เลยวันยืนราคาแล้ว"; }
       var c = q.customer || {};
-      kv($("cust"), [["ลูกค้า", c.company_name], ["โครงการ", c.project_name], ["ผู้ติดต่อ", c.contact_name], ["โทรศัพท์", c.phone], ["อีเมล", c.email], ["เลขผู้เสียภาษี", c.tax_id], ["ที่อยู่", c.address]]);
+      kv($("cust"), [["ลูกค้า", c.company_name || c.name || c.contact_name || c.project_name], ["โครงการ", c.project_name], ["ผู้ติดต่อ", c.contact_name], ["โทรศัพท์", c.phone], ["อีเมล", c.email], ["เลขผู้เสียภาษี", c.tax_id], ["ที่อยู่", c.address]]);
       kv($("det"), [["เงื่อนไขชำระเงิน", q.payment_terms || "-"], ["กำหนดส่งมอบ", q.delivery_time || "-"], ["ภาษีมูลค่าเพิ่ม", q.vat_mode_label || "-"]]);
       (q.items || []).forEach(function (it, i) {
         var tr = el("tr");
@@ -280,6 +284,8 @@
       $("doc").hidden = false;
     }
     $("printBtn").addEventListener("click", function () { window.print(); });
+    window.renderQuotation = render;
+    if (document.body.getAttribute("data-signing") === "1") return;
     var token = decodeURIComponent(location.pathname.split("/").pop() || "");
     fetch("/api/public/quote/" + encodeURIComponent(token), { cache: "no-store", credentials: "omit" })
       .then(function (r) { if (!r.ok) throw new Error("nf"); return r.json(); })

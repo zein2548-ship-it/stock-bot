@@ -139,6 +139,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         logging.basicConfig(level=s.log_level)
         app.state.settings = s
         await db.open_pool(s.database_url, s.db_pool_min, s.db_pool_max)
+        await esign.ensure_repaired()
         app.state.line = LineClient(s.line_channel_access_token)
         _LINE_CLIENT["settings"] = s
         _push_stop = asyncio.Event()
@@ -2809,8 +2810,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     @app.get("/sign/{token}", response_class=HTMLResponse)
     async def public_sign_page(token: str) -> HTMLResponse:
-        html = (STATIC_DIR / "public-sign.html").read_text(encoding="utf-8")
-        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+        html = esign.render_sign_page(STATIC_DIR)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
+                                           "X-Robots-Tag": "noindex, nofollow"})
 
     @app.get("/api/public/sign/{token}")
     async def public_sign_get(token: str, request: Request) -> JSONResponse:
@@ -2818,7 +2820,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not doc:
             raise HTTPException(status_code=404, detail="ไม่พบเอกสารเซ็นชื่อนี้ หรือลิงก์ไม่ถูกต้อง")
         base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
-        payload = await esign.build_public_payload(doc, base_url=base)
+        s_sign: Settings = request.app.state.settings
+        payload = await esign.build_public_payload(doc, base_url=base, env_promptpay_id=s_sign.promptpay_id,
+                                                   env_promptpay_name=s_sign.promptpay_name)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.post("/api/public/sign/{token}")
@@ -2862,7 +2866,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
         if role == "customer":
             await esign.notify_owner_customer_signed(updated, request.app.state.line, base_url=base)
-        payload = await esign.build_public_payload(updated, base_url=base)
+        s_sign: Settings = request.app.state.settings
+        payload = await esign.build_public_payload(updated, base_url=base, env_promptpay_id=s_sign.promptpay_id,
+                                                   env_promptpay_name=s_sign.promptpay_name)
         return JSONResponse(payload, headers={"Cache-Control": "no-store"})
 
     @app.get("/admin/secretary", response_class=HTMLResponse)

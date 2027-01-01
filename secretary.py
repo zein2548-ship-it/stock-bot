@@ -365,32 +365,38 @@ async def match_customer_for_draft(customer_name: str, user: dict[str, Any]) -> 
         await branches.ensure_loaded()
         vis = branches.visible_branch_codes(user)
         snap = await db.ar_snapshot()
-        custs = list((snap.get("customers") or {}).values())
+        raw_custs = snap.get("customers") or []
+        custs = list(raw_custs.values()) if isinstance(raw_custs, dict) else list(raw_custs)
         q_low = name.lower()
         best = None
         best_score = 0
         for c in custs:
-            if c.get("deleted"):
+            if not isinstance(c, dict) or c.get("deleted") or c.get("is_active") is False:
                 continue
             bcode = branches.normalize_branch_code(c.get("branch_code"))
             if vis is not None and bcode not in vis:
                 continue
-            cname = str(c.get("name") or "").strip()
-            clow = cname.lower()
-            if not clow:
-                continue
             score = 0
-            if q_low == clow:
-                score = 100
-            elif q_low in clow or clow in q_low:
-                score = 80
+            for key in ("company_name", "name", "project_name", "contact_name"):
+                clow = str(c.get(key) or "").strip().lower()
+                if not clow:
+                    continue
+                if q_low == clow:
+                    score = max(score, 100)
+                elif q_low in clow or clow in q_low:
+                    score = max(score, 80)
             if score > best_score:
                 best_score = score
                 best = c
         if best and best_score >= 80:
+            cname = quotes.customer_name(best) or name
             return {
                 "customer_id": best.get("customer_id"),
-                "name": best.get("name") or name,
+                "name": cname,
+                "company_name": best.get("company_name") or cname,
+                "project_name": best.get("project_name") or "",
+                "contact_name": best.get("contact_name") or "",
+                "email": best.get("email") or "",
                 "address": best.get("address") or "",
                 "phone": best.get("phone") or "",
                 "tax_id": best.get("tax_id") or "",
@@ -568,15 +574,22 @@ async def confirm_quote_draft(
     if not branches.can_branch(user, bcode, "edit"):
         raise SecretaryError("⛔ คุณไม่มีสิทธิ์สร้างใบเสนอราคาในสาขานี้", 403)
 
-    fields = {
-        "customer": draft.get("customer") or {"name": "ลูกค้าทั่วไป"},
+    dc = draft.get("customer") or {}
+    if not isinstance(dc, dict):
+        dc = {}
+    customer = esign.customer_from_draft(dc)
+    fields: dict[str, Any] = {
+        "customer": customer,
         "items": draft.get("items") or [],
-        "discount_type": draft.get("discount_type") or "amount",
-        "discount_value": draft.get("discount_value") or 0,
+        "overall_discount_type": draft.get("discount_type") or "amount",
+        "overall_discount_value": draft.get("discount_value") or 0,
         "vat_mode": draft.get("vat_mode") or "exclude",
-        "notes": draft.get("notes") or "",
         "branch_code": bcode,
     }
+    if draft.get("notes"):
+        fields["notes"] = draft["notes"]
+    if dc.get("customer_id"):
+        fields["customer_id"] = str(dc["customer_id"])
     created = await quotes.create_quote(fields, user)
     updated_draft = dict(draft)
     updated_draft["status"] = "confirmed"
@@ -1963,7 +1976,7 @@ async def get_weekly_report(user: dict[str, Any]) -> dict[str, Any]:
                     continue
                 if str(q.get("issue_date") or "") >= start_iso:
                     q_count += 1
-                    q_total += _money(q.get("grand_total"))
+                    q_total += _money(quotes.quote_totals(q).get("grand_total"))
         except Exception:
             pass
 
@@ -2063,7 +2076,7 @@ async def search_files(user: dict[str, Any], query: str, *, base_url: str = "") 
                 bcode = branches.normalize_branch_code(qobj.get("branch_code"))
                 if vis is not None and bcode not in vis:
                     continue
-                cust_name = str((qobj.get("customer") or {}).get("name") or "")
+                cust_name = quotes.customer_name(qobj.get("customer"))
                 hay = f"{qobj.get('quote_no')} {cust_name} {qobj.get('notes')}".lower()
                 if q and q not in hay:
                     continue
@@ -2072,7 +2085,7 @@ async def search_files(user: dict[str, Any], query: str, *, base_url: str = "") 
                 results.append({
                     "kind": "ใบเสนอราคา",
                     "title": f"{qobj.get('quote_no')} - {cust_name}",
-                    "meta": f"฿{_fmt_money(qobj.get('grand_total'))} · {qobj.get('issue_date')}",
+                    "meta": f"฿{_fmt_money(quotes.quote_totals(qobj).get('grand_total'))} · {qobj.get('issue_date')}",
                     "url": url,
                 })
                 if len(results) >= 12:
@@ -2149,7 +2162,7 @@ async def get_customer_care(user: dict[str, Any], *, inactive_days: int = 30) ->
             bcode = branches.normalize_branch_code(q.get("branch_code"))
             if vis is not None and bcode not in vis:
                 continue
-            cname = str((q.get("customer") or {}).get("name") or "").strip()
+            cname = quotes.customer_name(q.get("customer"))
             idate = str(q.get("issue_date") or "")
             if cname and idate and idate > last_activity.get(cname.lower(), ""):
                 last_activity[cname.lower()] = idate
@@ -2363,8 +2376,8 @@ async def try_handle_line_text(
             return [
                 flex.text_message(
                     f"✅ สร้างใบเสนอราคา {q['quote_no']} เรียบร้อยแล้ว!\n"
-                    f"ลูกค้า: {(q.get('customer') or {}).get('name', '-')}\n"
-                    f"ยอดสุทธิ: ฿{_fmt_money(q.get('grand_total'))}\n"
+                    f"ลูกค้า: {quotes.customer_name(q.get('customer')) or '-'}\n"
+                    f"ยอดสุทธิ: ฿{_fmt_money(quotes.quote_totals(q).get('grand_total'))}\n"
                     f"ส่งให้ลูกค้าเซ็นพิมพ์: ส่งเซ็น {q['quote_no']}"
                 ),
                 flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),

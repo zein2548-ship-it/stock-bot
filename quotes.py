@@ -381,6 +381,12 @@ async def public_view(
     out = {k: v.get(k) for k in PUBLIC_FIELDS}
     out["items"] = [{k: it.get(k) for k in PUBLIC_ITEM_FIELDS} for it in v.get("items") or []]
     out["customer"] = {k: (v.get("customer") or {}).get(k) for k in PUBLIC_CUSTOMER_FIELDS}
+    legacy_name = (v.get("customer") or {}).get("name")
+    if legacy_name and not out["customer"].get("company_name"):
+        out["customer"]["name"] = legacy_name
+    out["totals"] = {k: val for k, val in quote_totals(q).items() if k in (
+        "subtotal", "overall_discount_type", "overall_discount_value", "overall_discount_amount",
+        "after_discount", "amount_before_vat", "vat_mode", "vat_amount", "grand_total", "baht_text")}
     prof = await get_profile()
     await branches.ensure_loaded()
     bc = branches.normalize_branch_code(q.get("branch_code"))
@@ -464,11 +470,41 @@ async def save_profile(fields: dict[str, Any], actor: dict[str, Any]) -> dict[st
     return prof
 
 
+def customer_name(customer: Any) -> str:
+    if not isinstance(customer, dict):
+        return ""
+    for key in ("company_name", "contact_name", "name", "project_name"):
+        value = str(customer.get(key) or "").strip()
+        if value:
+            return value
+    return ""
+
+
+def quote_totals(q: dict[str, Any]) -> dict[str, Any]:
+    """Read the canonical nested totals; tolerate legacy flat records."""
+    t = q.get("totals")
+    if isinstance(t, dict) and t:
+        return t
+    return {
+        "subtotal": q.get("subtotal") or 0,
+        "overall_discount_amount": q.get("overall_discount_amount") or q.get("discount_amount") or 0,
+        "after_discount": q.get("after_discount") or 0,
+        "amount_before_vat": q.get("amount_before_vat") or 0,
+        "vat_mode": q.get("vat_mode") or "none",
+        "vat_amount": q.get("vat_amount") or 0,
+        "grand_total": q.get("grand_total") or 0,
+        "baht_text": q.get("baht_text") or baht_text(q.get("grand_total") or 0),
+    }
+
+
 def _customer(raw: Any) -> dict[str, Any]:
     raw = raw if isinstance(raw, dict) else {}
     limits = {"company_name": 200, "project_name": 200, "contact_name": 200, "phone": 60, "email": 200,
               "address": 500, "tax_id": 30}
-    return {k: _txt(raw.get(k), lim, "ข้อมูลลูกค้า") for k, lim in limits.items()}
+    out = {k: _txt(raw.get(k), lim, "ข้อมูลลูกค้า") for k, lim in limits.items()}
+    if not out.get("company_name") and raw.get("name"):
+        out["company_name"] = _txt(raw.get("name"), 200, "ข้อมูลลูกค้า")
+    return out
 
 
 HEADER_TEXT = (("reference", 300, "เอกสารอ้างอิง/โครงการ"), ("payment_terms", 500, "เงื่อนไขการชำระเงิน"),
