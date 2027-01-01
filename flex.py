@@ -110,6 +110,14 @@ def _label_is_long(label: str) -> bool:
     return len(core.replace(" ", "")) > 9
 
 
+def _stock_warehouse_label(code: Any, name: Any) -> str:
+    c = str(code or "").strip()
+    n = str(name or "").strip()
+    if c and n and n != c:
+        return f"{c} {n}"
+    return c or n or "-"
+
+
 def product_stock_card(
     product: dict[str, Any],
     stock_rows: list[dict[str, Any]],
@@ -172,7 +180,7 @@ def product_stock_card(
                 "layout": "horizontal",
                 "margin": "sm",
                 "contents": [
-                    _txt(f"{r.get('name') or r.get('code')}", size="xs", color=DARK, flex=4),
+                    _txt(_stock_warehouse_label(r.get("code"), r.get("name")), size="xs", color=DARK, flex=4),
                     _txt(_fmt_qty(avail), size="xs", flex=2, align="end", weight="bold",
                          color=DANGER if avail <= 0 else DARK),
                     _txt(_fmt_qty(r.get("on_hand_qty")), size="xs", color=DARK, flex=2, align="end"),

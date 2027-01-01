@@ -1511,7 +1511,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             headers += ["ต้นทุน/หน่วย (บาท)", "มูลค่าต้นทุน (บาท)"]
         headers.append("สถานะสินค้า")
         for _w in _report_wh:
-            _label = f"{_w['branch_name']} / {_w['name']} ({_w['code']})"
+            _label = f"{_w['branch_name']} / {flex._stock_warehouse_label(_w['code'], _w['name'])}"
             headers += [f"{_label} คงเหลือจริง", f"{_label} ติดจอง", f"{_label} ขายได้จริง"]
 
         out: list[list[Any]] = []
@@ -3206,8 +3206,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         headers = ["SKU", "ชื่อสินค้า", "บาร์โค้ด", "แบรนด์", "หมวดหมู่", "หน่วย", "ราคาขาย (บาท)", "จุดแจ้งเตือนสต็อกต่ำ"]
         for code, name in whs:
             _prefix = f"{_exp_labels[code]} / " if code in _exp_labels else ""
-            headers += [f"{_prefix}{name} ({code}) คงเหลือจริง", f"{_prefix}{name} ({code}) ติดจอง",
-                        f"{_prefix}{name} ({code}) ขายได้จริง"]
+            _wh_label = flex._stock_warehouse_label(code, name)
+            headers += [f"{_prefix}{_wh_label} คงเหลือจริง", f"{_prefix}{_wh_label} ติดจอง",
+                        f"{_prefix}{_wh_label} ขายได้จริง"]
         headers += ["รวมคงเหลือจริง", "รวมติดจอง", "รวมขายได้จริง", "สถานะสต็อก"]
         out = []
         for p in products.values():

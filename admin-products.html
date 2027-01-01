@@ -242,7 +242,20 @@
     .detail-stock tr.branch-row td { background:#ecfdf3; color:#166534; font-weight:700; }
     .detail-stock tfoot td { background:#f8fafc; font-weight:700; }
     @media (max-width:820px) {
-      #prodCards .pcard { flex-wrap:wrap; }
+      #prodCards .pcard { display:grid; grid-template-columns:76px minmax(0,1fr); gap:2px 12px; align-items:start; }
+      #prodCards .pcard-body { display:contents; }
+      #prodCards .pcard > .thumb { grid-column:1; grid-row:1 / span 3; width:76px; }
+      #prodCards .pcard-body > * { grid-column:2; min-width:0; }
+      #prodCards .pcard-body > :nth-child(n+4) { grid-column:1 / -1; }
+      #prodCards .pcard-body > .stock-card { margin-top:4px; }
+      #prodCards { grid-template-columns: minmax(0, 1fr); }
+      #prodCards .pcard { min-width:0; max-width:100%; }
+      .stock-filters label { min-width:0; }
+      .stock-filters select { max-width:100%; }
+      #prodCards .stock-chip { font-size:12px; padding:3px 7px; line-height:1.45; white-space:normal; max-width:100%; }
+      #prodCards .stock-branch { max-width:100%; }
+      #prodCards .stock-branch-name { font-size:12px; }
+      .detail-stock td:first-child { overflow-wrap:anywhere; }
       .stock-filters label { flex:1 1 100%; }
       .stock-filters label span { flex:0 0 48px; }
       .stock-filters select { flex:1 1 auto; min-width:0; }
@@ -1030,7 +1043,7 @@
           fillStockSelect(wf, "ทุกคลัง", (sc.availableWarehouses || []).filter(function (w) {
             return !bf.value || w.branch_code === bf.value;
           }).map(function (w) {
-            return { value: w.code.toUpperCase(), label: w.code + " · " + w.name };
+            return { value: w.code.toUpperCase(), label: warehouseLabel(w) };
           }), wf.value);
           state.stockFilterSignature = JSON.stringify([sc.branches, sc.availableWarehouses, bf.value]);
         }
@@ -1082,8 +1095,9 @@
             top.appendChild(th(g.name, "wh-group" + (i % 2 ? " alt" : ""), g.warehouses.length));
             g.warehouses.forEach(function (w) {
               var h = el("th", "wh-col", w.code);
-              h.scope = "col"; h.title = g.name + " · " + w.name;
-              h.appendChild(el("span", "stock-sub", w.name));
+              h.scope = "col"; h.title = g.name + " · " + warehouseLabel(w);
+              var whName = String(w.name == null ? "" : w.name).trim();
+              if (whName && whName !== String(w.code || "")) h.appendChild(el("span", "stock-sub", whName));
               second.appendChild(h);
             });
           });
@@ -1097,6 +1111,12 @@
         }
       }
 
+      function warehouseLabel(w) {
+        var code = String(w.code || "");
+        var name = String(w.name == null ? "" : w.name).trim();
+        return name && name !== code ? code + " " + name : code;
+      }
+
       function stockChips(p, warehouses) {
         var box = el("div");
         stockGroups(warehouses).forEach(function (g) {
@@ -1104,10 +1124,10 @@
           line.appendChild(el("span", "stock-branch-name", g.name + ":"));
           g.warehouses.forEach(function (w, i) {
             var s = whStock(p, w);
-            var text = w.code + " " + fmtInt(s.on_hand_qty);
+            var text = warehouseLabel(w) + " " + fmtInt(s.on_hand_qty);
             if (Number(s.reserved_qty) > 0) text += " (จอง " + fmtInt(s.reserved_qty) + ")";
             var chip = el("span", "stock-chip", text);
-            chip.title = w.name + " · คงเหลือจริง " + fmtInt(s.on_hand_qty) +
+            chip.title = warehouseLabel(w) + " · คงเหลือจริง " + fmtInt(s.on_hand_qty) +
               " · จอง " + fmtInt(s.reserved_qty) + " · พร้อมขาย " + fmtInt(s.available_qty);
             line.appendChild(chip);
           });
@@ -1158,7 +1178,7 @@
           gc.colSpan = 5; gr.appendChild(gc); body.appendChild(gr);
           g.warehouses.forEach(function (w) {
             var s = whStock(p, w), tr = el("tr");
-            tr.appendChild(el("td", "", w.code + " · " + w.name));
+            tr.appendChild(el("td", "", warehouseLabel(w)));
             ["on_hand_qty", "reserved_qty", "available_qty", "incoming_qty"].forEach(function (k) {
               tr.appendChild(el("td", "num", fmtInt(s[k])));
             });
