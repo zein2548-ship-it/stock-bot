@@ -322,6 +322,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         for event in payload.get("events", []) or []:
             try:
+                if (isinstance(event, dict) and payload.get("destination")
+                        and (event.get("source") or {}).get("type") in ("group", "room")):
+                    event = {**event, "_bot_user_id": str(payload["destination"])}
                 _LINE_CLIENT["client"] = request.app.state.line
                 messages = await handle_event(event, s, request.app.state.line)
             except Exception:
@@ -5470,7 +5473,26 @@ async def handle_file(event: dict[str, Any], line_user_id: str | None, s: Settin
 
 
 # ------------------------------------------------------------------ bot logic
-async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
+async def _record_group_text(event: dict[str, Any], s: Settings, line: Any = None) -> None:
+    source = event.get("source") or {}
+    line_user_id = source.get("userId")
+
+    if source.get("type") == "group" and source.get("groupId"):
+        _gtxt = str((event.get("message") or {}).get("text") or "").strip()
+        if _gtxt and not _gtxt.startswith(("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "สรุปกลุ่ม", "หาลิงก์")):
+            try:
+                _gu = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+                _sname = (_gu.get("full_name") or _gu.get("username")) if _gu else (str(line_user_id or "สมาชิก")[:10])
+                await secretary.record_group_message(
+                    str(source["groupId"]), line_user_id, str(_sname), _gtxt,
+                    line=line, settings=s if line is not None else None,
+                    username=str(_gu["username"]) if _gu and _gu.get("username") else None,
+                )
+            except Exception:
+                log.debug("group message log skipped", exc_info=True)
+
+
+async def _handle_line_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
     etype = event.get("type")
     source = event.get("source") or {}
     line_user_id = source.get("userId")
@@ -5479,19 +5501,6 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
         return [flex.login_prompt_card(s.liff_url, "ยินดีต้อนรับ! กรุณาเข้าสู่ระบบเพื่อเริ่มเช็กสต็อกสินค้า")]
 
     if etype == "message" and (event.get("message") or {}).get("type") == "text":
-        if source.get("type") == "group" and source.get("groupId"):
-            _gtxt = str((event.get("message") or {}).get("text") or "").strip()
-            if _gtxt and not _gtxt.startswith(("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "สรุปกลุ่ม", "หาลิงก์")):
-                try:
-                    _gu = await db.get_user_by_line_id(line_user_id) if line_user_id else None
-                    _sname = (_gu.get("full_name") or _gu.get("username")) if _gu else (str(line_user_id or "สมาชิก")[:10])
-                    await secretary.record_group_message(
-                        str(source["groupId"]), line_user_id, str(_sname), _gtxt,
-                        line=line, settings=s if line is not None else None,
-                        username=str(_gu["username"]) if _gu and _gu.get("username") else None,
-                    )
-                except Exception:
-                    log.debug("group message log skipped", exc_info=True)
         return await handle_text(event, line_user_id, s)
 
     if etype == "message" and (event.get("message") or {}).get("type") == "image":
@@ -5506,6 +5515,387 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
     if etype == "postback":
         return await handle_postback(event, line_user_id, s)
 
+    return []
+
+
+
+# ------------------------------------------------------------------ UO-65: prefix-only replies in LINE groups/rooms
+_GROUP_CONTEXT_EVENT = "group_flow_uo65"
+_GROUP_CONTEXT_TTL_MINUTES = 60
+_GROUP_SEP = r"\s:,\-：，－︰﹣﹐－─–—"
+_GROUP_SEP_RE = re.compile("[" + _GROUP_SEP + "]+")
+_GROUP_AI_TOGGLES = {
+    "ai เปิด": "ai เปิด", "ai ปิด": "ai ปิด", "ai on": "ai on", "ai off": "ai off",
+}
+
+_GROUP_TEXT_FLOWS = {
+    "quote": ("quote_wiz_state",),
+    "doc": ("uo30_doc_wizard_state",),
+    "promptpay": ("promptpay_amount_wait",),
+    "stock": ("pending_stock_in", "pending_stock_out", "pending_stock_adj"),
+    "transfer": ("pending_xfer_sku", "pending_xfer_src", "pending_xfer_dst", "pending_xfer_qty", "pending_xfer_ref"),
+    "edit": ("pending_prod_edit",),
+}
+_GROUP_MEDIA_FLOWS = {
+    "logo": ("quote_logo_wait",),
+    "contract": ("esign_pending_upload",),
+    "receipt": ("sec_pending_receipt",),
+    "logistics": ("pending_logi_photo",),
+    "rma": ("rma_photo_pending",),
+    "ocr": ("ocr_pending",),
+    "photo": ("pending_photo",),
+}
+_GROUP_FLOWS = {**_GROUP_TEXT_FLOWS, **_GROUP_MEDIA_FLOWS}
+_GROUP_FLOW_BY_TYPE = {t: name for name, types in _GROUP_FLOWS.items() for t in types}
+
+
+def _group_strip_separators(text: str) -> str:
+    m = _GROUP_SEP_RE.match(text)
+    return (text[m.end():] if m else text).strip()
+
+
+def parse_group_prefix(message: dict[str, Any], bot_user_id: str | None = None) -> str | None:
+    """Return the command remainder if a group message addresses the bot, otherwise None."""
+    text = str(message.get("text") or "")
+    mention = message.get("mention")
+    mentionees = mention.get("mentionees") if isinstance(mention, dict) else None
+    if isinstance(mentionees, list):
+        for m in mentionees:
+            if not isinstance(m, dict) or m.get("type") == "all":
+                continue
+            is_bot = m.get("isSelf") is True or bool(
+                bot_user_id and m.get("userId") and str(m.get("userId")) == str(bot_user_id)
+            )
+            if not is_bot:
+                continue
+            idx, length = m.get("index"), m.get("length")
+            if not isinstance(idx, int) or not isinstance(length, int) or idx < 0 or length <= 0:
+                continue
+            # LINE message offsets are measured in UTF-16 code units.
+            candidates = []
+            try:
+                utf16 = text.encode("utf-16-le")
+                before = utf16[:idx * 2].decode("utf-16-le")
+                tagged = utf16[idx * 2:(idx + length) * 2].decode("utf-16-le")
+                after = utf16[(idx + length) * 2:].decode("utf-16-le")
+                if idx + length <= len(utf16) // 2:
+                    candidates.append((before, tagged, after))
+            except UnicodeError:
+                pass
+            if idx + length <= len(text):
+                candidates.append((text[:idx], text[idx:idx + length], text[idx + length:]))
+            for before, tagged, after in candidates:
+                if not before.strip() and tagged.startswith("@"):
+                    # Ambiguous surrogate-pair lengths: prefer a slice that ends at a boundary.
+                    if after and len(candidates) > 1 and not after[0].isspace() and not _GROUP_SEP_RE.match(after):
+                        continue
+                    return _group_strip_separators(after)
+            for before, tagged, after in candidates:
+                if not before.strip() and tagged.startswith("@"):
+                    return _group_strip_separators(after)
+
+    stripped = text.lstrip()
+    if stripped.startswith("บอท"):
+        return _group_strip_separators(stripped[len("บอท"):])
+    m = re.match(r"(?:bot|ai)", stripped, flags=re.IGNORECASE | re.ASCII)
+    if m:
+        rest = stripped[m.end():]
+        if rest:
+            import unicodedata
+            if rest[0].isalpha() or unicodedata.category(rest[0]).startswith("M"):
+                return None
+        return _group_strip_separators(rest)
+    return None
+
+
+def _group_exempt_command(text: str) -> bool:
+    text = text.strip()
+    return text in ("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "สรุปกลุ่ม") or text.startswith("หาลิงก์")
+
+
+def group_usage_card() -> dict[str, Any]:
+    return flex.secretary_info_card(
+        "🤖 วิธีใช้บอทในกลุ่ม",
+        "เริ่มข้อความด้วย บอท, bot, AI หรือแท็ก @บอท",
+        [
+            "บอทจะไม่ตอบข้อความสนทนาทั่วไปในกลุ่มครับ",
+            "• ค้นหาสินค้า: bot รอนด้า",
+            "• สั่งงาน: AI ยอดขายวันนี้",
+            "• ถาม AI: บอท ถาม วันนี้สินค้าอะไรใกล้หมด",
+            "• เมนู: บอท เมนู",
+            "ไม่ต้องใส่คำนำหน้า: เปิดกลุ่มงาน, ปิดกลุ่มงาน, สรุปกลุ่ม, หาลิงก์",
+            "ปุ่มบนการ์ดกดใช้งานได้ตามปกติ",
+        ],
+        msg_buttons=[("เมนูบอท", "bot เมนู"), ("ยอดขายวันนี้", "bot ยอดขายวันนี้")],
+    )
+
+
+def _group_reply_actions(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Make message buttons in group replies send an explicit bot command."""
+    if not messages:
+        return messages
+    import copy
+    result = copy.deepcopy(messages)
+
+    def walk(node: Any) -> None:
+        if isinstance(node, list):
+            for item in node:
+                walk(item)
+        elif isinstance(node, dict):
+            for key, value in node.items():
+                if (key in ("action",) or (key == "actions" and isinstance(value, list))):
+                    actions = value if isinstance(value, list) else [value]
+                    for action in actions:
+                        if isinstance(action, dict) and action.get("type") == "message" and isinstance(action.get("text"), str):
+                            original = action["text"]
+                            if original.strip() and not _group_exempt_command(original):
+                                # Use a neutral prefix so an existing AI command keeps its meaning.
+                                prefixed = original if re.match(r"^bot\s+\S", original, flags=re.I | re.A) else "bot " + original.strip()
+                                if len(prefixed.encode("utf-16-le")) // 2 <= 300:
+                                    action["text"] = prefixed
+                walk(value)
+
+    walk(result)
+    for i, msg in enumerate(result):
+        if msg.get("type") == "flex":
+            if len(json.dumps(msg.get("contents"), ensure_ascii=False).encode("utf-8")) >= 30000:
+                old = messages[i]
+                # Keep the original card if adding prefixes would exceed the application limit.
+                result[i] = old
+    return result
+
+
+def _group_chat_key(source: dict[str, Any]) -> str:
+    kind = str(source.get("type") or "")
+    return kind + ":" + str(source.get("groupId") or source.get("roomId") or "")
+
+
+async def _group_context_load(user_id: int, line_user_id: str) -> dict[str, Any]:
+    row = await db.fetch_one(
+        """
+        SELECT raw_query, user_id,
+               created_at >= NOW() - make_interval(mins => %s) AS fresh
+        FROM chatbot_logs
+        WHERE line_user_id = %s AND response_type = %s
+        ORDER BY id DESC LIMIT 1
+        """,
+        (_GROUP_CONTEXT_TTL_MINUTES, line_user_id, _GROUP_CONTEXT_EVENT),
+    )
+    if not row or not row.get("fresh") or row.get("user_id") != user_id:
+        return {}
+    try:
+        data = json.loads(row.get("raw_query") or "{}")
+    except (TypeError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+async def _group_context_save(user_id: int, line_user_id: str, data: dict[str, Any]) -> None:
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (user_id, line_user_id, json.dumps(data, ensure_ascii=False, separators=(",", ":")), _GROUP_CONTEXT_EVENT),
+    )
+
+
+async def _group_flow_active(name: str, user: dict[str, Any], line_user_id: str) -> bool:
+    uid = int(user["id"])
+    if name == "quote":
+        value = await _qw_load(uid, line_user_id)
+    elif name == "doc":
+        value = await _dw_load(uid, line_user_id)
+    elif name == "promptpay":
+        value = await _pp_wait_load(uid, line_user_id)
+    elif name == "stock":
+        value = await db.get_pending_stock(line_user_id, uid)
+    elif name == "transfer":
+        value = await db.get_pending_transfer(line_user_id, uid)
+    elif name == "edit":
+        value = await db.get_pending_edit(line_user_id, uid)
+    elif name == "logo":
+        value = await _ql_load(uid, line_user_id)
+    elif name == "contract":
+        value = await esign.get_pending_upload(uid, line_user_id)
+    elif name == "receipt":
+        value = await secretary.get_pending_receipt(uid, line_user_id)
+    elif name == "logistics":
+        value = await db.get_pending_logistics_photo(line_user_id, uid)
+    elif name == "rma":
+        value = await db.get_pending_rma_photo(line_user_id, uid)
+    elif name == "ocr":
+        value = await db.get_pending_ocr(line_user_id, uid)
+    elif name == "photo":
+        value = await db.get_pending_photo(line_user_id, uid) if await _can_edit_products(user) else None
+    else:
+        value = None
+    return bool(value)
+
+
+async def _group_owned_flows(event: dict[str, Any]) -> set[str]:
+    source = event.get("source") or {}
+    lid = source.get("userId")
+    if not lid:
+        return set()
+    user = await db.get_user_by_line_id(lid)
+    if not user:
+        return set()
+    context = await _group_context_load(int(user["id"]), lid)
+    chat = _group_chat_key(source)
+    candidates = {k: v for k, v in context.items()
+                  if k in _GROUP_FLOWS and isinstance(v, dict) and v.get("chat") == chat}
+    if not candidates:
+        return set()
+    rows = await db.fetch_all(
+        """
+        SELECT DISTINCT ON (response_type) id, response_type
+        FROM chatbot_logs
+        WHERE line_user_id = %s AND response_type = ANY(%s)
+        ORDER BY response_type, id DESC
+        """,
+        (lid, list(_GROUP_FLOW_BY_TYPE)),
+    )
+    latest: dict[str, int] = {}
+    for row in rows:
+        name = _GROUP_FLOW_BY_TYPE[row["response_type"]]
+        latest[name] = max(latest.get(name, 0), int(row["id"]))
+    owned = set()
+    for name, value in candidates.items():
+        if latest.get(name) == value.get("id") and await _group_flow_active(name, user, lid):
+            owned.add(name)
+    return owned
+
+
+async def _group_can_continue(event: dict[str, Any]) -> bool:
+    owned = await _group_owned_flows(event)
+    if not owned:
+        return False
+    message = event.get("message") or {}
+    kind = message.get("type")
+    if kind == "file":
+        return "contract" in owned
+    if kind == "image":
+        lid = (event.get("source") or {}).get("userId")
+        user = await db.get_user_by_line_id(lid)
+        if not user:
+            return False
+        # The image handler chooses the first active upload flow; it must belong to this group.
+        for name in _GROUP_MEDIA_FLOWS:
+            if await _group_flow_active(name, user, lid):
+                return name in owned
+        return False
+    if kind != "text":
+        return False
+    text = str(message.get("text") or "").strip()
+    if not text:
+        return False
+    cmd = parse_message(text)
+    cancel = cmd.kind == "photo_done" or text.lower() in ("ยกเลิก", "❌ ยกเลิก", "cancel")
+    if cancel:
+        return True
+    if owned & {"quote", "doc", "transfer", "edit"}:
+        # Wizards consume free-form answers, but a separate command still needs a prefix.
+        return cmd.kind == "search"
+    cleaned = " ".join(text.translate(THAI_DIGITS).split())
+    if "promptpay" in owned and _PP_AMOUNT_RE.match(cleaned.lstrip("฿").strip()):
+        return True
+    if "stock" in owned and re.match(r"^[0-9๐-๙]", text):
+        return True
+    return False
+
+
+async def _handle_group_tracked(event: dict[str, Any], s: Settings, line: Any) -> list[dict[str, Any]]:
+    source = event.get("source") or {}
+    lid = source.get("userId")
+    user = await db.get_user_by_line_id(lid) if lid else None
+    if not user or not lid:
+        return _group_reply_actions(await _handle_line_event(event, s, line))
+
+    uid = int(user["id"])
+    start_id = None
+    try:
+        row = await db.fetch_one(
+            "SELECT COALESCE(MAX(id), 0) AS id FROM chatbot_logs WHERE line_user_id = %s AND response_type = ANY(%s)",
+            (lid, list(_GROUP_FLOW_BY_TYPE)),
+        )
+        start_id = int(row["id"]) if row else 0
+    except Exception:
+        log.exception("group flow tracking failed before event")
+
+    result = await _handle_line_event(event, s, line)
+
+    if start_id is not None:
+        try:
+            rows = await db.fetch_all(
+                """
+                SELECT id, response_type FROM chatbot_logs
+                WHERE line_user_id = %s AND id > %s AND response_type = ANY(%s)
+                ORDER BY id
+                """,
+                (lid, start_id, list(_GROUP_FLOW_BY_TYPE)),
+            )
+            context = await _group_context_load(uid, lid)
+            updated = dict(context)
+            for row in rows:
+                name = _GROUP_FLOW_BY_TYPE[row["response_type"]]
+                active = await _group_flow_active(name, user, lid)
+                if active:
+                    updated[name] = {"id": int(row["id"]), "chat": _group_chat_key(source)}
+                else:
+                    updated.pop(name, None)
+            for name in list(updated):
+                if name not in _GROUP_FLOWS or not await _group_flow_active(name, user, lid):
+                    updated.pop(name, None)
+            continuation = bool(context) and (event.get("message") or {}).get("type") in ("image", "file")
+            if updated != context or (continuation and updated):
+                await _group_context_save(uid, lid, updated)
+        except Exception:
+            log.exception("group flow tracking failed after event")
+    return _group_reply_actions(result)
+
+
+async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
+    source = event.get("source") or {}
+    if source.get("type") not in ("group", "room"):
+        return await _handle_line_event(event, s, line)
+
+    etype = event.get("type")
+    lid = source.get("userId")
+    if etype == "postback":
+        return await _handle_group_tracked(event, s, line)
+    if etype != "message":
+        return await _handle_line_event(event, s, line)
+
+    message = event.get("message") or {}
+    kind = message.get("type")
+    if kind == "text":
+        await _record_group_text(event, s, line)
+        text = str(message.get("text") or "").strip()
+        remainder = parse_group_prefix(message, event.get("_bot_user_id"))
+        if remainder is not None:
+            if not remainder:
+                return [group_usage_card()]
+            normalized = " ".join(text.split()).lower()
+            ai_toggle = re.match(r"^ai\s+", text, flags=re.I | re.A)
+            if ai_toggle and normalized in _GROUP_AI_TOGGLES:
+                remainder = _GROUP_AI_TOGGLES[normalized]
+            forwarded = {**event, "message": {**message, "text": remainder}}
+            return await _handle_group_tracked(forwarded, s, line)
+
+        if _group_exempt_command(text):
+            # Unlinked members must address the bot before receiving a login prompt.
+            if not lid or not await db.get_user_by_line_id(lid):
+                return []
+            return await _handle_group_tracked(event, s, line)
+
+        if await _group_can_continue(event):
+            return await _handle_group_tracked(event, s, line)
+        return []
+
+    if kind in ("image", "file"):
+        if await _group_can_continue(event):
+            return await _handle_group_tracked(event, s, line)
+        return []
+
+    # Other passive group content, such as stickers or shared locations, does not address the bot.
     return []
 
 
