@@ -1,0 +1,2159 @@
+"""UO-57: AI Personal Secretary (เลขาส่วนตัว AI) for LINE & Web Admin.
+
+Zero SQL migrations: all drafts, reminders, personal notes, LINE group configs/messages,
+and receipt logs are persisted in chatbot_logs using dedicated response_type tags.
+All queries respect user permissions, branch visibility, and warehouse visibility.
+Cost prices are NEVER exposed unless explicitly permitted.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+import secrets
+from datetime import date, datetime, timedelta, timezone
+from decimal import Decimal
+from typing import Any
+
+import httpx
+
+from app import branches, db, esign, ocr, permissions, quotes, sales_suite, storage
+
+log = logging.getLogger(__name__)
+
+BKK_TZ = timezone(timedelta(hours=7))
+
+# chatbot_logs response_type tags
+QUOTE_DRAFT_EVENT = "sec_quote_draft"
+REMINDER_EVENT = "sec_reminder"
+REMINDER_SENT_EVENT = "sec_reminder_sent"
+NOTE_EVENT = "sec_note"
+GROUP_CFG_EVENT = "sec_group_cfg"
+GROUP_MSG_EVENT = "sec_group_msg"
+RECEIPT_EVENT = "sec_receipt"
+RECEIPT_PENDING_EVENT = "sec_pending_receipt"
+
+THAI_MONTHS = {
+    "ม.ค.": 1, "มค": 1, "มกราคม": 1, "มกรา": 1,
+    "ก.พ.": 2, "กพ": 2, "กุมภาพันธ์": 2, "กุมภา": 2,
+    "มี.ค.": 3, "มีค": 3, "มีนาคม": 3, "มีนา": 3,
+    "เม.ย.": 4, "เมย": 4, "เมษายน": 4, "เมษา": 4,
+    "พ.ค.": 5, "พค": 5, "พฤษภาคม": 5, "พฤษภา": 5,
+    "มิ.ย.": 6, "มิย": 6, "มิถุนายน": 6, "มิถุนา": 6,
+    "ก.ค.": 7, "กค": 7, "กรกฎาคม": 7, "กรกฎา": 7,
+    "ส.ค.": 8, "สค": 8, "สิงหาคม": 8, "สิงหา": 8,
+    "ก.ย.": 9, "กย": 9, "กันยายน": 9, "กันยา": 9,
+    "ต.ค.": 10, "ตค": 10, "ตุลาคม": 10, "ตุลา": 10,
+    "พ.ย.": 11, "พย": 11, "พฤศจิกายน": 11, "พฤศจิกา": 11,
+    "ธ.ค.": 12, "ธค": 12, "ธันวาคม": 12, "ธันวา": 12,
+}
+
+URL_RE = re.compile(r'https?://[^\s<>"\'\)]+', re.I)
+
+
+class SecretaryError(Exception):
+    def __init__(self, message: str, status_code: int = 400) -> None:
+        super().__init__(message)
+        self.message = message
+        self.status_code = status_code
+
+
+def _now_bkk() -> datetime:
+    return datetime.now(BKK_TZ)
+
+
+def _now_iso() -> str:
+    return _now_bkk().isoformat(timespec="seconds")
+
+
+def _clean_text(v: Any, limit: int = 300) -> str:
+    return re.sub(r"[\r\n\t]+", " ", str(v or "")).strip()[:limit]
+
+
+def _money(v: Any) -> float:
+    try:
+        return round(float(v or 0), 2)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _fmt_money(v: Any) -> str:
+    return f"{_money(v):,.2f}"
+
+
+# ------------------------------------------------------------------ Gemini JSON helper (mockable in tests)
+async def call_gemini_text(
+    prompt: str,
+    settings: Any,
+    *,
+    system_prompt: str = "",
+    json_mode: bool = False,
+    timeout: float = 15.0,
+) -> str | None:
+    """Call Gemini REST API with existing GEMINI_API_KEY / GEMINI_MODEL. Returns text or None."""
+    api_key = str(getattr(settings, "gemini_api_key", "") or "").strip()
+    if not api_key:
+        return None
+    model = str(getattr(settings, "gemini_model", "") or "gemini-2.5-flash").strip() or "gemini-2.5-flash"
+    model = re.sub(r"[^A-Za-z0-9._-]", "", model)[:80] or "gemini-2.5-flash"
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    gen_cfg: dict[str, Any] = {"temperature": 0.1, "maxOutputTokens": 1024}
+    if json_mode:
+        gen_cfg["responseMimeType"] = "application/json"
+    body: dict[str, Any] = {
+        "contents": [{"role": "user", "parts": [{"text": prompt}]}],
+        "generationConfig": gen_cfg,
+    }
+    if system_prompt:
+        body["systemInstruction"] = {"parts": [{"text": system_prompt}]}
+    headers = {"x-goog-api-key": api_key, "Content-Type": "application/json"}
+    try:
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            resp = await client.post(url, json=body, headers=headers)
+        if resp.status_code != 200:
+            log.warning("secretary gemini HTTP %s", resp.status_code)
+            return None
+        data = resp.json()
+        cands = data.get("candidates") or []
+        if not cands:
+            return None
+        parts = ((cands[0].get("content") or {}).get("parts") or [])
+        texts = [str(p.get("text") or "") for p in parts if isinstance(p, dict) and p.get("text")]
+        return "".join(texts).strip() or None
+    except Exception:
+        log.warning("secretary gemini call failed", exc_info=True)
+        return None
+
+
+def _parse_json_blob(text: str | None) -> dict[str, Any] | None:
+    if not text:
+        return None
+    s = text.strip()
+    if s.startswith("```"):
+        s = re.sub(r"^```[a-zA-Z]*\s*", "", s)
+        s = re.sub(r"\s*```$", "", s)
+    m = re.search(r"\{[\s\S]*\}", s)
+    if not m:
+        return None
+    try:
+        d = json.loads(m.group(0))
+        return d if isinstance(d, dict) else None
+    except Exception:
+        return None
+
+
+# ==================================================================
+# 1. AGENTIC QUOTATION BY NATURAL THAI TEXT
+# ==================================================================
+_QUOTE_SYSTEM_PROMPT = (
+    "คุณเป็นผู้ช่วยแยกข้อมูลเพื่อสร้างใบเสนอราคาจากข้อความภาษาไทย\n"
+    "ตอบเป็น JSON เท่านั้น ตามโครงสร้างนี้:\n"
+    "{\n"
+    '  "customer_name": "ชื่อลูกค้า/ร้าน/บริษัท หรือ empty string",\n'
+    '  "items": [{"query": "ชื่อสินค้าหรือรหัสสินค้า", "qty": 1, "unit_price": null, "discount_pct": 0}],\n'
+    '  "discount_pct": 0,\n'
+    '  "discount_amount": 0,\n'
+    '  "vat_mode": "exclude",\n'
+    '  "notes": ""\n'
+    "}\n"
+    "กฎ:\n"
+    "- แยกชื่อร้าน/ลูกค้าออกจากชื่อสินค้าให้ชัด เช่น 'ทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 5 ชุด ลด 5%' -> "
+    'customer_name="ร้านกาแฟบ้านสวน", items=[{"query":"รอนด้า","qty":5}], discount_pct=5\n'
+    "- ถ้าระบุ 'รวม vat' หรือ 'รวมแวท' ให้ vat_mode='include', ถ้า 'ไม่รวม vat' ให้ 'exclude', ถ้า 'ไม่มี vat' ให้ 'none'\n"
+    "- ห้ามเดาราคาเอง ถ้าผู้ใช้ไม่ได้บอกราคาต่อหน่วยให้ใส่ unit_price: null\n"
+)
+
+
+def _fallback_parse_quote_text(text: str) -> dict[str, Any]:
+    """Deterministic Thai parser fallback when Gemini is unavailable."""
+    raw = str(text or "").strip()
+    # Strip leading trigger phrases
+    body = re.sub(
+        r"^(?:ช่วย)?(?:สร้าง|ทำ|ออก|ร่าง)(?:ใบเสนอราคา|ใบเสนอ|quote|qt)(?:ให้)?\s*",
+        "",
+        raw,
+        flags=re.I,
+    ).strip()
+
+    # Extract VAT mode
+    vat_mode = "exclude"
+    if re.search(r"รวม\s*(?:vat|แวท|ภาษี)", body, re.I):
+        vat_mode = "include"
+        body = re.sub(r"รวม\s*(?:vat|แวท|ภาษี)", "", body, flags=re.I)
+    elif re.search(r"(?:ไม่คิด|ไม่มี|งด)\s*(?:vat|แวท|ภาษี)", body, re.I):
+        vat_mode = "none"
+        body = re.sub(r"(?:ไม่คิด|ไม่มี|งด)\s*(?:vat|แวท|ภาษี)", "", body, flags=re.I)
+
+    # Extract overall discount % or amount
+    discount_pct = 0.0
+    discount_amount = 0.0
+    m_dp = re.search(r"(?:ส่วนลด|ลด)\s*(\d+(?:\.\d+)?)\s*%", body)
+    if m_dp:
+        discount_pct = float(m_dp.group(1))
+        body = (body[:m_dp.start()] + " " + body[m_dp.end():]).strip()
+    else:
+        m_da = re.search(r"(?:ส่วนลด|ลด)\s*(\d+(?:,\d{3})*(?:\.\d+)?)\s*(?:บาท)?", body)
+        if m_da:
+            discount_amount = float(m_da.group(1).replace(",", ""))
+            body = (body[:m_da.start()] + " " + body[m_da.end():]).strip()
+
+    # Try to find customer prefix: ร้าน..., บริษัท..., บจก...., คุณ..., ลูกค้า...
+    customer_name = ""
+    rest = body
+    m_cust = re.match(
+        r"^(?:ให้\s*)?(?:ลูกค้า\s*)?((?:ร้าน|บริษัท|บจก\.?|หจก\.?|คุณ|โครงการ)\S+(?:\s+\S+)?)(?:\s+(.*))?$",
+        body,
+    )
+    if m_cust:
+        cand_cust = m_cust.group(1).strip()
+        cand_rest = (m_cust.group(2) or "").strip()
+        # Check if cand_cust swallowed a qty number
+        if re.search(r"\d+\s*(?:ชุด|ชิ้น|กล่อง|อัน|ใบ|ตัว|ตร\.?ม\.?|แพ็ค|ลัง)", cand_cust):
+            m_c1 = re.match(r"^(?:ให้\s*)?(?:ลูกค้า\s*)?((?:ร้าน|บริษัท|บจก\.?|หจก\.?|คุณ|โครงการ)\S+)(?:\s+(.*))?$", body)
+            if m_c1:
+                customer_name = m_c1.group(1).strip()
+                rest = (m_c1.group(2) or "").strip()
+        else:
+            customer_name = cand_cust
+            rest = cand_rest
+
+    # Parse items: "<product> <qty> [unit]" separated by comma, และ, +, /
+    items: list[dict[str, Any]] = []
+    chunks = [c.strip() for c in re.split(r"[,\n+]|\s+และ\s+", rest) if c.strip()]
+    for ch in chunks:
+        # Match "<name> <qty> <unit?>" or "<name> x <qty>"
+        m_it = re.match(
+            r"^(.+?)\s+(?:x\s*|จำนวน\s*)?(\d+(?:\.\d+)?)\s*(?:ชุด|ชิ้น|กล่อง|อัน|ใบ|ตัว|ตร\.?ม\.?|แพ็ค|ลัง|เมตร|เส้น|ถุง|ถัง|แกลลอน|เครื่อง|คู่)?(?:\s*@\s*(\d+(?:,\d{3})*(?:\.\d+)?))?$",
+            ch,
+            re.I,
+        )
+        if m_it:
+            q_txt = m_it.group(1).strip()
+            qty = float(m_it.group(2))
+            up = float(m_it.group(3).replace(",", "")) if m_it.group(3) else None
+            # If customer_name wasn't found and q_txt has 2+ words, see if first token is customer
+            if not customer_name and " " in q_txt:
+                parts = q_txt.split(None, 1)
+                if len(parts) == 2 and len(parts[0]) >= 3:
+                    customer_name = parts[0]
+                    q_txt = parts[1]
+            items.append({"query": q_txt, "qty": qty, "unit_price": up, "discount_pct": 0.0})
+        elif ch:
+            items.append({"query": ch, "qty": 1.0, "unit_price": None, "discount_pct": 0.0})
+
+    return {
+        "customer_name": customer_name,
+        "items": items,
+        "discount_pct": discount_pct,
+        "discount_amount": discount_amount,
+        "vat_mode": vat_mode,
+        "notes": "",
+    }
+
+
+async def extract_quote_intent(text: str, settings: Any) -> dict[str, Any]:
+    """Extract customer, items, discount, VAT from natural Thai text via Gemini with local fallback."""
+    raw_resp = await call_gemini_text(
+        f"ข้อความลูกค้า/พนักงาน: {text}",
+        settings,
+        system_prompt=_QUOTE_SYSTEM_PROMPT,
+        json_mode=True,
+    )
+    parsed = _parse_json_blob(raw_resp)
+    if parsed and isinstance(parsed.get("items"), list) and parsed["items"]:
+        clean_items = []
+        for it in parsed["items"][:20]:
+            if not isinstance(it, dict):
+                continue
+            q = _clean_text(it.get("query") or it.get("name") or "", 160)
+            if not q:
+                continue
+            try:
+                qty = float(it.get("qty") or 1)
+            except (TypeError, ValueError):
+                qty = 1.0
+            if qty <= 0:
+                qty = 1.0
+            up = None
+            if it.get("unit_price") not in (None, "", 0, "0"):
+                try:
+                    up = float(it["unit_price"])
+                except (TypeError, ValueError):
+                    up = None
+            try:
+                dp = float(it.get("discount_pct") or 0)
+            except (TypeError, ValueError):
+                dp = 0.0
+            clean_items.append({"query": q, "qty": qty, "unit_price": up, "discount_pct": max(0.0, min(100.0, dp))})
+        if clean_items:
+            vm = str(parsed.get("vat_mode") or "exclude").lower()
+            if vm not in ("exclude", "include", "none"):
+                vm = "exclude"
+            return {
+                "customer_name": _clean_text(parsed.get("customer_name") or "", 160),
+                "items": clean_items,
+                "discount_pct": max(0.0, min(100.0, _money(parsed.get("discount_pct")))),
+                "discount_amount": max(0.0, _money(parsed.get("discount_amount"))),
+                "vat_mode": vm,
+                "notes": _clean_text(parsed.get("notes") or "", 400),
+                "via": "gemini",
+            }
+    fb = _fallback_parse_quote_text(text)
+    fb["via"] = "fallback"
+    return fb
+
+
+async def _load_active_products() -> list[dict[str, Any]]:
+    rows = await db.fetch_all(
+        """
+        SELECT p.id, p.sku, p.name, p.brand, c.name AS category, p.unit, p.sale_price,
+               (SELECT pi.image_url FROM product_images pi
+                WHERE pi.product_id = p.id
+                ORDER BY pi.is_primary DESC, pi.sort_order ASC, pi.id ASC LIMIT 1) AS primary_image_url
+        FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.is_active = TRUE
+        ORDER BY p.id ASC
+        """
+    )
+    out = []
+    for r in rows or []:
+        d = dict(r)
+        d["image_url"] = d.get("primary_image_url") or None
+        d.pop("primary_image_url", None)
+        # Never carry cost_price in quotation drafting
+        d.pop("cost_price", None)
+        out.append(d)
+    return out
+
+
+def _score_product_match(query: str, prod: dict[str, Any]) -> int:
+    q = query.strip().lower()
+    if not q:
+        return 0
+    sku = str(prod.get("sku") or "").strip().lower()
+    name = str(prod.get("name") or "").strip().lower()
+    brand = str(prod.get("brand") or "").strip().lower()
+    combined = f"{sku} {name} {brand}".strip()
+    if sku and q == sku:
+        return 100
+    if name and q == name:
+        return 95
+    if sku and q in sku:
+        return 85
+    if name and q in name:
+        return 80
+    if combined and q in combined:
+        return 70
+    tokens = [t for t in re.split(r"[\s\-_/]+", q) if len(t) >= 2]
+    if not tokens:
+        return 0
+    hits = sum(1 for t in tokens if t in combined)
+    if hits == 0:
+        return 0
+    return int(60 * hits / len(tokens))
+
+
+async def match_customer_for_draft(customer_name: str, user: dict[str, Any]) -> dict[str, Any]:
+    """Match customer against existing AR/project customers (branch-scoped), or return new customer dict."""
+    name = _clean_text(customer_name, 160)
+    if not name:
+        return {"name": "ลูกค้าทั่วไป", "matched_existing": False}
+    try:
+        await branches.ensure_loaded()
+        vis = branches.visible_branch_codes(user)
+        snap = await db.ar_snapshot()
+        custs = list((snap.get("customers") or {}).values())
+        q_low = name.lower()
+        best = None
+        best_score = 0
+        for c in custs:
+            if c.get("deleted"):
+                continue
+            bcode = branches.normalize_branch_code(c.get("branch_code"))
+            if vis is not None and bcode not in vis:
+                continue
+            cname = str(c.get("name") or "").strip()
+            clow = cname.lower()
+            if not clow:
+                continue
+            score = 0
+            if q_low == clow:
+                score = 100
+            elif q_low in clow or clow in q_low:
+                score = 80
+            if score > best_score:
+                best_score = score
+                best = c
+        if best and best_score >= 80:
+            return {
+                "customer_id": best.get("customer_id"),
+                "name": best.get("name") or name,
+                "address": best.get("address") or "",
+                "phone": best.get("phone") or "",
+                "tax_id": best.get("tax_id") or "",
+                "matched_existing": True,
+            }
+    except Exception:
+        log.debug("customer match skipped", exc_info=True)
+    return {"name": name, "matched_existing": False}
+
+
+async def _load_quote_drafts() -> dict[str, dict[str, Any]]:
+    rows = await db._rows_of_type(QUOTE_DRAFT_EVENT)
+    return {str(d["draft_id"]).upper(): d for d in rows if isinstance(d, dict) and d.get("draft_id")}
+
+
+async def _save_quote_draft(draft: dict[str, Any], user: dict[str, Any], line_user_id: str | None) -> None:
+    await db.execute(
+        "INSERT INTO chatbot_logs (user_id, line_user_id, raw_query, response_type) VALUES (%s, %s, %s, %s)",
+        (int(user["id"]), line_user_id, json.dumps(draft, ensure_ascii=False), QUOTE_DRAFT_EVENT),
+    )
+
+
+async def create_quote_draft(
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    settings: Any,
+    *,
+    branch_code: str | None = None,
+) -> dict[str, Any]:
+    """Parse natural Thai text into a DRAFT quotation (never writes a real quote until confirmed)."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    if not permissions.can(user, "quote.use"):
+        raise SecretaryError("⛔ บัญชีของคุณไม่มีสิทธิ์สร้างใบเสนอราคา (ต้องเปิดสิทธิ์ quote.use)", 403)
+
+    bcode = branches.normalize_branch_code(branch_code) if branch_code else branches.default_branch_for_user(user, require_edit=True)
+    if not bcode or not branches.can_branch(user, bcode, "edit"):
+        raise SecretaryError("⛔ คุณไม่มีสิทธิ์สร้างใบเสนอราคาในสาขานี้ กรุณาเลือกสาขาที่มีสิทธิ์แก้ไข", 403)
+
+    extracted = await extract_quote_intent(text, settings)
+    raw_items = extracted.get("items") or []
+    if not raw_items:
+        raise SecretaryError(
+            "ยังไม่พบรายการสินค้าครับ ลองพิมพ์เช่น:\n"
+            "ทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 5 ชุด ลด 5%"
+        )
+
+    products = await _load_active_products()
+    matched_items: list[dict[str, Any]] = []
+    ambiguous: list[dict[str, Any]] = []
+    unmatched: list[str] = []
+
+    for ri in raw_items:
+        q = str(ri.get("query") or "").strip()
+        qty = float(ri.get("qty") or 1)
+        override_price = ri.get("unit_price")
+        disc_pct = float(ri.get("discount_pct") or 0)
+
+        scored = []
+        for p in products:
+            sc = _score_product_match(q, p)
+            if sc >= 40:
+                scored.append((sc, p))
+        scored.sort(key=lambda x: (-x[0], int(x[1]["id"])))
+
+        if not scored:
+            unmatched.append(q)
+            continue
+
+        top_score, top_prod = scored[0]
+        # Ambiguous if multiple close matches and not an exact SKU/name match
+        close = [p for sc, p in scored if sc >= top_score - 5 and top_score < 95]
+        if len(close) > 1:
+            ambiguous.append({
+                "query": q,
+                "qty": qty,
+                "candidates": [
+                    {
+                        "id": p["id"],
+                        "sku": p["sku"],
+                        "name": p["name"],
+                        "sale_price": _money(p.get("sale_price")),
+                        "unit": p.get("unit") or "ชิ้น",
+                        "image_url": p.get("image_url"),
+                    }
+                    for p in close[:5]
+                ],
+            })
+            # Still pre-select top candidate in draft so user can either confirm or pick another
+        unit_price = _money(override_price) if override_price is not None else _money(top_prod.get("sale_price"))
+        matched_items.append({
+            "product_id": int(top_prod["id"]),
+            "sku": top_prod.get("sku"),
+            "name": top_prod.get("name"),
+            "brand": top_prod.get("brand"),
+            "unit": top_prod.get("unit") or "ชิ้น",
+            "qty": qty,
+            "unit_price": unit_price,
+            "discount_type": "percent" if disc_pct > 0 else "amount",
+            "discount_value": disc_pct if disc_pct > 0 else 0.0,
+            "image_url": top_prod.get("image_url"),
+        })
+
+    if not matched_items:
+        raise SecretaryError(
+            f"ไม่พบสินค้าที่ตรงกับ: {', '.join(unmatched)}\n"
+            "ลองระบุชื่อสินค้าหรือรหัส SKU ให้ชัดขึ้นครับ"
+        )
+
+    cleaned = quotes.clean_items(matched_items)
+    dtype = "percent" if extracted.get("discount_pct", 0) > 0 else "amount"
+    dval = extracted.get("discount_pct", 0) if dtype == "percent" else extracted.get("discount_amount", 0)
+    vat_mode = extracted.get("vat_mode") or "exclude"
+    totals = quotes.compute_totals(cleaned, dtype, dval, vat_mode)
+    customer = await match_customer_for_draft(extracted.get("customer_name") or "", user)
+
+    draft_id = "QD" + secrets.token_hex(3).upper()
+    draft: dict[str, Any] = {
+        "draft_id": draft_id,
+        "status": "pending",
+        "user_id": int(user["id"]),
+        "username": user.get("username"),
+        "line_user_id": line_user_id,
+        "branch_code": bcode,
+        "branch_label": branches.branch_label(bcode),
+        "customer": customer,
+        "items": cleaned,
+        "discount_type": dtype,
+        "discount_value": float(dval or 0),
+        "vat_mode": vat_mode,
+        "notes": extracted.get("notes") or "",
+        "subtotal": totals["subtotal"],
+        "discount_amount": totals["overall_discount_amount"],
+        "vat_amount": totals["vat_amount"],
+        "grand_total": totals["grand_total"],
+        "ambiguous": ambiguous,
+        "unmatched": unmatched,
+        "raw_text": _clean_text(text, 500),
+        "via": extracted.get("via") or "fallback",
+        "created_at": _now_iso(),
+        "quote_id": None,
+        "quote_no": None,
+    }
+    await _save_quote_draft(draft, user, line_user_id)
+    return draft
+
+
+async def get_quote_draft(draft_id: str) -> dict[str, Any] | None:
+    drafts = await _load_quote_drafts()
+    return drafts.get(str(draft_id or "").strip().upper())
+
+
+async def confirm_quote_draft(
+    draft_id: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+) -> dict[str, Any]:
+    """Confirm a pending quote draft and create the real quotation via quotes.create_quote."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    if not permissions.can(user, "quote.use"):
+        raise SecretaryError("⛔ บัญชีของคุณไม่มีสิทธิ์สร้างใบเสนอราคา", 403)
+    draft = await get_quote_draft(draft_id)
+    if not draft:
+        raise SecretaryError("ไม่พบร่างใบเสนอราคานี้แล้ว กรุณาสั่งสร้างใหม่ครับ", 404)
+    if int(draft.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ คุณไม่สามารถยืนยันร่างใบเสนอราคาของผู้อื่นได้", 403)
+    if draft.get("status") == "confirmed" and draft.get("quote_id"):
+        return await quotes.get_quote(str(draft["quote_id"]))
+    if draft.get("status") != "pending":
+        raise SecretaryError("ร่างใบเสนอราคานี้ถูกยกเลิกหรือดำเนินการไปแล้วครับ")
+
+    bcode = branches.normalize_branch_code(draft.get("branch_code"))
+    if not branches.can_branch(user, bcode, "edit"):
+        raise SecretaryError("⛔ คุณไม่มีสิทธิ์สร้างใบเสนอราคาในสาขานี้", 403)
+
+    fields = {
+        "customer": draft.get("customer") or {"name": "ลูกค้าทั่วไป"},
+        "items": draft.get("items") or [],
+        "discount_type": draft.get("discount_type") or "amount",
+        "discount_value": draft.get("discount_value") or 0,
+        "vat_mode": draft.get("vat_mode") or "exclude",
+        "notes": draft.get("notes") or "",
+        "branch_code": bcode,
+    }
+    created = await quotes.create_quote(fields, user)
+    updated_draft = dict(draft)
+    updated_draft["status"] = "confirmed"
+    updated_draft["quote_id"] = created.get("quote_id")
+    updated_draft["quote_no"] = created.get("quote_no")
+    updated_draft["confirmed_at"] = _now_iso()
+    await _save_quote_draft(updated_draft, user, line_user_id)
+    return created
+
+
+async def cancel_quote_draft(draft_id: str, user: dict[str, Any], line_user_id: str | None) -> dict[str, Any]:
+    draft = await get_quote_draft(draft_id)
+    if not draft:
+        raise SecretaryError("ไม่พบร่างใบเสนอราคานี้ครับ", 404)
+    if int(draft.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ คุณไม่สามารถยกเลิกร่างใบเสนอราคาของผู้อื่นได้", 403)
+    updated = dict(draft)
+    updated["status"] = "cancelled"
+    updated["cancelled_at"] = _now_iso()
+    await _save_quote_draft(updated, user, line_user_id)
+    return updated
+
+
+async def swap_draft_product(
+    draft_id: str,
+    old_query: str,
+    product_id: int,
+    user: dict[str, Any],
+    line_user_id: str | None,
+) -> dict[str, Any]:
+    """Replace an ambiguous item in a pending draft with the user's chosen product_id."""
+    draft = await get_quote_draft(draft_id)
+    if not draft or draft.get("status") != "pending":
+        raise SecretaryError("ไม่พบร่างใบเสนอราคาที่รออยู่ครับ", 404)
+    if int(draft.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ ไม่มีสิทธิ์แก้ไขร่างนี้", 403)
+    products = await _load_active_products()
+    chosen = next((p for p in products if int(p["id"]) == int(product_id)), None)
+    if not chosen:
+        raise SecretaryError("ไม่พบสินค้าที่เลือกครับ", 404)
+
+    items = [dict(it) for it in (draft.get("items") or [])]
+    # Replace first item matching ambiguous query or index 0
+    replaced = False
+    amb = list(draft.get("ambiguous") or [])
+    new_amb = []
+    for a in amb:
+        if str(a.get("query") or "") == old_query and not replaced:
+            cand_ids = {int(c["id"]) for c in (a.get("candidates") or [])}
+            for idx, it in enumerate(items):
+                if int(it.get("product_id") or 0) in cand_ids:
+                    items[idx]["product_id"] = int(chosen["id"])
+                    items[idx]["sku"] = chosen.get("sku")
+                    items[idx]["name"] = chosen.get("name")
+                    items[idx]["brand"] = chosen.get("brand")
+                    items[idx]["unit"] = chosen.get("unit") or "ชิ้น"
+                    items[idx]["unit_price"] = _money(chosen.get("sale_price"))
+                    items[idx]["image_url"] = chosen.get("image_url")
+                    replaced = True
+                    break
+        else:
+            new_amb.append(a)
+    if not replaced and items:
+        items[0]["product_id"] = int(chosen["id"])
+        items[0]["sku"] = chosen.get("sku")
+        items[0]["name"] = chosen.get("name")
+        items[0]["unit_price"] = _money(chosen.get("sale_price"))
+        items[0]["image_url"] = chosen.get("image_url")
+
+    cleaned = quotes.clean_items(items)
+    totals = quotes.compute_totals(cleaned, draft.get("discount_type") or "amount", draft.get("discount_value") or 0, draft.get("vat_mode") or "exclude")
+    updated = dict(draft)
+    updated["items"] = cleaned
+    updated["ambiguous"] = new_amb
+    updated.update({
+        "subtotal": totals["subtotal"],
+        "discount_amount": totals["overall_discount_amount"],
+        "vat_amount": totals["vat_amount"],
+        "grand_total": totals["grand_total"],
+    })
+    await _save_quote_draft(updated, user, line_user_id)
+    return updated
+
+
+# ==================================================================
+# 2. RECEIPTS (เก็บบิล) - REUSE GEMINI OCR & EXPENSES
+# ==================================================================
+async def set_pending_receipt(user_id: int, line_user_id: str) -> None:
+    payload = {"active": True, "user_id": int(user_id), "line_user_id": line_user_id, "at": _now_iso()}
+    await db.log_chat(json.dumps(payload, ensure_ascii=False), int(user_id), line_user_id, None, RECEIPT_PENDING_EVENT)
+
+
+async def clear_pending_receipt(user_id: int, line_user_id: str) -> None:
+    payload = {"active": False, "user_id": int(user_id), "line_user_id": line_user_id, "at": _now_iso()}
+    await db.log_chat(json.dumps(payload, ensure_ascii=False), int(user_id), line_user_id, None, RECEIPT_PENDING_EVENT)
+
+
+async def get_pending_receipt(user_id: int, line_user_id: str) -> dict[str, Any] | None:
+    row = await db.fetch_one(
+        "SELECT raw_query FROM chatbot_logs WHERE response_type = %s AND user_id = %s AND line_user_id = %s ORDER BY id DESC LIMIT 1",
+        (RECEIPT_PENDING_EVENT, int(user_id), str(line_user_id)),
+    )
+    if not row:
+        return None
+    try:
+        d = json.loads(row.get("raw_query") or "{}")
+    except Exception:
+        return None
+    if not isinstance(d, dict) or not d.get("active"):
+        return None
+    try:
+        at = datetime.fromisoformat(str(d.get("at") or ""))
+        if at.tzinfo is None:
+            at = at.replace(tzinfo=BKK_TZ)
+        if _now_bkk() - at > timedelta(minutes=15):
+            return None
+    except Exception:
+        pass
+    return d
+
+
+async def process_receipt_image(
+    data: bytes,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    settings: Any,
+) -> dict[str, Any]:
+    """OCR a receipt photo via existing Gemini OCR, auto-categorize, upload image, store by month/category."""
+    await branches.ensure_loaded()
+    detected = storage.detect_image_type(data)
+    if not detected:
+        raise SecretaryError("ไฟล์ไม่ใช่รูปภาพ JPEG, PNG หรือ WebP")
+    mime, _ext = detected
+
+    rec_id = "RC" + secrets.token_hex(3).upper()
+    image_url = None
+    if getattr(settings, "storage_upload_enabled", False):
+        try:
+            image_url, _path = await storage.upload_ocr_image(settings, rec_id, data)
+        except Exception:
+            log.warning("receipt image upload failed, continuing with OCR")
+
+    extracted: dict[str, Any] = {}
+    try:
+        ocr_res = await ocr.analyze_image(settings, data, mime, doc_type_hint="receipt")
+        if isinstance(ocr_res, dict):
+            extracted = ocr_res.get("extracted") or ocr_res
+    except Exception:
+        log.warning("receipt OCR failed, recording minimal receipt", exc_info=True)
+
+    category = ocr.classify_expense_category(extracted) if extracted else "อื่นๆ"
+    summary = ocr.summarize_expense_items(extracted) if extracted else ""
+    vendor = _clean_text(extracted.get("vendor_name") or extracted.get("counterparty") or "ร้านค้า", 140)
+    total = _money(extracted.get("grand_total") or extracted.get("total_amount") or extracted.get("amount") or 0)
+    doc_date = str(extracted.get("doc_date") or "").strip() or _now_bkk().date().isoformat()
+    month_key = doc_date[:7] if len(doc_date) >= 7 else _now_bkk().strftime("%Y-%m")
+    bcode = branches.default_branch_for_user(user) or branches.DEFAULT_BRANCH_CODE
+
+    rec = {
+        "receipt_id": rec_id,
+        "user_id": int(user["id"]),
+        "username": user.get("username"),
+        "branch_code": bcode,
+        "vendor": vendor,
+        "category": category,
+        "amount": total,
+        "doc_date": doc_date,
+        "month": month_key,
+        "summary": _clean_text(summary, 240),
+        "image_url": image_url,
+        "created_at": _now_iso(),
+    }
+    await db.log_chat(json.dumps(rec, ensure_ascii=False), int(user["id"]), line_user_id, None, RECEIPT_EVENT)
+    if line_user_id:
+        await clear_pending_receipt(int(user["id"]), line_user_id)
+    return rec
+
+
+async def list_receipts(user: dict[str, Any], *, month: str | None = None, limit: int = 100) -> list[dict[str, Any]]:
+    rows = await db._rows_of_type(RECEIPT_EVENT)
+    is_admin = user.get("role") == "admin"
+    uid = int(user["id"])
+    out: list[dict[str, Any]] = []
+    for d in rows:
+        if not isinstance(d, dict) or not d.get("receipt_id"):
+            continue
+        if not is_admin and int(d.get("user_id") or 0) != uid:
+            continue
+        if month and str(d.get("month") or "") != month:
+            continue
+        out.append(d)
+    out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return out[:limit]
+
+
+async def get_receipts_summary(user: dict[str, Any], *, month: str | None = None) -> dict[str, Any]:
+    target_month = month or _now_bkk().strftime("%Y-%m")
+    recs = await list_receipts(user, month=target_month, limit=500)
+    by_cat: dict[str, dict[str, Any]] = {}
+    total = 0.0
+    for r in recs:
+        cat = str(r.get("category") or "อื่นๆ")
+        amt = _money(r.get("amount"))
+        total += amt
+        b = by_cat.setdefault(cat, {"category": cat, "count": 0, "total": 0.0})
+        b["count"] += 1
+        b["total"] = round(b["total"] + amt, 2)
+    cats = sorted(by_cat.values(), key=lambda x: -x["total"])
+    return {"month": target_month, "count": len(recs), "total": round(total, 2), "by_category": cats, "recent": recs[:8]}
+
+
+# ==================================================================
+# 3. REMINDERS (ตั้งเตือน) - NATURAL THAI PARSING + CRON DELIVERY
+# ==================================================================
+def parse_thai_reminder_local(text: str, now_bkk: datetime | None = None) -> dict[str, Any] | None:
+    """Deterministic Thai reminder parser for common patterns."""
+    now = now_bkk or _now_bkk()
+    raw = str(text or "").strip()
+    body = re.sub(r"^(?:ตั้งเตือน|เตือนฉัน|เตือนด้วย|ช่วยเตือน|remind\s*me|remind)\s*", "", raw, flags=re.I).strip()
+    if not body:
+        return None
+
+    # 1. Relative: อีก N นาที / ชั่วโมง
+    m_rel = re.search(r"อีก\s*(\d+)\s*(นาที|ชั่วโมง|ชม\.?|วัน)", body)
+    if m_rel:
+        val = int(m_rel.group(1))
+        unit = m_rel.group(2)
+        if unit == "นาที":
+            due = now + timedelta(minutes=val)
+        elif unit.startswith("ช"):
+            due = now + timedelta(hours=val)
+        else:
+            due = now + timedelta(days=val)
+        task = (body[:m_rel.start()] + " " + body[m_rel.end():]).strip(" -:")
+        return {"due_at": due.replace(second=0, microsecond=0), "text": task or body}
+
+    # Determine date offset
+    target_date = now.date()
+    span_removed = body
+
+    if "มะรืนนี้" in span_removed or "มะรืน" in span_removed:
+        target_date = now.date() + timedelta(days=2)
+        span_removed = re.sub(r"มะรืนนี้|มะรืน", "", span_removed).strip()
+    elif "พรุ่งนี้" in span_removed:
+        target_date = now.date() + timedelta(days=1)
+        span_removed = span_removed.replace("พรุ่งนี้", "").strip()
+    elif "วันนี้" in span_removed:
+        target_date = now.date()
+        span_removed = span_removed.replace("วันนี้", "").strip()
+    else:
+        # Check DD/MM/YYYY or DD/MM
+        m_dmy = re.search(r"(?:วันที่\s*)?(\d{1,2})/(\d{1,2})(?:/(\d{2,4}))?", span_removed)
+        if m_dmy:
+            dd, mm = int(m_dmy.group(1)), int(m_dmy.group(2))
+            yy = int(m_dmy.group(3)) if m_dmy.group(3) else now.year
+            if yy > 2400:
+                yy -= 543
+            elif yy < 100:
+                yy += 2000
+            try:
+                target_date = date(yy, mm, dd)
+                span_removed = (span_removed[:m_dmy.start()] + " " + span_removed[m_dmy.end():]).strip()
+            except ValueError:
+                pass
+        else:
+            # Check วันที่ D <Thai month>
+            m_th = re.search(r"(?:วันที่\s*)?(\d{1,2})\s*(" + "|".join(re.escape(k) for k in THAI_MONTHS) + r")(?:\s*(\d{4})(?!\s*[:\.]))?", span_removed)
+            if m_th:
+                dd = int(m_th.group(1))
+                mm = THAI_MONTHS[m_th.group(2)]
+                yy = int(m_th.group(3)) if m_th.group(3) else now.year
+                if yy > 2400:
+                    yy -= 543
+                elif yy < 100:
+                    yy += 2000
+                try:
+                    target_date = date(yy, mm, dd)
+                    if not m_th.group(3) and target_date < now.date():
+                        target_date = date(yy + 1, mm, dd)
+                    span_removed = (span_removed[:m_th.start()] + " " + span_removed[m_th.end():]).strip()
+                except ValueError:
+                    pass
+
+    # Determine time
+    hh, mi = 9, 0
+    found_time = False
+    # HH:MM or HH.MM น.
+    m_hm = re.search(r"(?:เวลา\s*|ตอน\s*)?(\d{1,2})[:\.](\d{2})\s*(?:น\.?)?", span_removed)
+    if m_hm:
+        hh, mi = int(m_hm.group(1)), int(m_hm.group(2))
+        found_time = True
+        span_removed = (span_removed[:m_hm.start()] + " " + span_removed[m_hm.end():]).strip()
+    else:
+        # บ่าย X โมง
+        m_pm = re.search(r"(?:ตอน\s*)?บ่าย\s*(\d{1,2})?\s*(?:โมง)?(?:ครึ่ง)?", span_removed)
+        if m_pm:
+            raw_h = int(m_pm.group(1)) if m_pm.group(1) else 1
+            hh = raw_h + 12 if raw_h < 12 else raw_h
+            mi = 30 if "ครึ่ง" in m_pm.group(0) else 0
+            found_time = True
+            span_removed = (span_removed[:m_pm.start()] + " " + span_removed[m_pm.end():]).strip()
+        else:
+            # X โมง (เช้า/เย็น) / X ทุ่ม / เที่ยง
+            m_m = re.search(r"(?:ตอน\s*)?(\d{1,2})\s*โมง(?:\s*(เช้า|เย็น))?(?:ครึ่ง)?", span_removed)
+            if m_m:
+                hh = int(m_m.group(1))
+                period = m_m.group(2) or ""
+                if period == "เย็น" and hh < 12:
+                    hh += 12
+                mi = 30 if "ครึ่ง" in m_m.group(0) else 0
+                found_time = True
+                span_removed = (span_removed[:m_m.start()] + " " + span_removed[m_m.end():]).strip()
+            else:
+                m_thum = re.search(r"(?:ตอน\s*)?(\d{1,2})\s*ทุ่ม(?:ครึ่ง)?", span_removed)
+                if m_thum:
+                    hh = min(23, int(m_thum.group(1)) + 18)
+                    mi = 30 if "ครึ่ง" in m_thum.group(0) else 0
+                    found_time = True
+                    span_removed = (span_removed[:m_thum.start()] + " " + span_removed[m_thum.end():]).strip()
+                elif "เที่ยง" in span_removed:
+                    hh, mi = 12, 0
+                    found_time = True
+                    span_removed = span_removed.replace("เที่ยง", "").strip()
+
+    if not found_time and target_date == now.date():
+        # No time & no future date found -> default 1 hour from now if text exists
+        return None
+
+    hh = max(0, min(23, hh))
+    mi = max(0, min(59, mi))
+    due = datetime(target_date.year, target_date.month, target_date.day, hh, mi, 0, tzinfo=BKK_TZ)
+    task = re.sub(r"\s+", " ", span_removed).strip(" -:")
+    return {"due_at": due, "text": task or body}
+
+
+async def parse_thai_reminder(text: str, settings: Any = None, now_bkk: datetime | None = None) -> dict[str, Any]:
+    now = now_bkk or _now_bkk()
+    local = parse_thai_reminder_local(text, now)
+    if local:
+        return local
+    # Fallback to Gemini if available
+    if settings is not None:
+        prompt = (
+            f"วันเวลาปัจจุบัน (UTC+7): {now.isoformat(timespec='minutes')}\n"
+            f"ข้อความตั้งเตือน: {text}\n"
+            'ตอบเป็น JSON เท่านั้น: {"due_at": "YYYY-MM-DDTHH:MM:00+07:00", "text": "เรื่องที่ต้องเตือน"}'
+        )
+        res = _parse_json_blob(await call_gemini_text(prompt, settings, json_mode=True))
+        if res and res.get("due_at"):
+            try:
+                dt = datetime.fromisoformat(str(res["due_at"]))
+                if dt.tzinfo is None:
+                    dt = dt.replace(tzinfo=BKK_TZ)
+                return {"due_at": dt, "text": _clean_text(res.get("text") or text, 240)}
+            except Exception:
+                pass
+    raise SecretaryError(
+        "ยังไม่เข้าใจเวลาที่ต้องการเตือนครับ ลองพิมพ์เช่น:\n"
+        "• ตั้งเตือน พรุ่งนี้ 9 โมง โทรหาลูกค้าบ้านสวน\n"
+        "• ตั้งเตือน อีก 30 นาที ส่งใบเสนอราคา\n"
+        "• ตั้งเตือน วันที่ 5 ม.ค. 14:30 ประชุมทีม"
+    )
+
+
+async def _load_all_reminders(conn: Any = None) -> dict[str, dict[str, Any]]:
+    rows = await db._rows_of_type(REMINDER_EVENT, conn)
+    return {str(d["reminder_id"]).upper(): d for d in rows if isinstance(d, dict) and d.get("reminder_id")}
+
+
+async def create_reminder(
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    settings: Any = None,
+    *,
+    due_at_override: datetime | None = None,
+    task_override: str | None = None,
+) -> dict[str, Any]:
+    if due_at_override is not None:
+        due_dt = due_at_override
+        task = _clean_text(task_override or text, 240)
+    else:
+        parsed = await parse_thai_reminder(text, settings=settings)
+        due_dt = parsed["due_at"]
+        task = _clean_text(parsed["text"], 240)
+
+    rem_id = "RM" + secrets.token_hex(3).upper()
+    rec = {
+        "reminder_id": rem_id,
+        "user_id": int(user["id"]),
+        "username": user.get("username"),
+        "line_user_id": line_user_id or user.get("line_user_id"),
+        "text": task,
+        "due_at": due_dt.isoformat(timespec="seconds"),
+        "status": "pending",
+        "created_at": _now_iso(),
+    }
+    await db.log_chat(json.dumps(rec, ensure_ascii=False), int(user["id"]), rec["line_user_id"], None, REMINDER_EVENT)
+    return rec
+
+
+async def list_reminders(user: dict[str, Any], *, status: str | None = "pending", limit: int = 50) -> list[dict[str, Any]]:
+    latest = await _load_all_reminders()
+    uid = int(user["id"])
+    is_admin = user.get("role") == "admin"
+    out = []
+    for d in latest.values():
+        if not is_admin and int(d.get("user_id") or 0) != uid:
+            continue
+        if status and d.get("status") != status:
+            continue
+        out.append(d)
+    out.sort(key=lambda x: str(x.get("due_at") or ""))
+    return out[:limit]
+
+
+async def cancel_reminder(reminder_id: str, user: dict[str, Any]) -> dict[str, Any]:
+    latest = await _load_all_reminders()
+    cur = latest.get(str(reminder_id or "").strip().upper())
+    if not cur:
+        raise SecretaryError("ไม่พบรายการเตือนนี้ครับ", 404)
+    if int(cur.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ ไม่มีสิทธิ์ลบรายการเตือนของผู้อื่น", 403)
+    updated = dict(cur)
+    updated["status"] = "cancelled"
+    updated["cancelled_at"] = _now_iso()
+    await db.log_chat(json.dumps(updated, ensure_ascii=False), int(user["id"]), user.get("line_user_id"), None, REMINDER_EVENT)
+    return updated
+
+
+async def run_due_reminders(line_client: Any, *, trigger: str = "cron", now_bkk: datetime | None = None) -> dict[str, Any]:
+    """Idempotently deliver due reminders via LINE push (guarded by pg_advisory_xact_lock)."""
+    now = now_bkk or _now_bkk()
+    sent_count = 0
+    skipped = 0
+    errors = 0
+    due_list: list[dict[str, Any]] = []
+
+    async with db._get_pool().connection() as conn:
+        async with conn.transaction():
+            await conn.execute("SELECT pg_advisory_xact_lock(hashtext('sec_reminders_cron'))")
+            latest = await _load_all_reminders(conn)
+            cur_sent = await conn.execute(
+                "SELECT raw_query FROM chatbot_logs WHERE response_type = %s",
+                (REMINDER_SENT_EVENT,),
+            )
+            sent_rows = await cur_sent.fetchall()
+            already_sent = {str(r["raw_query"] or "").strip().upper() for r in sent_rows}
+
+            for rid, d in latest.items():
+                if d.get("status") != "pending" or rid in already_sent:
+                    continue
+                try:
+                    due_dt = datetime.fromisoformat(str(d.get("due_at") or ""))
+                    if due_dt.tzinfo is None:
+                        due_dt = due_dt.replace(tzinfo=BKK_TZ)
+                except Exception:
+                    continue
+                if due_dt <= now:
+                    due_list.append(d)
+                    # Mark sent inside lock so concurrent cron runs never double-send
+                    await conn.execute(
+                        "INSERT INTO chatbot_logs (raw_query, user_id, line_user_id, response_type) VALUES (%s, %s, %s, %s)",
+                        (rid, d.get("user_id"), d.get("line_user_id"), REMINDER_SENT_EVENT),
+                    )
+                    upd = dict(d)
+                    upd["status"] = "sent"
+                    upd["sent_at"] = now.isoformat(timespec="seconds")
+                    await conn.execute(
+                        "INSERT INTO chatbot_logs (raw_query, user_id, line_user_id, response_type) VALUES (%s, %s, %s, %s)",
+                        (json.dumps(upd, ensure_ascii=False), d.get("user_id"), d.get("line_user_id"), REMINDER_EVENT),
+                    )
+
+    for d in due_list:
+        lid = d.get("line_user_id")
+        if not lid or line_client is None:
+            skipped += 1
+            continue
+        msg_txt = f"⏰ แจ้งเตือนจากเลขาส่วนตัว\n📌 {d.get('text')}\n🕒 กำหนดเวลา: {str(d.get('due_at') or '')[:16].replace('T', ' ')} น."
+        try:
+            ok = await line_client.push_message(str(lid), [{"type": "text", "text": msg_txt}])
+            if ok:
+                sent_count += 1
+            else:
+                errors += 1
+        except Exception:
+            errors += 1
+            log.warning("reminder LINE push failed for %s", d.get("reminder_id"))
+
+    return {"ok": True, "trigger": trigger, "due": len(due_list), "sent": sent_count, "skipped": skipped, "errors": errors}
+
+
+# ==================================================================
+# 4. PERSONAL NOTES / MEMORY (ให้จำ)
+# ==================================================================
+async def _load_all_notes() -> dict[str, dict[str, Any]]:
+    rows = await db._rows_of_type(NOTE_EVENT)
+    return {str(d["note_id"]).upper(): d for d in rows if isinstance(d, dict) and d.get("note_id")}
+
+
+async def add_note(user: dict[str, Any], text: str, line_user_id: str | None = None) -> dict[str, Any]:
+    clean = _clean_text(text, 400)
+    if not clean:
+        raise SecretaryError("กรุณาระบุข้อความที่ต้องการให้จำ เช่น: จำไว้ว่า ร้านบ้านสวนชอบสีเขียว")
+    nid = "NT" + secrets.token_hex(3).upper()
+    rec = {
+        "note_id": nid,
+        "user_id": int(user["id"]),
+        "username": user.get("username"),
+        "text": clean,
+        "deleted": False,
+        "created_at": _now_iso(),
+    }
+    await db.log_chat(json.dumps(rec, ensure_ascii=False), int(user["id"]), line_user_id, None, NOTE_EVENT)
+    return rec
+
+
+async def list_notes(user: dict[str, Any], *, limit: int = 50) -> list[dict[str, Any]]:
+    latest = await _load_all_notes()
+    uid = int(user["id"])
+    out = [d for d in latest.values() if not d.get("deleted") and int(d.get("user_id") or 0) == uid]
+    out.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+    return out[:limit]
+
+
+async def delete_note(user: dict[str, Any], note_id: str) -> dict[str, Any]:
+    latest = await _load_all_notes()
+    cur = latest.get(str(note_id or "").strip().upper())
+    if not cur or cur.get("deleted"):
+        raise SecretaryError("ไม่พบบันทึกความจำนี้ครับ", 404)
+    if int(cur.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ ไม่มีสิทธิ์ลบบันทึกของผู้อื่น", 403)
+    upd = dict(cur)
+    upd["deleted"] = True
+    upd["deleted_at"] = _now_iso()
+    await db.log_chat(json.dumps(upd, ensure_ascii=False), int(user["id"]), user.get("line_user_id"), None, NOTE_EVENT)
+    return upd
+
+
+async def get_notes_for_ai(user_id: int, *, limit: int = 20) -> list[str]:
+    """Return active personal notes for injection into AI assistant context."""
+    try:
+        latest = await _load_all_notes()
+        notes = [d for d in latest.values() if not d.get("deleted") and int(d.get("user_id") or 0) == int(user_id)]
+        notes.sort(key=lambda x: str(x.get("created_at") or ""), reverse=True)
+        return [str(n["text"]) for n in notes[:limit] if n.get("text")]
+    except Exception:
+        return []
+
+
+# ==================================================================
+# 5. LINE WORK GROUPS (กลุ่มงาน)
+# ==================================================================
+async def _load_group_configs() -> dict[str, dict[str, Any]]:
+    rows = await db._rows_of_type(GROUP_CFG_EVENT)
+    return {str(d["group_id"]): d for d in rows if isinstance(d, dict) and d.get("group_id")}
+
+
+async def is_group_enabled(group_id: str) -> bool:
+    if not group_id:
+        return False
+    cfgs = await _load_group_configs()
+    c = cfgs.get(str(group_id))
+    return bool(c and c.get("enabled"))
+
+
+async def set_group_enabled(
+    group_id: str,
+    enabled: bool,
+    actor: dict[str, Any],
+    *,
+    group_name: str | None = None,
+) -> dict[str, Any]:
+    if actor.get("role") != "admin":
+        raise SecretaryError("⛔ เปิด/ปิดการเก็บข้อความกลุ่มงานได้เฉพาะแอดมิน (admin) เท่านั้น", 403)
+    gid = str(group_id or "").strip()
+    if not gid:
+        raise SecretaryError("ไม่พบรหัสกลุ่ม LINE")
+    cfgs = await _load_group_configs()
+    prev = cfgs.get(gid) or {}
+    rec = {
+        "group_id": gid,
+        "group_name": _clean_text(group_name or prev.get("group_name") or f"กลุ่ม {gid[:8]}", 120),
+        "enabled": bool(enabled),
+        "updated_by": actor.get("username"),
+        "updated_at": _now_iso(),
+    }
+    await db.log_chat(json.dumps(rec, ensure_ascii=False), int(actor["id"]), actor.get("line_user_id"), None, GROUP_CFG_EVENT)
+    return rec
+
+
+async def list_groups() -> list[dict[str, Any]]:
+    cfgs = await _load_group_configs()
+    out = list(cfgs.values())
+    out.sort(key=lambda x: str(x.get("updated_at") or ""), reverse=True)
+    return out
+
+
+async def record_group_message(
+    group_id: str,
+    line_user_id: str | None,
+    sender_name: str,
+    text: str,
+) -> bool:
+    """Store a LINE group message ONLY if an admin has enabled that group."""
+    if not group_id or not text or not await is_group_enabled(group_id):
+        return False
+    links = URL_RE.findall(text)[:10]
+    rec = {
+        "group_id": str(group_id),
+        "line_user_id": line_user_id,
+        "sender": _clean_text(sender_name or "สมาชิก", 80),
+        "text": _clean_text(text, 800),
+        "links": links,
+        "ts": _now_iso(),
+    }
+    await db.log_chat(json.dumps(rec, ensure_ascii=False), None, line_user_id, None, GROUP_MSG_EVENT)
+    return True
+
+
+async def get_group_messages(group_id: str, *, limit: int = 50) -> list[dict[str, Any]]:
+    rows = await db._rows_of_type(GROUP_MSG_EVENT)
+    msgs = [d for d in rows if isinstance(d, dict) and str(d.get("group_id") or "") == str(group_id)]
+    return msgs[-limit:]
+
+
+async def summarize_group(group_id: str, settings: Any, *, limit: int = 50) -> dict[str, Any]:
+    if not await is_group_enabled(group_id):
+        return {
+            "enabled": False,
+            "summary": "กลุ่มนี้ยังไม่ได้เปิดการเก็บแชทครับ ให้แอดมินพิมพ์ 'เปิดกลุ่มงาน' ในกลุ่มนี้ก่อน",
+            "links": [],
+            "count": 0,
+        }
+    msgs = await get_group_messages(group_id, limit=limit)
+    if not msgs:
+        return {"enabled": True, "summary": "ยังไม่มีข้อความที่บันทึกไว้ในกลุ่มนี้ครับ", "links": [], "count": 0}
+
+    links: list[str] = []
+    lines = []
+    for m in msgs:
+        lines.append(f"[{str(m.get('ts') or '')[11:16]}] {m.get('sender')}: {m.get('text')}")
+        for u in m.get("links") or []:
+            if u not in links:
+                links.append(u)
+
+    transcript = "\n".join(lines[-40:])
+    ai_summary = await call_gemini_text(
+        f"ช่วยสรุปแชทกลุ่มงานนี้เป็นภาษาไทยแบบกระชับ แยกเป็น:\n1) ประเด็นสำคัญ\n2) งานที่ต้องทำต่อ\n\n{transcript}",
+        settings,
+    )
+    if not ai_summary:
+        # Clean deterministic fallback
+        recent_preview = "\n".join(f"• {m.get('sender')}: {str(m.get('text') or '')[:90]}" for m in msgs[-8:])
+        ai_summary = f"สรุปข้อความล่าสุด {len(msgs)} ข้อความ:\n{recent_preview}"
+    return {"enabled": True, "summary": ai_summary, "links": links[:10], "count": len(msgs)}
+
+
+async def search_group_links(group_id: str, query: str = "") -> list[dict[str, Any]]:
+    msgs = await get_group_messages(group_id, limit=200)
+    q_low = (query or "").strip().lower()
+    out = []
+    for m in reversed(msgs):
+        m_links = m.get("links") or []
+        if not m_links:
+            continue
+        hay = (str(m.get("text") or "") + " " + " ".join(m_links)).lower()
+        if q_low and q_low not in hay:
+            continue
+        for u in m_links:
+            out.append({"url": u, "sender": m.get("sender"), "ts": m.get("ts"), "context": str(m.get("text") or "")[:100]})
+    return out[:15]
+
+
+# ==================================================================
+# 6. PENDING TASKS (งานค้าง), MORNING SUMMARY (สรุปเช้า), WEEKLY REPORT
+# ==================================================================
+async def get_pending_tasks(user: dict[str, Any]) -> dict[str, Any]:
+    """Pending quotations unsigned, AR overdue, pending shipments, pending reminders (permission & branch scoped)."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    vis = branches.visible_branch_codes(user)
+    is_admin = user.get("role") == "admin"
+    uname = str(user.get("username") or "")
+
+    unsigned_docs: list[dict[str, Any]] = []
+    if permissions.can(user, "quote.use") or is_admin:
+        docs = await esign.list_docs(user=user, limit=50)
+        for d in docs:
+            if d.get("status") != esign.STATUS_COMPLETE:
+                if is_admin or d.get("owner_username") == uname or int(d.get("owner_user_id") or 0) == int(user["id"]):
+                    unsigned_docs.append({
+                        "doc_id": d.get("doc_id"),
+                        "title": d.get("title"),
+                        "status": d.get("status"),
+                        "customer": d.get("customer_name"),
+                    })
+
+    ar_overdue: list[dict[str, Any]] = []
+    if permissions.can(user, "ar.view") or is_admin:
+        try:
+            snap = await db.ar_snapshot()
+            today = _now_bkk().date().isoformat()
+            for inv in (snap.get("invoices") or {}).values():
+                if inv.get("deleted") or inv.get("status") in ("paid", "cancelled"):
+                    continue
+                bcode = branches.normalize_branch_code(inv.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                due = str(inv.get("due_date") or "")
+                bal = _money(inv.get("balance") if inv.get("balance") is not None else inv.get("amount"))
+                if bal > 0 and due and due <= today:
+                    ar_overdue.append({
+                        "invoice_no": inv.get("invoice_no") or inv.get("invoice_id"),
+                        "customer": inv.get("customer_name") or "-",
+                        "balance": bal,
+                        "due_date": due,
+                    })
+        except Exception:
+            log.debug("ar_snapshot skipped in pending tasks", exc_info=True)
+
+    pending_shipments: list[dict[str, Any]] = []
+    if permissions.can(user, "logistics.view") or permissions.can(user, "logistics.manage") or is_admin:
+        try:
+            ships, _counts = await db.list_shipments()
+            for sh in ships:
+                if sh.get("status") in ("delivered", "cancelled"):
+                    continue
+                bcode = branches.normalize_branch_code(sh.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                pending_shipments.append({
+                    "ref": sh.get("doc_no") or sh.get("shipment_id"),
+                    "customer": sh.get("customer_name") or "-",
+                    "status": sh.get("status"),
+                })
+        except Exception:
+            log.debug("list_shipments skipped in pending tasks", exc_info=True)
+
+    reminders = await list_reminders(user, status="pending", limit=15)
+
+    return {
+        "unsigned_docs": unsigned_docs[:10],
+        "ar_overdue": ar_overdue[:10],
+        "pending_shipments": pending_shipments[:10],
+        "reminders": reminders[:10],
+        "total_count": len(unsigned_docs) + len(ar_overdue) + len(pending_shipments) + len(reminders),
+    }
+
+
+async def get_morning_summary(user: dict[str, Any]) -> dict[str, Any]:
+    """Personal morning briefing (reply-based, 0 push quota)."""
+    await permissions.ensure_loaded()
+    today_str = _now_bkk().date().isoformat()
+    tasks = await get_pending_tasks(user)
+    today_rems = [r for r in tasks["reminders"] if str(r.get("due_at") or "").startswith(today_str)]
+
+    today_trips: list[dict[str, Any]] = []
+    if permissions.can(user, "trips.own") or permissions.can(user, "trips.view_all"):
+        try:
+            trips = await sales_suite.list_trip_plans(start_date=today_str, end_date=today_str, user_id=int(user["id"]))
+            today_trips = [{"customer": t.get("customer_name"), "province": t.get("province"), "time": t.get("visit_time")} for t in (trips or [])[:5]]
+        except Exception:
+            log.debug("trips skipped in morning summary", exc_info=True)
+
+    active_promos: list[dict[str, Any]] = []
+    if permissions.can(user, "promo.view"):
+        try:
+            promos = await sales_suite.list_promotions(active_only=True)
+            active_promos = [{"title": p.get("title") or p.get("product_name"), "price": p.get("promo_price")} for p in (promos or [])[:5]]
+        except Exception:
+            log.debug("promos skipped in morning summary", exc_info=True)
+
+    return {
+        "date": today_str,
+        "user_name": user.get("full_name") or user.get("username"),
+        "today_trips": today_trips,
+        "today_reminders": today_rems,
+        "pending_total": tasks["total_count"],
+        "unsigned_count": len(tasks["unsigned_docs"]),
+        "ar_overdue_count": len(tasks["ar_overdue"]),
+        "shipments_count": len(tasks["pending_shipments"]),
+        "active_promos": active_promos,
+    }
+
+
+async def get_weekly_report(user: dict[str, Any]) -> dict[str, Any]:
+    """7-day personal/team summary (permission & branch scoped)."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    vis = branches.visible_branch_codes(user)
+    today = _now_bkk().date()
+    start = today - timedelta(days=6)
+    start_iso = start.isoformat()
+
+    # Sales from stock outflows in last 7 days
+    sales_total = 0.0
+    sales_count = 0
+    try:
+        rows = await db.fetch_all(
+            """
+            SELECT COALESCE(SUM(ABS(sm.qty_delta) * COALESCE(p.sale_price, 0)), 0) AS total,
+                   COUNT(*) AS cnt
+            FROM stock_movements sm
+            JOIN products p ON p.id = sm.product_id
+            WHERE sm.qty_delta < 0
+              AND sm.created_at >= %s::date
+              AND (%s OR sm.user_id = %s)
+            """,
+            (start_iso, user.get("role") == "admin", int(user["id"])),
+        )
+        if rows:
+            sales_total = _money(rows[0].get("total"))
+            sales_count = int(rows[0].get("cnt") or 0)
+    except Exception:
+        log.debug("weekly sales query skipped", exc_info=True)
+
+    # Quotations in last 7 days
+    q_count = 0
+    q_total = 0.0
+    if permissions.can(user, "quote.use") or user.get("role") == "admin":
+        try:
+            all_q = await quotes.latest_quotes()
+            for q in all_q.values():
+                if q.get("deleted"):
+                    continue
+                bcode = branches.normalize_branch_code(q.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                if str(q.get("issue_date") or "") >= start_iso:
+                    q_count += 1
+                    q_total += _money(q.get("grand_total"))
+        except Exception:
+            pass
+
+    # Signed docs in last 7 days
+    signed_docs = [d for d in await esign.list_docs(user=user, status=esign.STATUS_COMPLETE, limit=100) if str(d.get("updated_at") or "")[:10] >= start_iso]
+
+    # Receipts in last 7 days
+    recs = [r for r in await list_receipts(user, limit=200) if str(r.get("created_at") or "")[:10] >= start_iso]
+    rec_total = sum(_money(r.get("amount")) for r in recs)
+
+    return {
+        "start_date": start_iso,
+        "end_date": today.isoformat(),
+        "sales_total": round(sales_total, 2),
+        "sales_count": sales_count,
+        "quotes_count": q_count,
+        "quotes_total": round(q_total, 2),
+        "signed_count": len(signed_docs),
+        "receipts_count": len(recs),
+        "receipts_total": round(rec_total, 2),
+    }
+
+
+# ==================================================================
+# 7. PROMO SUGGESTIONS (จัดโปรสินค้า), FILE SEARCH (หาไฟล์),
+#    APPROVED FILES (ไฟล์ที่อนุมัติ), CUSTOMER CARE (ดูแลลูกค้า)
+# ==================================================================
+async def get_promo_suggestions(user: dict[str, Any], *, base_url: str = "", limit: int = 6) -> dict[str, Any]:
+    """Suggest slow-moving / high-stock products as promo candidates."""
+    rows = await db.fetch_all(
+        """
+        SELECT p.id, p.sku, p.name, c.name AS category, p.sale_price, p.unit,
+               COALESCE(SUM(s.qty), 0) AS total_stock,
+               COALESCE((
+                   SELECT SUM(ABS(sm.qty_delta))
+                   FROM stock_movements sm
+                   WHERE sm.product_id = p.id AND sm.qty_delta < 0
+                     AND sm.created_at >= NOW() - INTERVAL '30 days'
+               ), 0) AS sold_30d
+        FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id
+        LEFT JOIN stock_balances s ON s.product_id = p.id
+        WHERE p.is_active = TRUE
+        GROUP BY p.id, c.name
+        HAVING COALESCE(SUM(s.qty), 0) > 0
+        ORDER BY sold_30d ASC, total_stock DESC
+        LIMIT %s
+        """,
+        (limit,),
+    )
+    items = []
+    for r in rows or []:
+        stock = float(r.get("total_stock") or 0)
+        sold = float(r.get("sold_30d") or 0)
+        price = _money(r.get("sale_price"))
+        items.append({
+            "sku": r.get("sku"),
+            "name": r.get("name"),
+            "stock": stock,
+            "unit": r.get("unit") or "ชิ้น",
+            "sold_30d": sold,
+            "sale_price": price,
+            "suggested_promo": round(price * 0.9, 2) if price > 0 else 0,
+        })
+    base = (base_url or "").rstrip("/")
+    return {
+        "items": items,
+        "promo_admin_url": f"{base}/admin/promotions" if base else "/admin/promotions",
+    }
+
+
+async def search_files(user: dict[str, Any], query: str, *, base_url: str = "") -> list[dict[str, Any]]:
+    """Natural-text search across quotations, signed docs, receipts, and product images."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    vis = branches.visible_branch_codes(user)
+    q = (query or "").strip().lower()
+    base = (base_url or "").rstrip("/")
+    results: list[dict[str, Any]] = []
+
+    # 1. Signed / E-sign docs
+    for d in await esign.list_docs(user=user, query=q, limit=15):
+        results.append({
+            "kind": "เอกสารเซ็นชื่อ",
+            "title": d.get("title") or d.get("doc_id"),
+            "meta": f"{d.get('status')} · {d.get('customer_name')}",
+            "url": esign.customer_sign_url(d, base),
+        })
+
+    # 2. Quotations
+    if permissions.can(user, "quote.use") or user.get("role") == "admin":
+        try:
+            all_q = await quotes.latest_quotes()
+            for qobj in sorted(all_q.values(), key=lambda x: str(x.get("updated_at") or ""), reverse=True):
+                if qobj.get("deleted"):
+                    continue
+                bcode = branches.normalize_branch_code(qobj.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                cust_name = str((qobj.get("customer") or {}).get("name") or "")
+                hay = f"{qobj.get('quote_no')} {cust_name} {qobj.get('notes')}".lower()
+                if q and q not in hay:
+                    continue
+                tok = qobj.get("share_token")
+                url = f"{base}/q/{tok}" if (base and tok) else f"{base}/admin/quotes" if base else "/admin/quotes"
+                results.append({
+                    "kind": "ใบเสนอราคา",
+                    "title": f"{qobj.get('quote_no')} - {cust_name}",
+                    "meta": f"฿{_fmt_money(qobj.get('grand_total'))} · {qobj.get('issue_date')}",
+                    "url": url,
+                })
+                if len(results) >= 12:
+                    break
+        except Exception:
+            pass
+
+    # 3. Receipts
+    for r in await list_receipts(user, limit=50):
+        hay = f"{r.get('vendor')} {r.get('category')} {r.get('summary')} {r.get('month')}".lower()
+        if q and q not in hay:
+            continue
+        if r.get("image_url"):
+            results.append({
+                "kind": "บิล/ใบเสร็จ",
+                "title": f"{r.get('vendor')} ({r.get('category')})",
+                "meta": f"฿{_fmt_money(r.get('amount'))} · {r.get('doc_date')}",
+                "url": r["image_url"],
+            })
+
+    # 4. Product images
+    if q:
+        prods = await _load_active_products()
+        for p in prods:
+            if not p.get("image_url"):
+                continue
+            hay = f"{p.get('sku')} {p.get('name')} {p.get('brand')}".lower()
+            if q in hay:
+                results.append({
+                    "kind": "รูปสินค้า",
+                    "title": f"{p.get('sku')} {p.get('name')}",
+                    "meta": f"฿{_fmt_money(p.get('sale_price'))}",
+                    "url": p["image_url"],
+                })
+                if len(results) >= 18:
+                    break
+
+    return results[:12]
+
+
+async def list_approved_files(user: dict[str, Any], *, base_url: str = "") -> list[dict[str, Any]]:
+    """List fully signed (เซ็นครบ) e-sign documents & approved quotations."""
+    base = (base_url or "").rstrip("/")
+    out: list[dict[str, Any]] = []
+    signed = await esign.list_docs(user=user, status=esign.STATUS_COMPLETE, limit=20)
+    for d in signed:
+        out.append({
+            "kind": "เซ็นครบ 2 ฝ่าย",
+            "title": d.get("title") or d.get("doc_id"),
+            "meta": f"{d.get('customer_name')} · {str(d.get('updated_at') or '')[:10]}",
+            "url": esign.customer_sign_url(d, base),
+        })
+    return out[:15]
+
+
+async def get_customer_care(user: dict[str, Any], *, inactive_days: int = 30) -> dict[str, Any]:
+    """Identify overdue AR customers and inactive customers (no quote/invoice in N days) + follow-up draft."""
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    vis = branches.visible_branch_codes(user)
+    today = _now_bkk().date()
+    cutoff = (today - timedelta(days=inactive_days)).isoformat()
+
+    overdue: list[dict[str, Any]] = []
+    inactive: list[dict[str, Any]] = []
+    last_activity: dict[str, str] = {}
+
+    # Track last quote date per customer name
+    try:
+        all_q = await quotes.latest_quotes()
+        for q in all_q.values():
+            if q.get("deleted"):
+                continue
+            bcode = branches.normalize_branch_code(q.get("branch_code"))
+            if vis is not None and bcode not in vis:
+                continue
+            cname = str((q.get("customer") or {}).get("name") or "").strip()
+            idate = str(q.get("issue_date") or "")
+            if cname and idate and idate > last_activity.get(cname.lower(), ""):
+                last_activity[cname.lower()] = idate
+    except Exception:
+        pass
+
+    if permissions.can(user, "ar.view") or user.get("role") == "admin":
+        try:
+            snap = await db.ar_snapshot()
+            today_iso = today.isoformat()
+            for inv in (snap.get("invoices") or {}).values():
+                if inv.get("deleted"):
+                    continue
+                bcode = branches.normalize_branch_code(inv.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                cname = str(inv.get("customer_name") or "").strip()
+                idate = str(inv.get("issue_date") or inv.get("created_at") or "")[:10]
+                if cname and idate and idate > last_activity.get(cname.lower(), ""):
+                    last_activity[cname.lower()] = idate
+                bal = _money(inv.get("balance") if inv.get("balance") is not None else inv.get("amount"))
+                due = str(inv.get("due_date") or "")
+                if inv.get("status") not in ("paid", "cancelled") and bal > 0 and due and due < today_iso:
+                    overdue.append({
+                        "customer": cname or "-",
+                        "invoice_no": inv.get("invoice_no") or inv.get("invoice_id"),
+                        "balance": bal,
+                        "due_date": due,
+                    })
+
+            for cust in (snap.get("customers") or {}).values():
+                if cust.get("deleted"):
+                    continue
+                bcode = branches.normalize_branch_code(cust.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                cname = str(cust.get("name") or "").strip()
+                if not cname:
+                    continue
+                la = last_activity.get(cname.lower(), "")
+                if not la or la < cutoff:
+                    inactive.append({"customer": cname, "last_activity": la or "ยังไม่มีประวัติ", "phone": cust.get("phone") or "-"})
+        except Exception:
+            log.debug("ar_snapshot skipped in customer care", exc_info=True)
+
+    # Draft suggested Thai follow-up message (never auto-sent)
+    sample_target = (overdue[0]["customer"] if overdue else (inactive[0]["customer"] if inactive else "คุณลูกค้า"))
+    if overdue:
+        draft_msg = (
+            f"สวัสดีครับ {sample_target} ขออนุญาตแจ้งเตือนยอดค้างชำระบิล {overdue[0]['invoice_no']} "
+            f"จำนวน {_fmt_money(overdue[0]['balance'])} บาท (ครบกำหนด {overdue[0]['due_date']}) "
+            f"หากชำระแล้วขออภัยและรบกวนส่งสลิปได้เลยนะครับ ขอบคุณมากครับ"
+        )
+    else:
+        draft_msg = (
+            f"สวัสดีครับ {sample_target} ช่วงนี้มีโปรโมชั่นสินค้าใหม่และราคาพิเศษสำหรับลูกค้าประจำ "
+            f"หากต้องการให้ทำใบเสนอราคาหรือเช็กสต็อกสินค้าตัวไหน แจ้งได้เลยนะครับ"
+        )
+
+    return {
+        "inactive_days": inactive_days,
+        "overdue": overdue[:8],
+        "inactive": inactive[:8],
+        "suggested_draft": draft_msg,
+    }
+
+
+# ==================================================================
+# 8. PERMISSION-FILTERED SECRETARY MENU ITEMS
+# ==================================================================
+def build_secretary_shortcuts(user: dict[str, Any], *, base_url: str = "") -> list[dict[str, str]]:
+    """Return permission-filtered shortcut buttons for the เลขา Flex grid."""
+    is_admin = user.get("role") == "admin"
+    items: list[dict[str, str]] = []
+
+    if is_admin or permissions.can(user, "quote.use"):
+        items.append({"icon": "📄", "label": "ใบเสนอราคา", "sub": "สั่งทำใบเสนอราคา", "text": "วิธีทำใบเสนอราคา"})
+        items.append({"icon": "✍️", "label": "เซ็นเอกสาร", "sub": "แนบสัญญา/ส่งเซ็น", "text": "เซ็นเอกสาร"})
+
+    if is_admin or permissions.can(user, "ocr.manage") or permissions.can(user, "expenses.use"):
+        items.append({"icon": "🧾", "label": "เก็บบิล", "sub": "ส่งรูปบิล แยกหมวด", "text": "เก็บบิล"})
+
+    if is_admin or permissions.can(user, "expenses.use"):
+        items.append({"icon": "💰", "label": "ค่าใช้จ่าย", "sub": "ดูบิลเดือนนี้", "text": "ดูบิล"})
+
+    items.append({"icon": "⏰", "label": "ตั้งเตือน", "sub": "เตือนนัด/โทรลูกค้า", "text": "รายการเตือน"})
+    items.append({"icon": "💡", "label": "ให้จำ", "sub": "ความจำส่วนตัว", "text": "ความจำของฉัน"})
+    items.append({"icon": "☀️", "label": "สรุปเช้า", "sub": "สรุปงานวันนี้", "text": "สรุปเช้า"})
+    items.append({"icon": "✅", "label": "งานค้าง", "sub": "ใบเซ็น/ลูกหนี้/ส่งของ", "text": "งานค้าง"})
+    items.append({"icon": "📊", "label": "รายงานสัปดาห์", "sub": "สรุป 7 วันล่าสุด", "text": "รายงานสัปดาห์"})
+
+    if is_admin or permissions.can(user, "promo.view") or permissions.can(user, "promo.manage"):
+        items.append({"icon": "🔥", "label": "จัดโปรสินค้า", "sub": "สินค้าควรจัดโปร", "text": "จัดโปรสินค้า"})
+
+    items.append({"icon": "🔍", "label": "หาไฟล์", "sub": "ค้นบิล/สัญญา/รูป", "text": "หาไฟล์"})
+    items.append({"icon": "📁", "label": "ไฟล์ที่อนุมัติ", "sub": "เอกสารเซ็นครบ", "text": "ไฟล์ที่อนุมัติ"})
+
+    if is_admin or permissions.can(user, "ar.view") or permissions.can(user, "quote.use"):
+        items.append({"icon": "🤝", "label": "ดูแลลูกค้า", "sub": "ลูกค้าห่างหาย/ค้างชำระ", "text": "ดูแลลูกค้า"})
+
+    items.append({"icon": "👥", "label": "กลุ่มงาน", "sub": "สรุปแชท/หาลิงก์", "text": "วิธีใช้กลุ่มงาน"})
+
+    if is_admin or permissions.can(user, "ai.assistant"):
+        items.append({"icon": "🤖", "label": "ถาม AI", "sub": "ถามสต็อก/ยอดขาย", "text": "ถาม วันนี้มีสินค้าใกล้หมดไหม"})
+
+    return items
+
+
+# ==================================================================
+# 9. LINE COMMAND ROUTER & FILE/IMAGE HANDLERS
+# ==================================================================
+async def try_handle_line_text(
+    text: str,
+    user: dict[str, Any],
+    line_user_id: str | None,
+    settings: Any,
+    *,
+    base_url: str = "",
+    group_id: str | None = None,
+) -> list[dict[str, Any]] | None:
+    """Handle all AI Personal Secretary LINE commands. Returns list of LINE messages or None if not matched."""
+    from app import flex
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    low = raw.lower()
+    base = (base_url or "").rstrip("/")
+
+    # Group-only admin toggle & summary commands
+    if group_id:
+        if raw in ("เปิดกลุ่มงาน", "เปิดเก็บแชทกลุ่ม"):
+            try:
+                cfg = await set_group_enabled(group_id, True, user)
+                return [flex.text_message(f"✅ เปิดการเก็บข้อความและสรุปแชทสำหรับ {cfg['group_name']} แล้วครับ\nพิมพ์ 'สรุปกลุ่ม' หรือ 'หาลิงก์ <คำค้น>' ได้เลย")]
+            except SecretaryError as exc:
+                return [flex.text_message(exc.message)]
+        if raw in ("ปิดกลุ่มงาน", "ปิดเก็บแชทกลุ่ม"):
+            try:
+                cfg = await set_group_enabled(group_id, False, user)
+                return [flex.text_message(f"🔕 ปิดการเก็บข้อความสำหรับ {cfg['group_name']} แล้วครับ")]
+            except SecretaryError as exc:
+                return [flex.text_message(exc.message)]
+        if raw in ("สรุปกลุ่ม", "สรุปแชท", "สรุปแชทกลุ่ม"):
+            res = await summarize_group(group_id, settings)
+            lines = [res["summary"]]
+            if res["links"]:
+                lines.append("🔗 ลิงก์ที่พบ:\n" + "\n".join(res["links"][:5]))
+            return [flex.text_message("\n\n".join(lines)[:4500])]
+        if raw.startswith("หาลิงก์"):
+            q = raw[len("หาลิงก์"):].strip()
+            found = await search_group_links(group_id, q)
+            if not found:
+                return [flex.text_message("ไม่พบลิงก์ที่ตรงกันในกลุ่มนี้ครับ")]
+            lines = [f"• {x['url']} ({x['sender']})" for x in found[:10]]
+            return [flex.text_message("🔗 ลิงก์ที่พบในกลุ่ม:\n" + "\n".join(lines))]
+
+    # Helper to check ai.secretary permission
+    async def _require_sec() -> list[dict[str, Any]] | None:
+        await permissions.ensure_loaded()
+        if user.get("role") == "admin" or permissions.can(user, "ai.secretary"):
+            return None
+        return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้เปิดสิทธิ์ 'เลขาส่วนตัว AI' (ai.secretary) กรุณาให้ผู้ดูแลระบบเปิดสิทธิ์ที่หน้า 🔐 สิทธิ์การใช้งาน")]
+
+    # 1. Main secretary menu: เลขา / เลขาส่วนตัว
+    if raw in ("เลขา", "เลขาส่วนตัว", "เมนูเลขา", "ai เลขา"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        await permissions.ensure_loaded()
+        shortcuts = build_secretary_shortcuts(user, base_url=base)
+        web_url = f"{base}/admin/secretary" if base else None
+        return [flex.secretary_menu_card(user, shortcuts, web_url=web_url)]
+
+    # 2. Agentic Quotation commands
+    if raw == "วิธีทำใบเสนอราคา":
+        return [flex.text_message(
+            "📝 วิธีสั่งทำใบเสนอราคาด้วยภาษาพูดธรรมดา:\n"
+            "พิมพ์เช่น:\n"
+            "• ทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 5 ชุด ลด 5%\n"
+            "• สร้างใบเสนอราคา บจก.ตัวอย่าง รหัสสินค้า 10 กล่อง รวม vat\n\n"
+            "ระบบจะดึงรูปสินค้าและราคาขายจากบอทมาทำร่างให้ดูก่อน แล้วกด ✅ ยืนยันสร้าง ครับ"
+        )]
+
+    if re.match(r"^(?:ช่วย)?(?:ทำ|ออก|ร่าง)ใบเสนอราคา\s+.+", raw) or (re.match(r"^(?:ช่วย)?สร้างใบเสนอราคา\s+.+", raw) and re.search(r"\d", raw)):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        try:
+            draft = await create_quote_draft(raw, user, line_user_id, settings)
+            return [flex.quote_draft_preview_card(draft)]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    m_pick = re.match(r"^เลือกสินค้าร่าง\s+(QD[A-Z0-9]+)\s+(\d+)\s+(.+)$", raw, re.I)
+    if m_pick:
+        try:
+            draft = await swap_draft_product(m_pick.group(1), m_pick.group(3).strip(), int(m_pick.group(2)), user, line_user_id)
+            return [flex.quote_draft_preview_card(draft)]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    m_conf = re.match(r"^ยืนยันใบเสนอราคา\s+(QD[A-Z0-9]+)$", raw, re.I)
+    if m_conf:
+        try:
+            q = await confirm_quote_draft(m_conf.group(1), user, line_user_id)
+            doc = await esign.get_or_create_for_quote(q, user)
+            cust_url = esign.customer_sign_url(doc, base)
+            int_url = esign.internal_sign_url(doc, base)
+            return [
+                flex.text_message(
+                    f"✅ สร้างใบเสนอราคา {q['quote_no']} เรียบร้อยแล้ว!\n"
+                    f"ลูกค้า: {(q.get('customer') or {}).get('name', '-')}\n"
+                    f"ยอดสุทธิ: ฿{_fmt_money(q.get('grand_total'))}\n"
+                    f"ส่งให้ลูกค้าเซ็นพิมพ์: ส่งเซ็น {q['quote_no']}"
+                ),
+                flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
+            ]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    m_canc = re.match(r"^ยกเลิกใบเสนอราคา\s+(QD[A-Z0-9]+)$", raw, re.I)
+    if m_canc:
+        try:
+            await cancel_quote_draft(m_canc.group(1), user, line_user_id)
+            return [flex.text_message(f"❌ ยกเลิกร่างใบเสนอราคา {m_canc.group(1).upper()} แล้วครับ")]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    if raw.startswith("วิธีแก้ร่าง"):
+        return [flex.text_message("✏️ หากต้องการแก้ไข สามารถพิมพ์คำสั่งใหม่ได้เลย เช่น:\nทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 8 ชุด ลด 10%")]
+
+    # 3. E-Signature commands: ส่งเซ็น <ref>, เซ็น <ref>, เซ็นเอกสาร
+    if raw in ("เซ็นเอกสาร", "แนบสัญญา", "ส่งเซ็นเอกสาร"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        if line_user_id:
+            await esign.set_pending_upload(int(user["id"]), line_user_id)
+        return [flex.text_message(
+            "✍️ ระบบเซ็นเอกสาร 2 ฝ่าย\n"
+            "• ส่งไฟล์ PDF หรือรูปภาพสัญญาเข้ามาในแชทนี้ได้เลย บอทจะสร้างลิงก์ให้ทั้งลูกค้าและฝั่งเราเซ็นชื่อทันที\n"
+            "• หรือถ้าจะส่งเซ็นใบเสนอราคาที่มีอยู่แล้ว พิมพ์: ส่งเซ็น <เลขใบเสนอราคา>\n"
+            "• ฝั่งเราเซ็นเอง พิมพ์: เซ็น <เลขใบเสนอราคาหรือรหัสเอกสาร>"
+        )]
+
+    m_send_sign = re.match(r"^ส่งเซ็น\s+(\S+)$", raw)
+    if m_send_sign:
+        deny = await _require_sec()
+        if deny:
+            return deny
+        ref = m_send_sign.group(1).strip().upper()
+        doc = await esign.find_by_ref(ref)
+        if not doc:
+            # Look up quotation by quote_no or quote_id
+            all_q = await quotes.latest_quotes()
+            found_q = next((q for q in all_q.values() if not q.get("deleted") and (str(q.get("quote_no") or "").upper() == ref or str(q.get("quote_id") or "").upper() == ref)), None)
+            if not found_q:
+                return [flex.text_message(f"ไม่พบใบเสนอราคาหรือเอกสารรหัส '{ref}' ครับ")]
+            await branches.ensure_loaded()
+            if not branches.can_branch(user, found_q.get("branch_code"), "view"):
+                return [flex.text_message("⛔ คุณไม่มีสิทธิ์เข้าถึงใบเสนอราคาของสาขานี้")]
+            doc = await esign.get_or_create_for_quote(found_q, user)
+        cust_url = esign.customer_sign_url(doc, base)
+        int_url = esign.internal_sign_url(doc, base)
+        return [
+            flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
+            flex.text_message(f"🔗 ลิงก์สำหรับส่งให้ลูกค้าเซ็นชื่อ (คัดลอกส่งได้เลย):\n{cust_url}"),
+        ]
+
+    m_int_sign = re.match(r"^เซ็น\s+(\S+)$", raw)
+    if m_int_sign:
+        deny = await _require_sec()
+        if deny:
+            return deny
+        ref = m_int_sign.group(1).strip().upper()
+        doc = await esign.find_by_ref(ref)
+        if not doc:
+            all_q = await quotes.latest_quotes()
+            found_q = next((q for q in all_q.values() if not q.get("deleted") and (str(q.get("quote_no") or "").upper() == ref or str(q.get("quote_id") or "").upper() == ref)), None)
+            if not found_q:
+                return [flex.text_message(f"ไม่พบเอกสารรหัส '{ref}' ครับ")]
+            doc = await esign.get_or_create_for_quote(found_q, user)
+        int_url = esign.internal_sign_url(doc, base)
+        cust_url = esign.customer_sign_url(doc, base)
+        return [
+            flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
+            flex.text_message(f"🖋️ กดลิงก์นี้เพื่อเซ็นชื่อฝั่งเรา:\n{int_url}"),
+        ]
+
+    # 4. เก็บบิล / ดูบิล
+    if raw in ("เก็บบิล", "เก็บบิลค่าใช้จ่าย", "ส่งบิล"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        if line_user_id:
+            await set_pending_receipt(int(user["id"]), line_user_id)
+        return [flex.text_message("🧾 ส่งรูปบิล/ใบเสร็จเข้ามาได้เลยครับ บอทจะอ่านยอดด้วย AI แยกหมวดหมู่ และจัดเก็บตามเดือนให้ทันที (ดูสรุปพิมพ์: ดูบิล)")]
+
+    if raw == "ดูบิล" or raw.startswith("ดูบิล "):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        m_arg = raw[len("ดูบิล"):].strip()
+        month = m_arg if re.match(r"^\d{4}-\d{2}$", m_arg) else None
+        s_data = await get_receipts_summary(user, month=month)
+        lines = [f"รวมทั้งหมด: {s_data['count']} บิล · ฿{_fmt_money(s_data['total'])}"]
+        for c in s_data["by_category"]:
+            lines.append(f"• {c['category']}: {c['count']} บิล (฿{_fmt_money(c['total'])})")
+        if not s_data["by_category"]:
+            lines.append("ยังไม่มีบิลที่เก็บไว้ในเดือนนี้ พิมพ์ 'เก็บบิล' แล้วส่งรูปได้เลย")
+        return [flex.secretary_info_card(f"🧾 สรุปบิลเดือน {s_data['month']}", "แยกตามหมวดหมู่อัตโนมัติ", lines, msg_buttons=[("📸 เก็บบิลเพิ่ม", "เก็บบิล")])]
+
+    # 5. ตั้งเตือน / รายการเตือน / ลบเตือน
+    if raw in ("รายการเตือน", "ดูเตือน", "เตือนของฉัน"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        rems = await list_reminders(user, status="pending", limit=15)
+        if not rems:
+            lines = ["ไม่มีรายการเตือนที่รออยู่", "ตัวอย่าง: ตั้งเตือน พรุ่งนี้ 9 โมง โทรหาลูกค้าบ้านสวน"]
+        else:
+            lines = [f"• [{r['reminder_id']}] {str(r['due_at'])[:16].replace('T', ' ')} น. — {r['text']}" for r in rems]
+        return [flex.secretary_info_card("⏰ รายการตั้งเตือน", "พิมพ์ 'ตั้งเตือน <เวลา> <เรื่อง>' หรือ 'ลบเตือน <รหัส>'", lines)]
+
+    if re.match(r"^(?:ตั้งเตือน|เตือนฉัน|เตือนด้วย|ช่วยเตือน)\s+.+", raw):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        try:
+            rem = await create_reminder(raw, user, line_user_id, settings=settings)
+            return [flex.text_message(
+                f"⏰ ตั้งเตือนเรียบร้อยแล้ว! ({rem['reminder_id']})\n"
+                f"📌 {rem['text']}\n"
+                f"🕒 {str(rem['due_at'])[:16].replace('T', ' ')} น. (UTC+7)"
+            )]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    m_del_rem = re.match(r"^ลบเตือน\s+(RM[A-Z0-9]+)$", raw, re.I)
+    if m_del_rem:
+        try:
+            await cancel_reminder(m_del_rem.group(1), user)
+            return [flex.text_message(f"🗑️ ลบรายการเตือน {m_del_rem.group(1).upper()} แล้วครับ")]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    # 6. ให้จำ / จำไว้ว่า / ความจำของฉัน / ลืม
+    if raw in ("ความจำของฉัน", "ดูความจำ", "ให้จำอะไรไว้บ้าง"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        notes = await list_notes(user, limit=20)
+        if not notes:
+            lines = ["ยังไม่มีบันทึกความจำครับ", "ตัวอย่าง: จำไว้ว่า ร้านกาแฟบ้านสวนชอบสีเขียว"]
+        else:
+            lines = [f"• [{n['note_id']}] {n['text']}" for n in notes]
+        return [flex.secretary_info_card("💡 ความจำส่วนตัวของคุณ", "AI จะนำความจำเหล่านี้ไปใช้ตอบคำถามให้อัตโนมัติ (ลบพิมพ์: ลืม <รหัส>)", lines)]
+
+    m_note = re.match(r"^(?:จำไว้ว่า|ให้จำว่า|ให้จำ|จดไว้ว่า)\s+(.+)$", raw)
+    if m_note:
+        deny = await _require_sec()
+        if deny:
+            return deny
+        try:
+            n = await add_note(user, m_note.group(1), line_user_id)
+            return [flex.text_message(f"💡 จำไว้ให้แล้วครับ ({n['note_id']}):\n「{n['text']}」\nครั้งหน้าถาม AI ได้เลยครับ")]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    m_forget = re.match(r"^ลืม\s+(NT[A-Z0-9]+)$", raw, re.I)
+    if m_forget:
+        try:
+            await delete_note(user, m_forget.group(1))
+            return [flex.text_message(f"🗑️ ลบความจำ {m_forget.group(1).upper()} แล้วครับ")]
+        except SecretaryError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+
+    # 7. งานค้าง
+    if raw in ("งานค้าง", "เช็คงานค้าง", "เช็กงานค้าง"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        t = await get_pending_tasks(user)
+        lines: list[str] = []
+        if t["unsigned_docs"]:
+            lines.append(f"✍️ เอกสารรอเซ็น ({len(t['unsigned_docs'])})")
+            for d in t["unsigned_docs"][:4]:
+                lines.append(f"  - {d['doc_id']} {d['customer']} ({d['status']})")
+        if t["ar_overdue"]:
+            lines.append(f"💳 ลูกหนี้ครบกำหนด/ค้างชำระ ({len(t['ar_overdue'])})")
+            for a in t["ar_overdue"][:4]:
+                lines.append(f"  - {a['customer']} ฿{_fmt_money(a['balance'])} (ครบ {a['due_date']})")
+        if t["pending_shipments"]:
+            lines.append(f"📦 งานจัดส่งค้าง ({len(t['pending_shipments'])})")
+            for sh in t["pending_shipments"][:4]:
+                lines.append(f"  - {sh['ref']} {sh['customer']} ({sh['status']})")
+        if t["reminders"]:
+            lines.append(f"⏰ เตือนที่รออยู่ ({len(t['reminders'])})")
+            for r in t["reminders"][:3]:
+                lines.append(f"  - {str(r['due_at'])[5:16].replace('T', ' ')} {r['text']}")
+        if not lines:
+            lines = ["🎉 เยี่ยมมาก! ตอนนี้ไม่มีงานค้างในระบบครับ"]
+        return [flex.secretary_info_card(f"✅ งานค้างของคุณ ({t['total_count']} รายการ)", "กรองตามสาขาและสิทธิ์ของคุณ", lines)]
+
+    # 8. สรุปเช้า
+    if raw in ("สรุปเช้า", "สรุปงานเช้า"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        m = await get_morning_summary(user)
+        lines = [
+            f"📅 วันที่ {m['date']} · คุณ{m['user_name']}",
+            f"📌 งานค้างรวม: {m['pending_total']} รายการ (รอเซ็น {m['unsigned_count']}, ลูกหนี้ {m['ar_overdue_count']}, จัดส่ง {m['shipments_count']})",
+        ]
+        if m["today_reminders"]:
+            lines.append("⏰ เตือนวันนี้:")
+            for r in m["today_reminders"][:4]:
+                lines.append(f"  - {str(r['due_at'])[11:16]} น. {r['text']}")
+        if m["today_trips"]:
+            lines.append("🚗 แผนเดินทางวันนี้:")
+            for tr in m["today_trips"][:4]:
+                lines.append(f"  - {tr.get('customer') or '-'} ({tr.get('province') or '-'})")
+        if m["active_promos"]:
+            lines.append("🔥 โปรโมชั่นวันนี้:")
+            for pr in m["active_promos"][:3]:
+                lines.append(f"  - {pr['title']} ฿{_fmt_money(pr['price'])}")
+        return [flex.secretary_info_card("☀️ สรุปเช้าส่วนตัว", "ตอบกลับทันที (ไม่เสียโควตา Push)", lines, msg_buttons=[("✅ ดูงานค้าง", "งานค้าง"), ("⏰ รายการเตือน", "รายการเตือน")])]
+
+    # 9. รายงานสัปดาห์
+    if raw in ("รายงานสัปดาห์", "รายงานสัปดาห์นี้", "สรุปสัปดาห์"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        w = await get_weekly_report(user)
+        lines = [
+            f"📅 ช่วง {w['start_date']} ถึง {w['end_date']}",
+            f"💰 ยอดขาย (ตัดสต็อก): ฿{_fmt_money(w['sales_total'])} ({w['sales_count']} รายการ)",
+            f"📄 ใบเสนอราคาที่สร้าง: {w['quotes_count']} ใบ (รวม ฿{_fmt_money(w['quotes_total'])})",
+            f"✍️ เอกสารเซ็นครบ 2 ฝ่าย: {w['signed_count']} ฉบับ",
+            f"🧾 บิลที่เก็บไว้: {w['receipts_count']} บิล (รวม ฿{_fmt_money(w['receipts_total'])})",
+        ]
+        return [flex.secretary_info_card("📊 รายงานสรุปรายสัปดาห์", "ข้อมูลจริงจากระบบตามสิทธิ์และสาขาของคุณ", lines)]
+
+    # 10. จัดโปรสินค้า
+    if raw in ("จัดโปรสินค้า", "แนะนำจัดโปร", "ตัวไหนควรจัดโปรดี"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        p = await get_promo_suggestions(user, base_url=base)
+        lines = []
+        for it in p["items"]:
+            lines.append(f"• {it['name']} ({it['sku']}) — คงเหลือ {it['stock']:g} {it['unit']} · ขาย 30 วัน: {it['sold_30d']:g} · แนะนำโปร ฿{_fmt_money(it['suggested_promo'])}")
+        if not lines:
+            lines = ["ยังไม่มีสินค้าคงเหลือที่เข้าเกณฑ์แนะนำจัดโปรครับ"]
+        uri_btns = [("🔥 เปิดหน้าจัดการโปรโมชั่น", p["promo_admin_url"])] if p["promo_admin_url"].startswith("https://") else []
+        return [flex.secretary_info_card("🔥 แนะนำสินค้าควรจัดโปร", "เรียงจากสินค้าค้างสต็อกนาน/ยอดออกน้อยสุด 30 วัน", lines, uri_buttons=uri_btns)]
+
+    # 11. หาไฟล์
+    if raw == "หาไฟล์":
+        return [flex.text_message("🔍 พิมพ์คำค้นต่อท้ายได้เลยครับ เช่น:\n• หาไฟล์ ร้านกาแฟบ้านสวน\n• หาไฟล์ รอนด้า\n• หาไฟล์ QT-")]
+    if raw.startswith("หาไฟล์ "):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        q = raw[len("หาไฟล์ "):].strip()
+        found = await search_files(user, q, base_url=base)
+        if not found:
+            return [flex.text_message(f"🔍 ไม่พบไฟล์หรือเอกสารที่ตรงกับ '{q}' ครับ")]
+        lines = [f"• [{f['kind']}] {f['title']} ({f['meta']})" for f in found[:8]]
+        uri_btns = [(f"{f['kind']}: {f['title'][:22]}", f["url"]) for f in found[:4] if str(f.get("url") or "").startswith("https://")]
+        return [flex.secretary_info_card(f"🔍 ผลค้นหาไฟล์: {q}", f"พบ {len(found)} รายการ", lines, uri_buttons=uri_btns)]
+
+    # 12. ไฟล์ที่อนุมัติ
+    if raw in ("ไฟล์ที่อนุมัติ", "เอกสารที่เซ็นครบ", "เอกสารอนุมัติแล้ว"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        docs = await list_approved_files(user, base_url=base)
+        if not docs:
+            lines = ["ยังไม่มีเอกสารที่เซ็นครบ 2 ฝ่ายครับ"]
+            uri_btns = []
+        else:
+            lines = [f"• {d['title']} ({d['meta']})" for d in docs[:10]]
+            uri_btns = [(f"📄 {d['title'][:26]}", d["url"]) for d in docs[:4] if str(d.get("url") or "").startswith("https://")]
+        return [flex.secretary_info_card("📁 ไฟล์ที่อนุมัติ / เซ็นครบแล้ว", "กดเพื่อเปิดดูหรือพิมพ์ PDF ที่มีลายเซ็น 2 ฝ่าย", lines, uri_buttons=uri_btns)]
+
+    # 13. ดูแลลูกค้า
+    if raw in ("ดูแลลูกค้า", "ลูกค้าที่ควรติดตาม", "ลูกค้าคนไหนรอนานสุด"):
+        deny = await _require_sec()
+        if deny:
+            return deny
+        cc = await get_customer_care(user)
+        lines: list[str] = []
+        if cc["overdue"]:
+            lines.append(f"⚠️ ลูกหนี้ค้างเกินกำหนด ({len(cc['overdue'])} ราย):")
+            for o in cc["overdue"][:4]:
+                lines.append(f"  - {o['customer']} ฿{_fmt_money(o['balance'])} (ครบ {o['due_date']})")
+        if cc["inactive"]:
+            lines.append(f"🕒 ไม่มีใบเสนอราคา/บิลเกิน {cc['inactive_days']} วัน ({len(cc['inactive'])} ราย):")
+            for c in cc["inactive"][:4]:
+                lines.append(f"  - {c['customer']} (ล่าสุด: {c['last_activity']})")
+        if not lines:
+            lines = ["ยังไม่มีลูกค้าค้างชำระหรือห่างหายในสาขาของคุณครับ"]
+        lines.append("💬 ตัวอย่างข้อความทักติดตาม (คัดลอกส่งเองได้):")
+        lines.append(cc["suggested_draft"])
+        return [flex.secretary_info_card("🤝 ดูแลลูกค้า & ติดตามยอด", "ระบบช่วยร่างข้อความให้ (ไม่ส่งหาลูกค้าอัตโนมัติ)", lines)]
+
+    # 14. วิธีใช้กลุ่มงาน
+    if raw == "วิธีใช้กลุ่มงาน":
+        return [flex.text_message(
+            "👥 วิธีใช้ฟีเจอร์กลุ่มงาน LINE:\n"
+            "1. เชิญบอทเข้ากลุ่มงานที่ต้องการ\n"
+            "2. ให้แอดมินพิมพ์ 'เปิดกลุ่มงาน' ในกลุ่มนั้น (บอทจะเก็บข้อความเฉพาะกลุ่มที่แอดมินเปิดเท่านั้น)\n"
+            "3. พิมพ์ 'สรุปกลุ่ม' เพื่อให้ AI สรุปแชทและงานที่ต้องทำ\n"
+            "4. พิมพ์ 'หาลิงก์ <คำค้น>' เพื่อค้นหาลิงก์เก่าในกลุ่ม"
+        )]
+
+    return None
+
+
+async def handle_line_contract_upload(
+    data: bytes,
+    filename: str,
+    user: dict[str, Any],
+    line_user_id: str,
+    settings: Any,
+    *,
+    base_url: str = "",
+) -> list[dict[str, Any]]:
+    """Handle PDF or image uploaded in LINE when user is in เซ็นเอกสาร mode."""
+    from app import flex
+
+    pending = await esign.get_pending_upload(int(user["id"]), line_user_id)
+    if not pending:
+        return []
+    await esign.clear_pending_upload(int(user["id"]), line_user_id)
+    await branches.ensure_loaded()
+    bcode = branches.default_branch_for_user(user) or branches.DEFAULT_BRANCH_CODE
+
+    temp_id = "ES-" + secrets.token_hex(3).upper()
+    if getattr(settings, "storage_upload_enabled", False):
+        try:
+            file_url, _path, mime = await storage.upload_esign_document(settings, temp_id, data, filename=filename)
+        except storage.StorageError as exc:
+            return [flex.text_message("⚠️ " + exc.message)]
+    else:
+        return [flex.text_message("⚠️ ยังไม่ได้ตั้งค่า Supabase Storage สำหรับเก็บไฟล์เอกสาร กรุณาตั้งค่า SUPABASE_URL และ SUPABASE_SERVICE_ROLE_KEY")]
+
+    doc = await esign.create_for_document(
+        title=pending.get("title") or filename or "เอกสารสัญญา",
+        customer_name=pending.get("customer_name") or "ลูกค้า / คู่สัญญา",
+        file_url=file_url,
+        file_mime=mime,
+        file_name=filename or "contract",
+        branch_code=bcode,
+        actor=user,
+    )
+    cust_url = esign.customer_sign_url(doc, base_url)
+    int_url = esign.internal_sign_url(doc, base_url)
+    return [
+        flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
+        flex.text_message(f"✅ อัปโหลดเอกสาร {doc['doc_id']} เรียบร้อยแล้ว!\n🔗 ลิงก์ให้ลูกค้าเซ็น:\n{cust_url}"),
+    ]

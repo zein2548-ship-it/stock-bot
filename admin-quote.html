@@ -346,6 +346,7 @@
           <button id="printBtn" type="button" class="btn small navy">🖨️ พิมพ์ / บันทึก PDF</button>
           <button id="dupBtn" type="button" class="btn small">📑 ทำสำเนา</button>
           <button id="shareBtn" type="button" class="btn small blue">🔗 ลิงก์ลูกค้า</button>
+          <button id="esignBtn" type="button" class="btn small" style="background:#7c3aed;color:#fff;border-color:#7c3aed">✍️ ส่งเซ็น 2 ฝ่าย</button>
           <button id="ppQrBtn" type="button" class="btn small" style="background:#003d6a;color:#fff;border-color:#003d6a">📱 QR พร้อมเพย์</button>
           <button id="oneCsv" type="button" class="btn small">📥 CSV</button>
           <button id="oneXlsx" type="button" class="btn small">📥 Excel</button>
@@ -732,7 +733,7 @@
       $("editTitle").textContent = saved ? state.cur.quote_no : "ใบเสนอราคาใหม่";
       $("statusSel").disabled = !saved;
       $("statusSel").value = state.cur.stored_status || state.cur.status || "draft";
-      ["dupBtn", "shareBtn", "ppQrBtn", "oneCsv", "oneXlsx", "delBtn"].forEach(function (id) { $(id).disabled = !saved; });
+      ["dupBtn", "shareBtn", "esignBtn", "ppQrBtn", "oneCsv", "oneXlsx", "delBtn"].forEach(function (id) { $(id).disabled = !saved; });
       renderShare();
       renderProfile();
       renderItems();
@@ -1133,6 +1134,19 @@
     });
     $("dupBtn").addEventListener("click", function () { if (state.cur.quote_id) duplicate(state.cur.quote_id); });
     $("shareBtn").addEventListener("click", function () { share("create"); });
+    $("esignBtn").addEventListener("click", async function () {
+      if (!state.cur.quote_id) return;
+      try {
+        var d = await api("/api/secretary/esign/from-quote/" + encodeURIComponent(state.cur.quote_id), { method: "POST" });
+        var box = $("shareBox");
+        box.hidden = false;
+        box.innerHTML =
+          '<div><b>✍️ ระบบเซ็นชื่อดิจิทัล (' + (d.doc.status || "รอเซ็น") + ')</b></div>' +
+          '<div style="margin-top:6px">🔗 ลิงก์ให้ลูกค้าเซ็น: <a href="' + d.customer_url + '" target="_blank" rel="noopener">' + d.customer_url + '</a></div>' +
+          '<div style="margin-top:4px">🖋️ ลิงก์เซ็นฝั่งเรา: <a href="' + d.internal_url + '" target="_blank" rel="noopener">เปิดหน้าเซ็นฝั่งเรา</a></div>';
+        toast("สร้างลิงก์ส่งเซ็นเรียบร้อยแล้ว", "ok");
+      } catch (e) { handleErr(e, "editError"); }
+    });
     $("oneCsv").addEventListener("click", function () { if (state.cur.quote_id) window.location.href = "/api/admin/quotes/" + encodeURIComponent(state.cur.quote_id) + "/export?format=csv"; });
     $("oneXlsx").addEventListener("click", function () { if (state.cur.quote_id) window.location.href = "/api/admin/quotes/" + encodeURIComponent(state.cur.quote_id) + "/export?format=xlsx"; });
     $("delBtn").addEventListener("click", async function () {

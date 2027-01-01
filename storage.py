@@ -957,3 +957,80 @@ async def stop_image_maintenance() -> None:
             pass
         except Exception:
             pass
+
+
+# ------------------------------------------------------------------ UO-57: E-signature & contract documents
+def esign_signature_path(doc_id: str, role: str) -> str:
+    """Object path inside bucket: esign/<doc_id>/sig-<role>-<ts>-<rand>.png"""
+    did = _UNSAFE_RE.sub("-", (doc_id or "").strip()).strip("-._")[:40] or "doc"
+    r = "internal" if role == "internal" else "customer"
+    return f"esign/{did}/sig-{r}-{int(time.time())}-{secrets.token_hex(4)}.png"
+
+
+def esign_document_path(doc_id: str, ext: str) -> str:
+    """Object path inside bucket: esign/<doc_id>/contract-<ts>-<rand>.<ext>"""
+    ext = ext.lower().lstrip(".")
+    if ext not in ("pdf", "jpg", "png", "webp"):
+        raise ValueError("unsupported extension")
+    did = _UNSAFE_RE.sub("-", (doc_id or "").strip()).strip("-._")[:40] or "doc"
+    return f"esign/{did}/contract-{int(time.time())}-{secrets.token_hex(4)}.{ext}"
+
+
+async def upload_esign_signature(settings: Any, doc_id: str, role: str, data: bytes) -> tuple[str, str]:
+    """Upload a signature PNG/image without lossy conversion. Returns (public_url, object_path)."""
+    detected = detect_image_type(data)
+    if not detected:
+        raise StorageError("ไฟล์ลายเซ็นไม่ใช่รูปภาพ PNG/JPEG/WebP ที่ถูกต้อง")
+    mime, _ext = detected
+    path = esign_signature_path(doc_id, role)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดลายเซ็นไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage esign sig upload failed: status=%s", resp.status_code)
+        raise StorageError(f"อัปโหลดลายเซ็นไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path, path
+
+
+async def upload_esign_document(
+    settings: Any,
+    doc_id: str,
+    data: bytes,
+    filename: str | None = None,
+) -> tuple[str, str, str]:
+    """Upload a PDF or image contract for e-signature. Returns (public_url, object_path, mime)."""
+    if not data:
+        raise StorageError("ไฟล์เอกสารว่างเปล่า")
+    if data[:5] == b"%PDF-":
+        mime, ext = "application/pdf", "pdf"
+    else:
+        detected = detect_image_type(data)
+        if not detected:
+            raise StorageError("รองรับเฉพาะไฟล์ PDF หรือรูปภาพ JPEG, PNG, WebP เท่านั้น")
+        mime, ext = detected
+    path = esign_document_path(doc_id, ext)
+    base = settings.supabase_url.rstrip("/")
+    _check_base_url(base)
+    enc_path = "/".join(quote(p, safe="") for p in path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(_bucket(settings))}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": mime, "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดเอกสารไม่สำเร็จ (หมดเวลาเชื่อมต่อ) กรุณาลองใหม่") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ กรุณาลองใหม่") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase storage esign doc upload failed: status=%s", resp.status_code)
+        raise StorageError(f"อัปโหลดเอกสารไม่สำเร็จ (รหัส {resp.status_code})")
+    return public_url_prefix(settings) + enc_path, path, mime

@@ -4717,3 +4717,251 @@ def ai_answer_card(
                 ]
             }
     return msg
+
+
+# ------------------------------------------------------------------ UO-57: AI Personal Secretary Flex Cards
+def secretary_menu_card(
+    user: dict[str, Any],
+    shortcuts: list[dict[str, str]],
+    *,
+    web_url: str | None = None,
+) -> dict[str, Any]:
+    """Compact 2-column Flex grid of permission-filtered personal secretary shortcuts (<30KB)."""
+    from app import permissions
+    name = _short_text(user.get("full_name") or user.get("username") or "-", 30)
+    glabel = _short_text(permissions.user_group_label(user), 24)
+    body: list[dict[str, Any]] = [
+        _txt("🤵 เลขาส่วนตัว AI", weight="bold", size="lg", color=BRAND),
+        {
+            "type": "box", "layout": "horizontal", "margin": "xs", "contents": [
+                _txt(f"👤 {name}", size="xs", color=DARK, flex=3),
+                _txt(glabel, size="xs", weight="bold", align="end", color=BRAND, flex=2),
+            ],
+        },
+        _txt("เลือกคำสั่งด่วน หรือพิมพ์สั่งเป็นภาษาไทยได้เลย", size="xxs", color=MUTED, wrap=True, margin="xs"),
+        {"type": "separator", "margin": "sm"},
+    ]
+    # 2-column grid of compact clickable cards
+    rows: list[dict[str, Any]] = []
+    for i in range(0, len(shortcuts), 2):
+        pair = shortcuts[i:i + 2]
+        cells: list[dict[str, Any]] = []
+        for it in pair:
+            cells.append({
+                "type": "box",
+                "layout": "vertical",
+                "flex": 1,
+                "backgroundColor": "#F8FAFC",
+                "borderColor": "#E2E8F0",
+                "borderWidth": "1px",
+                "cornerRadius": "8px",
+                "paddingAll": "8px",
+                "action": {"type": "message", "label": str(it["label"])[:20], "text": str(it["text"])[:200]},
+                "contents": [
+                    _txt(f"{it.get('icon', '•')} {it['label']}", size="xs", weight="bold", color=DARK, wrap=True),
+                    _txt(str(it.get("sub") or ""), size="xxs", color=MUTED, wrap=True, margin="xs"),
+                ],
+            })
+        if len(cells) == 1:
+            cells.append({"type": "box", "layout": "vertical", "flex": 1, "contents": []})
+        rows.append({"type": "box", "layout": "horizontal", "spacing": "sm", "margin": "sm", "contents": cells})
+    body.extend(rows)
+
+    footer: list[dict[str, Any]] = []
+    if web_url and str(web_url).startswith("https://"):
+        footer.append({
+            "type": "button", "style": "primary", "color": BRAND, "height": "sm",
+            "action": {"type": "uri", "label": "🌐 เปิดหน้าเลขาส่วนตัวบนเว็บ", "uri": str(web_url)},
+        })
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex("เลขาส่วนตัว AI", bubble)
+
+
+def quote_draft_preview_card(draft: dict[str, Any]) -> dict[str, Any]:
+    """Flex preview of a DRAFT quotation with product thumbnails & Confirm/Edit/Cancel buttons (<30KB)."""
+    did = str(draft.get("draft_id") or "")
+    cust = draft.get("customer") or {}
+    cust_name = _short_text(cust.get("name") or "ลูกค้าทั่วไป", 45)
+    branch_label = _short_text(draft.get("branch_label") or draft.get("branch_code") or "สำนักงานใหญ่", 32)
+    items = draft.get("items") or []
+
+    body: list[dict[str, Any]] = [
+        _txt("📝 ร่างใบเสนอราคา (รอยืนยัน)", weight="bold", size="md", color=BRAND),
+        _txt(f"ลูกค้า: {cust_name}", size="sm", weight="bold", color=DARK, wrap=True, margin="xs"),
+        _txt(f"🏢 สาขา: {branch_label} · รหัสร่าง: {did}", size="xxs", color=MUTED, wrap=True),
+        {"type": "separator", "margin": "sm"},
+    ]
+
+    for it in items[:8]:
+        img_url = str(it.get("image_url") or "")
+        row_contents: list[dict[str, Any]] = []
+        if img_url.startswith("https://"):
+            row_contents.append({
+                "type": "image", "url": img_url, "size": "xxs", "aspectMode": "cover",
+                "aspectRatio": "1:1", "flex": 0,
+            })
+        qty_s = f"{float(it.get('qty') or 0):g}"
+        unit_s = str(it.get("unit") or "ชิ้น")
+        up_s = f"{float(it.get('unit_price') or 0):,.2f}"
+        lt_s = f"{float(it.get('line_total') or 0):,.2f}"
+        row_contents.append({
+            "type": "box", "layout": "vertical", "flex": 1, "paddingStart": "sm" if img_url.startswith("https://") else "none",
+            "contents": [
+                _txt(_short_text(it.get("name") or "-", 44), size="xs", weight="bold", color=DARK, wrap=True),
+                _txt(f"{qty_s} {unit_s} x ฿{up_s} = ฿{lt_s}", size="xxs", color=MUTED, wrap=True),
+            ],
+        })
+        body.append({"type": "box", "layout": "horizontal", "margin": "sm", "alignItems": "center", "contents": row_contents})
+
+    if len(items) > 8:
+        body.append(_txt(f"... และอีก {len(items) - 8} รายการ", size="xxs", color=MUTED, margin="xs"))
+
+    body.append({"type": "separator", "margin": "sm"})
+    sub = float(draft.get("subtotal") or 0)
+    disc = float(draft.get("discount_amount") or 0)
+    vat = float(draft.get("vat_amount") or 0)
+    grand = float(draft.get("grand_total") or 0)
+    body.append(_txt(f"รวมสินค้า: ฿{sub:,.2f}", size="xs", color=DARK, margin="sm"))
+    if disc > 0:
+        body.append(_txt(f"ส่วนลด: -฿{disc:,.2f}", size="xs", color="#DC2626"))
+    if vat > 0:
+        body.append(_txt(f"VAT 7%: ฿{vat:,.2f}", size="xs", color=MUTED))
+    body.append(_txt(f"ยอดสุทธิ: ฿{grand:,.2f}", size="md", weight="bold", color=BRAND, margin="xs"))
+
+    if draft.get("unmatched"):
+        body.append(_txt("⚠️ ไม่พบสินค้า: " + ", ".join(draft["unmatched"][:3]), size="xxs", color="#B45309", wrap=True, margin="xs"))
+
+    # Ambiguous product disambiguation quick buttons
+    amb = draft.get("ambiguous") or []
+    if amb:
+        a0 = amb[0]
+        body.append(_txt(f"🔎 พบหลายสินค้าใกล้เคียง '{a0.get('query')}' (กดเปลี่ยนได้):", size="xxs", color="#1D4ED8", wrap=True, margin="sm"))
+        for c in (a0.get("candidates") or [])[:3]:
+            body.append({
+                "type": "button", "style": "secondary", "height": "sm", "margin": "xs",
+                "action": {
+                    "type": "message",
+                    "label": _short_text(f"เลือก {c.get('name')}", 38),
+                    "text": f"เลือกสินค้าร่าง {did} {c.get('id')} {a0.get('query')}",
+                },
+            })
+
+    footer: list[dict[str, Any]] = [
+        {
+            "type": "box", "layout": "horizontal", "spacing": "sm", "contents": [
+                {
+                    "type": "button", "style": "primary", "color": "#16A34A", "height": "sm", "flex": 1,
+                    "action": {"type": "message", "label": "✅ ยืนยันสร้าง", "text": f"ยืนยันใบเสนอราคา {did}"},
+                },
+                {
+                    "type": "button", "style": "secondary", "height": "sm", "flex": 1,
+                    "action": {"type": "message", "label": "❌ ยกเลิก", "text": f"ยกเลิกใบเสนอราคา {did}"},
+                },
+            ],
+        },
+        {
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": "✏️ แก้ไขร่าง", "text": f"วิธีแก้ร่าง {did}"},
+        },
+    ]
+
+    bubble = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+        "footer": {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer},
+    }
+    return _flex(f"ร่างใบเสนอราคา {cust_name} ยอด {grand:,.2f} บาท", bubble)
+
+
+def esign_card(
+    doc: dict[str, Any],
+    *,
+    customer_url: str,
+    internal_url: str | None = None,
+) -> dict[str, Any]:
+    """Flex card for an e-signature document (quotation or uploaded contract)."""
+    title = _short_text(doc.get("title") or doc.get("doc_id") or "เอกสารเซ็นชื่อ", 60)
+    status = str(doc.get("status") or "รอเซ็น")
+    cust = _short_text(doc.get("customer_name") or "-", 40)
+    status_color = "#16A34A" if status == "เซ็นครบ" else "#D97706"
+
+    body: list[dict[str, Any]] = [
+        _txt("✍️ เอกสารเซ็นชื่อดิจิทัล", weight="bold", size="md", color=BRAND),
+        _txt(title, size="sm", weight="bold", color=DARK, wrap=True, margin="xs"),
+        _txt(f"รหัส: {doc.get('doc_id')} · ลูกค้า: {cust}", size="xs", color=MUTED, wrap=True, margin="xs"),
+        _txt(f"สถานะ: {status}", size="sm", weight="bold", color=status_color, margin="sm"),
+    ]
+    if doc.get("customer_sig"):
+        cs = doc["customer_sig"]
+        body.append(_txt(f"✅ ลูกค้าเซ็นแล้ว: {cs.get('signer_name')} ({str(cs.get('signed_at') or '')[:16].replace('T', ' ')})", size="xxs", color="#15803D", wrap=True, margin="xs"))
+    else:
+        body.append(_txt("⏳ ลูกค้า: ยังไม่เซ็น", size="xxs", color=MUTED, margin="xs"))
+    if doc.get("internal_sig"):
+        isig = doc["internal_sig"]
+        body.append(_txt(f"✅ ฝั่งเราเซ็นแล้ว: {isig.get('signer_name')} ({str(isig.get('signed_at') or '')[:16].replace('T', ' ')})", size="xxs", color="#15803D", wrap=True, margin="xs"))
+    else:
+        body.append(_txt("⏳ ฝั่งเรา: ยังไม่เซ็น", size="xxs", color=MUTED, margin="xs"))
+
+    footer: list[dict[str, Any]] = []
+    if customer_url.startswith("https://"):
+        lbl = "📄 ดู/พิมพ์ PDF (เซ็นครบ)" if status == "เซ็นครบ" else "🔗 ลิงก์ให้ลูกค้าเซ็น"
+        footer.append({
+            "type": "button", "style": "primary", "color": BRAND, "height": "sm",
+            "action": {"type": "uri", "label": lbl, "uri": customer_url},
+        })
+    if internal_url and internal_url.startswith("https://") and not doc.get("internal_sig"):
+        footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "uri", "label": "🖋️ เซ็นฝั่งเรา", "uri": internal_url},
+        })
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(f"เอกสารเซ็นชื่อ {doc.get('doc_id')} ({status})", bubble)
+
+
+def secretary_info_card(
+    title: str,
+    subtitle: str,
+    lines: list[str],
+    *,
+    uri_buttons: list[tuple[str, str]] | None = None,
+    msg_buttons: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Reusable clean Flex card for secretary reports & lists (<30KB)."""
+    body: list[dict[str, Any]] = [
+        _txt(_short_text(title, 50), weight="bold", size="md", color=BRAND, wrap=True),
+    ]
+    if subtitle:
+        body.append(_txt(_short_text(subtitle, 80), size="xs", color=MUTED, wrap=True, margin="xs"))
+    body.append({"type": "separator", "margin": "sm"})
+    for ln in (lines or [])[:20]:
+        body.append(_txt(_short_text(ln, 180), size="xs", color=DARK, wrap=True, margin="xs"))
+
+    footer: list[dict[str, Any]] = []
+    for lbl, uri in (uri_buttons or [])[:4]:
+        if uri and str(uri).startswith("https://"):
+            footer.append({
+                "type": "button", "style": "primary", "color": BRAND, "height": "sm",
+                "action": {"type": "uri", "label": _short_text(lbl, 38), "uri": str(uri)},
+            })
+    for lbl, txt in (msg_buttons or [])[:3]:
+        footer.append({
+            "type": "button", "style": "secondary", "height": "sm",
+            "action": {"type": "message", "label": _short_text(lbl, 38), "text": str(txt)[:200]},
+        })
+    bubble: dict[str, Any] = {
+        "type": "bubble", "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    if footer:
+        bubble["footer"] = {"type": "box", "layout": "vertical", "spacing": "sm", "contents": footer}
+    return _flex(_short_text(title, 60), bubble)

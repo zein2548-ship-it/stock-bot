@@ -1076,6 +1076,13 @@ async def ask(
     llm = provider or GeminiProvider(str(getattr(settings, "gemini_api_key", "") or ""))
     model = cfg["model"]
     system_prompt = _build_system_prompt(user)
+    try:
+        from app import secretary as _sec_mod
+        _user_notes = await _sec_mod.get_notes_for_ai(int(user["id"]), limit=15)
+        if _user_notes:
+            system_prompt += "\n\nความจำส่วนตัวที่ผู้ใช้คนนี้สั่งให้จำไว้:\n" + "\n".join(f"- {n}" for n in _user_notes)
+    except Exception:
+        pass
 
     contents: list[dict[str, Any]] = []
     for prev_q, prev_a in _get_memory_turns(int(user["id"])):

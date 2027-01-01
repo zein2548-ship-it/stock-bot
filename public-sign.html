@@ -1,0 +1,371 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>เซ็นเอกสารออนไลน์ — E-Signature</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; line-height: 1.5; }
+  .wrap { max-width: 860px; margin: 16px auto; padding: 0 12px 48px; }
+  .card { background: #fff; border-radius: 12px; box-shadow: 0 2px 10px rgba(15,23,42,.08); padding: 20px; margin-bottom: 16px; }
+  .hdr { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; border-bottom: 2px solid #e2e8f0; padding-bottom: 14px; margin-bottom: 14px; }
+  .title { font-size: 20px; font-weight: 800; color: #1e3a8a; margin: 0; }
+  .sub { font-size: 13px; color: #64748b; margin-top: 4px; }
+  .badge { display: inline-block; padding: 4px 12px; border-radius: 999px; font-size: 13px; font-weight: 700; }
+  .b-ok { background: #dcfce7; color: #166534; }
+  .b-wait { background: #fef3c7; color: #92400e; }
+  .b-err { background: #fee2e2; color: #991b1b; }
+  .btn { display: inline-flex; align-items: center; justify-content: center; gap: 6px; padding: 10px 16px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; color: #0f172a; font-size: 14px; font-weight: 700; cursor: pointer; text-decoration: none; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn:disabled { opacity: .55; cursor: not-allowed; }
+  table.items { width: 100%; border-collapse: collapse; margin-top: 12px; font-size: 13px; }
+  table.items th, table.items td { border: 1px solid #e2e8f0; padding: 8px; text-align: left; vertical-align: middle; }
+  table.items th { background: #f8fafc; font-weight: 700; color: #334155; }
+  table.items td.num, table.items th.num { text-align: right; white-space: nowrap; }
+  .thumb { width: 52px; height: 52px; object-fit: contain; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; display: block; }
+  .totals { margin-top: 12px; max-width: 340px; margin-left: auto; font-size: 14px; }
+  .totals .row { display: flex; justify-content: space-between; padding: 4px 0; }
+  .totals .grand { font-size: 17px; font-weight: 800; color: #1e3a8a; border-top: 2px solid #cbd5e1; padding-top: 8px; margin-top: 4px; }
+  .doc-frame { width: 100%; height: 520px; border: 1px solid #cbd5e1; border-radius: 8px; background: #f8fafc; }
+  .doc-img { max-width: 100%; border-radius: 8px; border: 1px solid #e2e8f0; display: block; margin: 0 auto; }
+  .sig-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 16px; margin-top: 12px; }
+  .sig-box { border: 1px solid #cbd5e1; border-radius: 10px; padding: 14px; background: #f8fafc; }
+  .sig-box h3 { margin: 0 0 8px; font-size: 15px; color: #1e293b; }
+  .sig-img { max-width: 100%; max-height: 130px; background: #fff; border: 1px dashed #cbd5e1; border-radius: 6px; display: block; margin: 8px auto; padding: 4px; }
+  .sig-meta { font-size: 12px; color: #475569; margin-top: 6px; }
+  .pad-wrap { background: #fff; border: 2px dashed #2563eb; border-radius: 10px; overflow: hidden; touch-action: none; }
+  canvas#sigPad { width: 100%; height: 190px; display: block; cursor: crosshair; }
+  .field { margin: 10px 0; }
+  .field label { display: block; font-size: 13px; font-weight: 700; margin-bottom: 4px; }
+  .field input { width: 100%; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; }
+  .msg { padding: 10px 14px; border-radius: 8px; font-size: 14px; margin-top: 10px; display: none; }
+  .msg.ok { display: block; background: #dcfce7; color: #166534; }
+  .msg.err { display: block; background: #fee2e2; color: #991b1b; }
+  .toolbar { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  @media print {
+    body { background: #fff; }
+    .wrap { max-width: 100%; margin: 0; padding: 0; }
+    .card { box-shadow: none; border: none; padding: 8px 0; }
+    .no-print { display: none !important; }
+    .sig-box { break-inside: avoid; }
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div id="loadingCard" class="card">กำลังโหลดเอกสาร...</div>
+  <div id="errCard" class="card" style="display:none"><span class="badge b-err">เกิดข้อผิดพลาด</span><p id="errText"></p></div>
+
+  <div id="mainView" style="display:none">
+    <div class="toolbar no-print">
+      <button type="button" class="btn primary" onclick="window.print()">🖨️ พิมพ์ / บันทึก PDF</button>
+      <a id="downloadFileBtn" class="btn" style="display:none" target="_blank" rel="noopener">📥 เปิดไฟล์ต้นฉบับ</a>
+    </div>
+
+    <div class="card">
+      <div class="hdr">
+        <div>
+          <h1 class="title" id="docTitle">เอกสารเซ็นชื่อ</h1>
+          <div class="sub" id="docSub"></div>
+        </div>
+        <div><span id="statusBadge" class="badge b-wait">รอเซ็น</span></div>
+      </div>
+
+      <div id="quoteSection" style="display:none">
+        <div id="companyHdr" style="margin-bottom:10px;font-size:13px;color:#334155"></div>
+        <div id="customerHdr" style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:10px;font-size:13px;margin-bottom:10px"></div>
+        <div style="overflow-x:auto">
+          <table class="items">
+            <thead>
+              <tr>
+                <th style="width:62px">รูป</th>
+                <th>รายการสินค้า</th>
+                <th class="num">จำนวน</th>
+                <th class="num">ราคา/หน่วย</th>
+                <th class="num">รวม (บาท)</th>
+              </tr>
+            </thead>
+            <tbody id="itemsBody"></tbody>
+          </table>
+        </div>
+        <div class="totals" id="totalsBox"></div>
+        <div id="quoteNotes" style="margin-top:10px;font-size:13px;color:#475569"></div>
+      </div>
+
+      <div id="fileSection" style="display:none">
+        <div id="fileViewer"></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h2 style="margin:0 0 8px;font-size:17px;color:#1e3a8a">✍️ ลายเซ็นทั้ง 2 ฝ่าย</h2>
+      <div class="sig-grid">
+        <div class="sig-box" id="custSigBox">
+          <h3>ฝั่งลูกค้า / ผู้ว่าจ้าง</h3>
+          <div id="custSigContent">ยังไม่ได้ลงนาม</div>
+        </div>
+        <div class="sig-box" id="intSigBox">
+          <h3>ฝั่งบริษัท / ผู้เสนอราคา</h3>
+          <div id="intSigContent">ยังไม่ได้ลงนาม</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card no-print" id="signPadCard" style="display:none">
+      <h2 id="padHeading" style="margin:0 0 8px;font-size:17px;color:#1e3a8a">ลงลายมือชื่อ</h2>
+      <div class="field">
+        <label for="signerName">ชื่อ-นามสกุล ผู้ลงนาม</label>
+        <input id="signerName" type="text" placeholder="กรอกชื่อ-นามสกุล หรือชื่อบริษัท">
+      </div>
+      <div class="field">
+        <label>วาดลายเซ็นในกรอบด้านล่าง (ใช้นิ้วหรือเมาส์)</label>
+        <div class="pad-wrap"><canvas id="sigPad" width="760" height="220"></canvas></div>
+      </div>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px">
+        <button type="button" class="btn" id="clearPadBtn">🧹 ล้างลายเซ็น</button>
+        <button type="button" class="btn green" id="submitSigBtn">✅ ยืนยันลงนาม</button>
+      </div>
+      <div id="padMsg" class="msg"></div>
+    </div>
+  </div>
+</div>
+
+<script>
+(function () {
+  var pathParts = (window.location.pathname || "").split("/").filter(Boolean);
+  var token = pathParts[pathParts.length - 1] || "";
+  var qs = new URLSearchParams(window.location.search || "");
+  var reqRole = (qs.get("role") === "internal") ? "internal" : "customer";
+  var itok = qs.get("itok") || "";
+  var hasDrawn = false;
+  var docData = null;
+
+  function $(id) { return document.getElementById(id); }
+  function esc(s) {
+    return String(s == null ? "" : s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
+      .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
+  }
+  function fmtNum(n) {
+    var x = Number(n || 0);
+    return x.toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtTs(iso) {
+    if (!iso) return "-";
+    return String(iso).replace("T", " ").slice(0, 19) + " (UTC+7)";
+  }
+
+  function renderSigBox(el, sig) {
+    if (!sig) {
+      el.innerHTML = '<div style="color:#94a3b8;font-size:13px">⏳ รอการลงนาม</div>';
+      return;
+    }
+    el.innerHTML =
+      '<img class="sig-img" alt="ลายเซ็น" src="' + esc(sig.signature_url || "") + '">' +
+      '<div class="sig-meta">' +
+      '<div><b>ผู้ลงนาม:</b> ' + esc(sig.signer_name || "-") + '</div>' +
+      '<div><b>เวลา:</b> ' + esc(fmtTs(sig.signed_at)) + '</div>' +
+      '<div><b>IP:</b> ' + esc(sig.ip || "-") + '</div>' +
+      '</div>';
+  }
+
+  function renderDoc(d) {
+    docData = d;
+    $("loadingCard").style.display = "none";
+    $("mainView").style.display = "block";
+    $("docTitle").textContent = d.title || d.doc_id || "เอกสารเซ็นชื่อ";
+    $("docSub").textContent = "รหัสเอกสาร: " + (d.doc_id || "-") +
+      (d.branch_label ? " · สาขา: " + d.branch_label : "") +
+      " · หมดอายุลิงก์: " + fmtTs(d.expires_at);
+
+    var sb = $("statusBadge");
+    sb.textContent = d.status || "รอเซ็น";
+    sb.className = "badge " + (d.status === "เซ็นครบ" ? "b-ok" : "b-wait");
+
+    if (d.quote) {
+      var q = d.quote;
+      $("quoteSection").style.display = "block";
+      $("companyHdr").innerHTML =
+        '<b>' + esc(q.branch_name || "") + '</b>' +
+        (q.branch_address ? '<br>' + esc(q.branch_address) : '') +
+        (q.branch_phone ? ' · โทร ' + esc(q.branch_phone) : '') +
+        (q.branch_tax_id ? ' · เลขผู้เสียภาษี ' + esc(q.branch_tax_id) : '');
+      var c = q.customer || {};
+      $("customerHdr").innerHTML =
+        '<b>ลูกค้า:</b> ' + esc(c.name || d.customer_name || "-") +
+        (c.phone ? ' · โทร ' + esc(c.phone) : '') +
+        (c.address ? '<br>' + esc(c.address) : '') +
+        '<br><b>เลขที่ใบเสนอราคา:</b> ' + esc(q.quote_no || "-") +
+        ' · <b>วันที่:</b> ' + esc(q.issue_date || "-");
+
+      var tb = $("itemsBody");
+      tb.innerHTML = "";
+      (q.items || []).forEach(function (it) {
+        var tr = document.createElement("tr");
+        var imgHtml = (it.image_url && /^https:\/\//.test(it.image_url))
+          ? '<img class="thumb" src="' + esc(it.image_url) + '" alt="รูปสินค้า">'
+          : '<div class="thumb" style="display:flex;align-items:center;justify-content:center;color:#94a3b8;font-size:11px">ไม่มีรูป</div>';
+        tr.innerHTML =
+          '<td>' + imgHtml + '</td>' +
+          '<td><b>' + esc(it.name || "-") + '</b>' + (it.sku ? '<div style="font-size:11px;color:#64748b">' + esc(it.sku) + '</div>' : '') + '</td>' +
+          '<td class="num">' + esc(it.qty) + ' ' + esc(it.unit || "ชิ้น") + '</td>' +
+          '<td class="num">' + fmtNum(it.unit_price) + '</td>' +
+          '<td class="num">' + fmtNum(it.line_total) + '</td>';
+        tb.appendChild(tr);
+      });
+
+      var totHtml = '<div class="row"><span>รวมสินค้า</span><span>' + fmtNum(q.subtotal) + ' บาท</span></div>';
+      if (Number(q.discount_amount || 0) > 0) {
+        totHtml += '<div class="row" style="color:#dc2626"><span>ส่วนลด</span><span>-' + fmtNum(q.discount_amount) + ' บาท</span></div>';
+      }
+      if (Number(q.vat_amount || 0) > 0) {
+        totHtml += '<div class="row"><span>VAT 7%</span><span>' + fmtNum(q.vat_amount) + ' บาท</span></div>';
+      }
+      totHtml += '<div class="row grand"><span>ยอดสุทธิ</span><span>' + fmtNum(q.grand_total) + ' บาท</span></div>';
+      if (q.baht_text) {
+        totHtml += '<div style="text-align:right;font-size:12px;color:#475569;margin-top:4px">(' + esc(q.baht_text) + ')</div>';
+      }
+      $("totalsBox").innerHTML = totHtml;
+      if (q.notes) $("quoteNotes").textContent = "หมายเหตุ: " + q.notes;
+    } else if (d.file_url) {
+      $("fileSection").style.display = "block";
+      var dl = $("downloadFileBtn");
+      dl.style.display = "inline-flex";
+      dl.href = d.file_url;
+      if (String(d.file_mime || "").indexOf("pdf") >= 0) {
+        $("fileViewer").innerHTML = '<iframe class="doc-frame" src="' + esc(d.file_url) + '"></iframe>';
+      } else {
+        $("fileViewer").innerHTML = '<img class="doc-img" src="' + esc(d.file_url) + '" alt="เอกสารสัญญา">';
+      }
+    }
+
+    renderSigBox($("custSigContent"), d.customer_sig);
+    renderSigBox($("intSigContent"), d.internal_sig);
+
+    var alreadySignedThisRole = (reqRole === "internal") ? !!d.internal_sig : !!d.customer_sig;
+    if (!d.expired && !alreadySignedThisRole) {
+      $("signPadCard").style.display = "block";
+      $("padHeading").textContent = reqRole === "internal"
+        ? "🖋️ ลงนามฝั่งบริษัท / ผู้เสนอราคา"
+        : "✍️ ลงนามฝั่งลูกค้า / ผู้ว่าจ้าง";
+      if (reqRole === "customer" && d.customer_name && !$("signerName").value) {
+        $("signerName").value = d.customer_name;
+      } else if (reqRole === "internal" && d.owner_name && !$("signerName").value) {
+        $("signerName").value = d.owner_name;
+      }
+    } else {
+      $("signPadCard").style.display = "none";
+    }
+  }
+
+  // Canvas signature pad
+  var canvas = $("sigPad");
+  var ctx = canvas.getContext("2d");
+  ctx.lineWidth = 3;
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  ctx.strokeStyle = "#0f172a";
+  var drawing = false;
+
+  function getPos(e) {
+    var r = canvas.getBoundingClientRect();
+    var pt = e.touches ? e.touches[0] : e;
+    return {
+      x: (pt.clientX - r.left) * (canvas.width / r.width),
+      y: (pt.clientY - r.top) * (canvas.height / r.height)
+    };
+  }
+  function startDraw(e) {
+    e.preventDefault();
+    drawing = true;
+    hasDrawn = true;
+    var p = getPos(e);
+    ctx.beginPath();
+    ctx.moveTo(p.x, p.y);
+  }
+  function moveDraw(e) {
+    if (!drawing) return;
+    e.preventDefault();
+    var p = getPos(e);
+    ctx.lineTo(p.x, p.y);
+    ctx.stroke();
+  }
+  function endDraw() { drawing = false; }
+
+  canvas.addEventListener("mousedown", startDraw);
+  canvas.addEventListener("mousemove", moveDraw);
+  window.addEventListener("mouseup", endDraw);
+  canvas.addEventListener("touchstart", startDraw, { passive: false });
+  canvas.addEventListener("touchmove", moveDraw, { passive: false });
+  window.addEventListener("touchend", endDraw);
+
+  $("clearPadBtn").addEventListener("click", function () {
+    ctx.clearRect(0, 0, canvas.width, canvas.height);
+    hasDrawn = false;
+  });
+
+  $("submitSigBtn").addEventListener("click", async function () {
+    var name = ($("signerName").value || "").trim();
+    var msg = $("padMsg");
+    msg.className = "msg";
+    if (!name) {
+      msg.className = "msg err";
+      msg.textContent = "กรุณากรอกชื่อผู้ลงนามก่อนครับ";
+      return;
+    }
+    if (!hasDrawn) {
+      msg.className = "msg err";
+      msg.textContent = "กรุณาวาดลายเซ็นในกรอบก่อนกดยืนยันครับ";
+      return;
+    }
+    var btn = $("submitSigBtn");
+    btn.disabled = true;
+    btn.textContent = "กำลังบันทึกลายเซ็น...";
+    try {
+      var dataUrl = canvas.toDataURL("image/png");
+      var resp = await fetch("/api/public/sign/" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          role: reqRole,
+          itok: itok,
+          signer_name: name,
+          signature_data_url: dataUrl
+        })
+      });
+      var res = await resp.json();
+      if (!resp.ok || !res.ok) {
+        throw new Error(res.detail || res.message || "บันทึกลายเซ็นไม่สำเร็จ");
+      }
+      msg.className = "msg ok";
+      msg.textContent = "✅ บันทึกลายเซ็นเรียบร้อยแล้ว!";
+      renderDoc(res);
+    } catch (err) {
+      msg.className = "msg err";
+      msg.textContent = err.message || "เกิดข้อผิดพลาด";
+      btn.disabled = false;
+      btn.textContent = "✅ ยืนยันลงนาม";
+    }
+  });
+
+  async function boot() {
+    try {
+      var resp = await fetch("/api/public/sign/" + encodeURIComponent(token), { cache: "no-store" });
+      var data = await resp.json();
+      if (!resp.ok || !data.ok) {
+        throw new Error(data.detail || "ไม่พบเอกสารหรือลิงก์หมดอายุ");
+      }
+      renderDoc(data);
+    } catch (err) {
+      $("loadingCard").style.display = "none";
+      $("errCard").style.display = "block";
+      $("errText").textContent = err.message || "โหลดเอกสารไม่สำเร็จ";
+    }
+  }
+  boot();
+})();
+</script>
+</body>
+</html>

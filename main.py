@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import stock_breakdown, ai_agent, attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
+from app import stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -154,6 +154,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 try:
                     base = _web_base(s) or ""
                     await sales_suite.run_daily_sales_push(app.state.line, trigger="background", base_url=base)
+                    await secretary.run_due_reminders(app.state.line, trigger="background")
                 except Exception:
                     log.debug("daily push background check skipped", exc_info=True)
 
@@ -194,6 +195,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 _lc = request.app.state.line
                 _base = _web_base(_s) or ""
                 asyncio.create_task(sales_suite.run_daily_sales_push(_lc, trigger="opportunistic", base_url=_base))
+                asyncio.create_task(secretary.run_due_reminders(_lc, trigger="opportunistic"))
             except Exception:
                 pass
         return await call_next(request)
@@ -1005,6 +1007,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดของฝ่ายขายและเถ้าแก่น้อย รายวัน สัปดาห์ เดือน ปี หรือกำหนดเอง", ("sales.daily_report", "kpi.view_all")),
             ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
             ("/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่า ทดสอบ และดูสถิติผู้ช่วย AI ภาษาธรรมชาติ", ("admin.users", "admin.permissions")),
+            ("/admin/secretary", "🤵 เลขาส่วนตัว AI", "เซ็นเอกสาร 2 ฝ่าย, ตั้งเตือน, ความจำ AI และกลุ่มงาน LINE", ("ai.secretary", "admin.users")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -2663,7 +2666,254 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             trigger="cron",
             base_url=base,
         )
+        rem_res = await secretary.run_due_reminders(request.app.state.line, trigger="cron")
+        return JSONResponse({**res, "reminders": rem_res}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/cron/reminders")
+    @app.post("/cron/reminders")
+    async def cron_reminders(request: Request) -> JSONResponse:
+        res = await secretary.run_due_reminders(request.app.state.line, trigger="cron")
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    # -------------------------------------------------------------- UO-57: E-Signature & Personal Secretary Web/API
+    async def _require_sec_web_user(request: Request, *, allow_quote: bool = False) -> dict[str, Any]:
+        token = request.cookies.get(ADMIN_COOKIE)
+        user = None
+        if token and len(token) <= 256:
+            try:
+                user = await db.get_web_session_user(hash_token(token))
+            except Exception:
+                user = None
+        if not user or not user.get("is_active", True):
+            raise HTTPException(status_code=401, detail="กรุณาเข้าสู่ระบบก่อนใช้งาน")
+        await permissions.ensure_loaded()
+        ok = (
+            user.get("role") == "admin"
+            or permissions.can(user, "ai.secretary")
+            or (allow_quote and permissions.can(user, "quote.use"))
+        )
+        if not ok:
+            raise HTTPException(status_code=403, detail="บัญชีนี้ไม่มีสิทธิ์ใช้เลขาส่วนตัว AI (ai.secretary)")
+        return user
+
+    @app.get("/sign/{token}", response_class=HTMLResponse)
+    async def public_sign_page(token: str) -> HTMLResponse:
+        html = (STATIC_DIR / "public-sign.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/public/sign/{token}")
+    async def public_sign_get(token: str, request: Request) -> JSONResponse:
+        doc = await esign.get_by_token(token)
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสารเซ็นชื่อนี้ หรือลิงก์ไม่ถูกต้อง")
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        payload = await esign.build_public_payload(doc, base_url=base)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/public/sign/{token}")
+    async def public_sign_submit(token: str, request: Request) -> JSONResponse:
+        doc = await esign.get_by_token(token)
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสารเซ็นชื่อนี้")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง")
+        role = str(body.get("role") or "customer").strip().lower()
+        if role not in ("customer", "internal"):
+            raise HTTPException(status_code=400, detail="บทบาทผู้เซ็นไม่ถูกต้อง")
+        signer_user = None
+        if role == "internal":
+            itok = str(body.get("itok") or "").strip()
+            if itok and hmac.compare_digest(itok, str(doc.get("internal_token") or "")):
+                pass
+            else:
+                signer_user = await _require_sec_web_user(request, allow_quote=True)
+        try:
+            sig_bytes = esign.decode_signature_data_url(str(body.get("signature_data_url") or ""))
+            client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "") or "-").split(",")[0].strip()
+            ua = str(request.headers.get("user-agent") or "")
+            updated = await esign.record_signature(
+                doc_id=str(doc["doc_id"]),
+                role=role,
+                signer_name=str(body.get("signer_name") or ""),
+                signature_bytes=sig_bytes,
+                ip=client_ip,
+                user_agent=ua,
+                settings=request.app.state.settings,
+                signer_user=signer_user,
+            )
+        except esign.ESignError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        except storage.StorageError as exc:
+            raise HTTPException(status_code=502, detail=exc.message)
+
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        if role == "customer":
+            await esign.notify_owner_customer_signed(updated, request.app.state.line, base_url=base)
+        payload = await esign.build_public_payload(updated, base_url=base)
+        return JSONResponse(payload, headers={"Cache-Control": "no-store"})
+
+    @app.get("/admin/secretary", response_class=HTMLResponse)
+    async def admin_secretary_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-secretary.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    @app.get("/api/secretary/esign")
+    async def api_secretary_esign_list(request: Request, status: str | None = None, q: str | None = None) -> JSONResponse:
+        user = await _require_sec_web_user(request, allow_quote=True)
+        docs = await esign.list_docs(user=user, status=status or None, query=q or None)
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        items = [
+            {
+                **{k: v for k, v in d.items() if k not in ("internal_token",)},
+                "customer_url": esign.customer_sign_url(d, base),
+                "internal_url": esign.internal_sign_url(d, base),
+            }
+            for d in docs
+        ]
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/secretary/esign/from-quote/{quote_id}")
+    async def api_secretary_esign_from_quote(quote_id: str, request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request, allow_quote=True)
+        try:
+            q = await quotes.get_quote(quote_id)
+        except quotes.QuoteError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        await branches.ensure_loaded()
+        if not branches.can_branch(user, q.get("branch_code"), "view"):
+            raise HTTPException(status_code=403, detail="ไม่มีสิทธิ์เข้าถึงใบเสนอราคาของสาขานี้")
+        doc = await esign.get_or_create_for_quote(q, user)
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        return JSONResponse({
+            "ok": True,
+            "doc": {k: v for k, v in doc.items() if k != "internal_token"},
+            "customer_url": esign.customer_sign_url(doc, base),
+            "internal_url": esign.internal_sign_url(doc, base),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/secretary/esign/upload")
+    async def api_secretary_esign_upload(request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง")
+        title = str(body.get("title") or "").strip()
+        customer_name = str(body.get("customer_name") or "").strip()
+        filename = str(body.get("file_name") or "contract").strip() or "contract"
+        raw_b64 = str(body.get("file_data_url") or "").strip()
+        if "," in raw_b64 and raw_b64.lower().startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        if not raw_b64:
+            raise HTTPException(status_code=400, detail="กรุณาเลือกไฟล์ PDF หรือรูปภาพ")
+        try:
+            data = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            raise HTTPException(status_code=400, detail="ข้อมูลไฟล์ไม่ถูกต้อง")
+        if len(data) > esign.MAX_CONTRACT_BYTES:
+            raise HTTPException(status_code=413, detail="ไฟล์ขนาดใหญ่เกิน 15 MB")
+        s: Settings = request.app.state.settings
+        temp_id = "ES-" + secrets.token_hex(3).upper()
+        if getattr(s, "storage_upload_enabled", False):
+            try:
+                file_url, _path, mime = await storage.upload_esign_document(s, temp_id, data, filename=filename)
+            except storage.StorageError as exc:
+                raise HTTPException(status_code=400, detail=exc.message)
+        else:
+            if data[:5] == b"%PDF-":
+                mime = "application/pdf"
+            else:
+                det = storage.detect_image_type(data)
+                if not det:
+                    raise HTTPException(status_code=400, detail="รองรับเฉพาะ PDF หรือรูปภาพ JPEG/PNG/WebP")
+                mime = det[0]
+            file_url = f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+        await branches.ensure_loaded()
+        bcode = branches.default_branch_for_user(user) or branches.DEFAULT_BRANCH_CODE
+        doc = await esign.create_for_document(
+            title=title or filename,
+            customer_name=customer_name or "ลูกค้า",
+            file_url=file_url,
+            file_mime=mime,
+            file_name=filename,
+            branch_code=bcode,
+            actor=user,
+        )
+        base = _web_base(s) or str(request.base_url).rstrip("/")
+        return JSONResponse({
+            "ok": True,
+            "doc": {k: v for k, v in doc.items() if k != "internal_token"},
+            "customer_url": esign.customer_sign_url(doc, base),
+            "internal_url": esign.internal_sign_url(doc, base),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/secretary/reminders")
+    async def api_secretary_reminders_list(request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        items = await secretary.list_reminders(user, status="pending")
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/secretary/reminders")
+    async def api_secretary_reminders_create(request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        body = await request.json()
+        try:
+            rem = await secretary.create_reminder(str(body.get("text") or ""), user, user.get("line_user_id"), settings=request.app.state.settings)
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        return JSONResponse({"ok": True, "reminder": rem}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/secretary/reminders/{rem_id}")
+    async def api_secretary_reminders_delete(rem_id: str, request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        try:
+            await secretary.cancel_reminder(rem_id, user)
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/secretary/notes")
+    async def api_secretary_notes_list(request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        items = await secretary.list_notes(user)
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/secretary/notes")
+    async def api_secretary_notes_create(request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        body = await request.json()
+        try:
+            n = await secretary.add_note(user, str(body.get("text") or ""), user.get("line_user_id"))
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        return JSONResponse({"ok": True, "note": n}, headers={"Cache-Control": "no-store"})
+
+    @app.delete("/api/secretary/notes/{note_id}")
+    async def api_secretary_notes_delete(note_id: str, request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        try:
+            await secretary.delete_note(user, note_id)
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        return JSONResponse({"ok": True}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/secretary/groups")
+    async def api_secretary_groups_list(request: Request) -> JSONResponse:
+        await _require_sec_web_user(request)
+        items = await secretary.list_groups()
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/secretary/groups/{group_id}/toggle")
+    async def api_secretary_groups_toggle(group_id: str, request: Request) -> JSONResponse:
+        user = await _require_sec_web_user(request)
+        body = await request.json()
+        try:
+            cfg = await secretary.set_group_enabled(group_id, bool(body.get("enabled")), user, group_name=body.get("group_name"))
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message)
+        return JSONResponse({"ok": True, "group": cfg}, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/liff/config")
     async def liff_public_config(request: Request) -> JSONResponse:
@@ -4741,6 +4991,39 @@ async def handle_image(event: dict[str, Any], line_user_id: str | None, s: Setti
         return await handle_quote_logo_image(message, user, line_user_id, s, line)
     if line_user_id:
         try:
+            _es_pend = await esign.get_pending_upload(int(user["id"]), line_user_id)
+        except Exception:
+            _es_pend = None
+        if _es_pend:
+            if line is None:
+                return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่")]
+            try:
+                data, _ct = await line.get_message_content(str(message.get("id") or ""), max_bytes=esign.MAX_CONTRACT_BYTES)
+            except Exception:
+                return [flex.text_message("⚠️ ดาวน์โหลดรูปเอกสารจาก LINE ไม่สำเร็จ กรุณาส่งใหม่")]
+            return await secretary.handle_line_contract_upload(data, "contract.jpg", user, line_user_id, s, base_url=_web_base(s) or "")
+        try:
+            _rc_pend = await secretary.get_pending_receipt(int(user["id"]), line_user_id)
+        except Exception:
+            _rc_pend = None
+        if _rc_pend:
+            if line is None:
+                return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่")]
+            try:
+                data, _ct = await line.get_message_content(str(message.get("id") or ""), max_bytes=s.max_upload_bytes)
+                rec = await secretary.process_receipt_image(data, user, line_user_id, s)
+                return [flex.text_message(
+                    f"🧾 เก็บบิลเรียบร้อยแล้ว! ({rec['receipt_id']})\n"
+                    f"🏪 ร้าน: {rec['vendor']}\n"
+                    f"📂 หมวดหมู่: {rec['category']}\n"
+                    f"💰 ยอดเงิน: ฿{rec['amount']:,.2f}\n"
+                    f"📅 เดือน: {rec['month']}\n"
+                    f"ดูสรุปรวมพิมพ์: ดูบิล"
+                )]
+            except Exception as exc:
+                return [flex.text_message("⚠️ เก็บบิลไม่สำเร็จ: " + str(exc))]
+    if line_user_id:
+        try:
             logi_pending = await db.get_pending_logistics_photo(line_user_id, user["id"])
         except Exception:
             log.exception("pending logistics photo lookup failed")
@@ -5054,6 +5337,23 @@ async def handle_stock_prompt_reply(text: str, pending: dict[str, Any], user: di
     return msgs
 
 
+async def handle_file(event: dict[str, Any], line_user_id: str | None, s: Settings, line: Any) -> list[dict[str, Any]]:
+    message = event.get("message") or {}
+    user = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+    if user is None:
+        return [flex.login_prompt_card(s.liff_url)]
+    if line_user_id and await esign.get_pending_upload(int(user["id"]), line_user_id):
+        if line is None:
+            return [flex.text_message("ขออภัย ระบบขัดข้องชั่วคราว กรุณาลองใหม่")]
+        fname = str(message.get("fileName") or "contract.pdf")
+        try:
+            data, _ct = await line.get_message_content(str(message.get("id") or ""), max_bytes=esign.MAX_CONTRACT_BYTES)
+        except Exception:
+            return [flex.text_message("⚠️ ดาวน์โหลดไฟล์จาก LINE ไม่สำเร็จ กรุณาส่งใหม่อีกครั้ง")]
+        return await secretary.handle_line_contract_upload(data, fname, user, line_user_id, s, base_url=_web_base(s) or "")
+    return [flex.text_message("📄 หากต้องการส่งไฟล์สัญญาเพื่อเซ็นชื่อ 2 ฝ่าย ให้พิมพ์ 'เซ็นเอกสาร' ก่อนแล้วค่อยส่งไฟล์ PDF ครับ")]
+
+
 # ------------------------------------------------------------------ bot logic
 async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
     etype = event.get("type")
@@ -5064,10 +5364,22 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
         return [flex.login_prompt_card(s.liff_url, "ยินดีต้อนรับ! กรุณาเข้าสู่ระบบเพื่อเริ่มเช็กสต็อกสินค้า")]
 
     if etype == "message" and (event.get("message") or {}).get("type") == "text":
+        if source.get("type") == "group" and source.get("groupId"):
+            _gtxt = str((event.get("message") or {}).get("text") or "").strip()
+            if _gtxt and not _gtxt.startswith(("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "สรุปกลุ่ม", "หาลิงก์")):
+                try:
+                    _gu = await db.get_user_by_line_id(line_user_id) if line_user_id else None
+                    _sname = (_gu.get("full_name") or _gu.get("username")) if _gu else (str(line_user_id or "สมาชิก")[:10])
+                    await secretary.record_group_message(str(source["groupId"]), line_user_id, str(_sname), _gtxt)
+                except Exception:
+                    log.debug("group message log skipped", exc_info=True)
         return await handle_text(event, line_user_id, s)
 
     if etype == "message" and (event.get("message") or {}).get("type") == "image":
         return await handle_image(event, line_user_id, s, line)
+
+    if etype == "message" and (event.get("message") or {}).get("type") == "file":
+        return await handle_file(event, line_user_id, s, line)
 
     if etype == "message" and (event.get("message") or {}).get("type") == "location":
         return await handle_location(event, line_user_id, s)
@@ -5174,6 +5486,13 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     _perm_reply = await _uo37_permission_command(text, user, line_user_id, s)
     if _perm_reply is not None:
         return _perm_reply
+    _sec_source = event.get("source") or {}
+    _sec_gid = str(_sec_source.get("groupId") or "") or None
+    _sec_reply = await secretary.try_handle_line_text(
+        text, user, line_user_id, s, base_url=_web_base(s) or "", group_id=_sec_gid
+    )
+    if _sec_reply is not None:
+        return _sec_reply
     _gate = _uo37_command_feature(text, cmd)
     if _gate and permissions.explain(user, _gate)["source"] in ("role", "user") \
             and not permissions.can(user, _gate):
@@ -6332,6 +6651,17 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
         })
     if doc_items:
         sections.append({"title": "🧾 เอกสารและค่าใช้จ่าย", "items": doc_items})
+
+    if can_feat("ai.secretary"):
+        sections.append({
+            "title": "🤵 เลขาส่วนตัว AI",
+            "items": [{
+                "label": "🤵 เลขาส่วนตัว AI",
+                "desc": "สั่งทำใบเสนอราคา, เซ็นเอกสาร 2 ฝ่าย, เก็บบิล, ตั้งเตือน, ความจำ, งานค้าง",
+                "text": "เลขา",
+                "style": "primary",
+            }],
+        })
 
     # 5. Admin-only
     admin_items: list[dict[str, Any]] = []
@@ -15555,6 +15885,12 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("kpi.own", "kpi.view_all")
     if p.startswith("/api/admin/sales-report"):
         return ("sales.daily_report", "kpi.view_all")
+    if p == "/admin/secretary":
+        return ("ai.secretary",)
+    if p.startswith("/api/secretary/esign"):
+        return ("ai.secretary", "quote.use")
+    if p.startswith("/api/secretary"):
+        return ("ai.secretary",)
     if p == "/api/admin/alerts/low-stock":
         return ("stock.low", "products.edit", "products.delete")
     return None
