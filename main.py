@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
+from app import ai_agent, attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -532,6 +532,75 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไข/เพิ่มข้อมูลในสาขาใดเลย กรุณาติดต่อผู้ดูแลระบบ")
         return default_code
 
+    @app.get("/admin/ai", response_class=HTMLResponse)
+    async def admin_ai_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-ai.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers=ADMIN_PAGE_HEADERS)
+
+    async def _ai_admin_payload() -> dict[str, Any]:
+        await permissions.ensure_loaded(force=True)
+        cfg = await ai_agent.get_ai_config(get_settings(), force=True)
+        usage = await ai_agent.get_usage_report(days=14)
+        users = await db.list_users_with_warehouses()
+        eligible = []
+        for u in users:
+            if not u.get("is_active", True):
+                continue
+            if permissions.can(dict(u), "ai.assistant"):
+                eligible.append({
+                    "id": int(u["id"]),
+                    "username": u["username"],
+                    "full_name": u.get("full_name") or u["username"],
+                    "role": u["role"],
+                    "aiEnabled": await ai_agent.is_user_ai_enabled(int(u["id"])),
+                })
+        return {"ok": True, **cfg, "usage": usage, "eligibleUsers": eligible}
+
+    @app.get("/api/admin/ai/settings")
+    async def admin_ai_settings_get(request: Request) -> JSONResponse:
+        await _uo37_admin(request)
+        return JSONResponse(await _ai_admin_payload(), headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/admin/ai/settings")
+    async def admin_ai_settings_put(request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        await ai_agent.save_ai_config(
+            enabled=bool(body.get("enabled", True)),
+            model=str(body.get("model") or "").strip() or None,
+            daily_limit=body.get("daily_limit"),
+            actor_id=int(me["id"]),
+            settings=get_settings(),
+        )
+        return JSONResponse(await _ai_admin_payload(), headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/ai/test")
+    async def admin_ai_test(request: Request) -> JSONResponse:
+        me = await _uo37_admin(request)
+        _check_admin_csrf(request)
+        body = await _uo38_body(request)
+        question = str(body.get("question") or "").strip()
+        if not question:
+            raise _admin_error(400, "กรุณาพิมพ์คำถามที่ต้องการทดสอบ")
+        res = await ai_agent.ask(
+            question,
+            user=me,
+            settings=get_settings(),
+            source="admin_test",
+            check_user_pref=False,
+        )
+        return JSONResponse({
+            "ok": res.ok,
+            "answer": res.answer,
+            "toolsUsed": res.tools_used,
+            "rounds": res.rounds,
+            "totalTokens": res.total_tokens,
+            "latencyMs": res.latency_ms,
+            "model": res.model,
+            "status": res.status,
+        }, headers={"Cache-Control": "no-store"})
+
     @app.get("/admin/branches", response_class=HTMLResponse)
     async def admin_branches_page() -> HTMLResponse:
         html = (STATIC_DIR / "admin-branches.html").read_text(encoding="utf-8")
@@ -934,6 +1003,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
             ("/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดของฝ่ายขายและเถ้าแก่น้อย รายวัน สัปดาห์ เดือน ปี หรือกำหนดเอง", ("sales.daily_report", "kpi.view_all")),
             ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
+            ("/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่า ทดสอบ และดูสถิติผู้ช่วย AI ภาษาธรรมชาติ", ("admin.users", "admin.permissions")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -5110,6 +5180,10 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
         return await branch_switch_messages(user, cmd.query or "")
     if cmd.kind in ("branch_permission_view", "branch_permission_set"):
         return await branch_permission_messages(user, cmd)
+    if cmd.kind == "ai_toggle":
+        return await ai_toggle_messages(user, cmd.query == "on")
+    if cmd.kind == "ai_ask":
+        return await ai_line_messages(cmd.query or "", user, line_user_id, s)
     if cmd.kind in ("category_list", "category_rename", "category_delete"):
         return await category_manage_line_messages(cmd, text, user, line_user_id, s)
 
@@ -5284,6 +5358,11 @@ async def handle_search(query: str, raw: str, user: dict[str, Any], line_user_id
                 product = exact[0]
 
     if product is None and not matches:
+        await permissions.ensure_loaded()
+        if permissions.can(user, "ai.assistant"):
+            ai_cfg = await ai_agent.get_ai_config(s)
+            if ai_cfg["active"] and await ai_agent.is_user_ai_enabled(int(user["id"])):
+                return await ai_line_messages(query, user, line_user_id, s)
         await _log(raw, user, line_user_id, None, "not_found")
         return [flex.text_message(f"ไม่พบสินค้า \"{query}\" 🔍\nลองพิมพ์รหัส SKU, บาร์โค้ด หรือชื่อสินค้าบางส่วน")]
 
@@ -15780,6 +15859,29 @@ async def branch_permission_messages(user: dict[str, Any], cmd: Any) -> list[dic
     if len(all_br) > 40:
         lines.append(f"… และอีก {len(all_br) - 40} สาขา ดูทั้งหมดได้ที่หน้า ผู้ใช้และสิทธิ์")
     return [flex.text_message("\n".join(lines)[:4900])]
+
+
+async def ai_toggle_messages(user: dict[str, Any], turn_on: bool) -> list[dict[str, Any]]:
+    await permissions.ensure_loaded()
+    if not permissions.can(user, "ai.assistant"):
+        return [flex.text_message("⛔ " + permissions.DENIED_MSG)]
+    await ai_agent.set_user_ai_enabled(int(user["id"]), turn_on)
+    if turn_on:
+        return [flex.text_message("✅ เปิดผู้ช่วย AI สำหรับบัญชีคุณแล้ว พิมพ์คำถามภาษาไทยได้เลย หรือพิมพ์ 'ถาม <คำถาม>'")]
+    return [flex.text_message("🔕 ปิดผู้ช่วย AI สำหรับบัญชีคุณแล้ว (คำสั่งปกติยังใช้ได้เหมือนเดิม พิมพ์ 'AI เปิด' เพื่อเปิดใหม่)")]
+
+
+async def ai_line_messages(question: str, user: dict[str, Any], line_user_id: str | None, s: Settings) -> list[dict[str, Any]]:
+    line_client = getattr(getattr(app, "state", None), "line", None)
+    if line_user_id and line_client is not None and hasattr(line_client, "start_loading_animation"):
+        try:
+            await line_client.start_loading_animation(line_user_id, 20)
+        except Exception:
+            pass
+    res = await ai_agent.ask(question, user=user, settings=s, source="line")
+    if not res.ok:
+        return [flex.text_message(res.answer)]
+    return [flex.ai_answer_card(res.answer, tools_used=res.tools_used, suggestions=res.suggestions)]
 
 
 async def branch_switch_messages(user: dict[str, Any], query: str) -> list[dict[str, Any]]:

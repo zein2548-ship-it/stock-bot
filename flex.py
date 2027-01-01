@@ -4612,3 +4612,49 @@ def branch_switch_card(
             "body": {"type": "box", "layout": "vertical", "contents": rows},
         },
     }
+
+
+def ai_answer_card(
+    answer: str,
+    *,
+    tools_used: list[str] | None = None,
+    suggestions: list[tuple[str, str]] | None = None,
+) -> dict[str, Any]:
+    """Compact LINE Flex card (or text fallback) for AI assistant replies (<30KB) with quick replies."""
+    import json
+
+    text = (answer or "").strip()
+    if len(text) > 1800:
+        text = text[:1790] + "…"
+    body: list[dict[str, Any]] = [
+        _txt("🤖 ผู้ช่วย AI (อ่านอย่างเดียว)", size="sm", weight="bold", color="#1E3A8A"),
+        {"type": "separator", "margin": "sm"},
+        _txt(text or "ไม่พบคำตอบ", size="sm", color="#0F172A", margin="sm", wrap=True),
+    ]
+    used = sorted(set(tools_used or []))
+    if used:
+        body.append(_txt("ข้อมูลจาก: " + ", ".join(used[:6]), size="xxs", color=MUTED, margin="md", wrap=True))
+    bubble: dict[str, Any] = {
+        "type": "bubble",
+        "size": "mega",
+        "body": {"type": "box", "layout": "vertical", "contents": body},
+    }
+    alt = ("🤖 " + " ".join(text.splitlines()))[:390]
+    msg = _flex(alt, bubble)
+    if suggestions:
+        msg["quickReply"] = {
+            "items": [
+                {"type": "action", "action": {"type": "message", "label": lb[:20], "text": tx[:300]}}
+                for lb, tx in suggestions[:8]
+            ]
+        }
+    if len(json.dumps(msg, ensure_ascii=False).encode("utf-8")) >= 29000:
+        msg = text_message("🤖 " + text[:1800])
+        if suggestions:
+            msg["quickReply"] = {
+                "items": [
+                    {"type": "action", "action": {"type": "message", "label": lb[:20], "text": tx[:300]}}
+                    for lb, tx in suggestions[:6]
+                ]
+            }
+    return msg

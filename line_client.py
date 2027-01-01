@@ -42,6 +42,22 @@ class LineClient:
             return False
         return True
 
+    async def start_loading_animation(self, chat_id: str, loading_seconds: int = 20) -> bool:
+        """Best-effort LINE 1-on-1 chat loading animation (5-60s). Never raises."""
+        if not chat_id:
+            return False
+        secs = max(5, min(60, int(loading_seconds)))
+        try:
+            resp = await self._client.post(
+                f"{LINE_API}/v2/bot/chat/loading/start",
+                headers={"Authorization": f"Bearer {self._token}", "Content-Type": "application/json"},
+                json={"chatId": chat_id, "loadingSeconds": secs},
+                timeout=3.0,
+            )
+            return resp.status_code in (200, 202)
+        except Exception:
+            return False
+
     async def push_message(self, to: str, messages: list[dict[str, Any]]) -> bool:
         try:
             resp = await self._client.post(

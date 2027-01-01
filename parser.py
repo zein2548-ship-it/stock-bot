@@ -129,6 +129,15 @@ def parse_message(text: str | None) -> Command:
     if m_cadd:
         return Command(kind="category_add", query=m_cadd.group(1).strip())
 
+    # UO-54: AI assistant toggle and explicit ask prefix
+    if low in ("ai เปิด", "เปิด ai", "ai on", "เปิดai", "aiเปิด"):
+        return Command(kind="ai_toggle", query="on")
+    if low in ("ai ปิด", "ปิด ai", "ai off", "ปิดai", "aiปิด"):
+        return Command(kind="ai_toggle", query="off")
+    m_ai = re.match(r"^(?:ถาม|ai|🤖)(?:\s+(.*))?$", cleaned, flags=re.IGNORECASE)
+    if m_ai:
+        return Command(kind="ai_ask", query=(m_ai.group(1) or "").strip())
+
     # UO-53: admin-only branch permissions
     m_bp = re.match(r"^สิทธิ์สาขา(?:\s+(.*))?$", cleaned)
     if m_bp:

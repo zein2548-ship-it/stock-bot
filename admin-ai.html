@@ -1,0 +1,345 @@
+<!doctype html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>🤖 ผู้ช่วย AI — ตั้งค่าและทดสอบ</title>
+  <style>
+    :root { --bg:#f8fafc; --card:#fff; --line:#e2e8f0; --text:#0f172a; --muted:#64748b; --primary:#1e3a8a; --green:#059669; --red:#dc2626; --amber:#d97706; }
+    * { box-sizing:border-box; }
+    [hidden] { display:none !important; }
+    body { margin:0; font-family:-apple-system,BlinkMacSystemFont,"Segoe UI","Noto Sans Thai",sans-serif; background:var(--bg); color:var(--text); }
+    .topbar { background:var(--primary); color:#fff; padding:12px 16px; display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; }
+    .topbar h1 { margin:0; font-size:18px; }
+    .adminnav { background:#fff; border-bottom:1px solid var(--line); overflow-x:auto; }
+    .adminnav-inner { max-width:1180px; margin:0 auto; padding:6px 10px; display:flex; gap:6px; white-space:nowrap; }
+    .page { max-width:1180px; margin:0 auto; padding:14px; }
+    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:14px; margin-bottom:14px; }
+    .card h2 { margin:0 0 8px; font-size:16px; }
+    .hint { color:var(--muted); font-size:13px; margin:0 0 8px; line-height:1.5; }
+    .banner { padding:10px 12px; border-radius:10px; margin-bottom:12px; font-size:14px; background:#fef2f2; color:#991b1b; border:1px solid #fecaca; }
+    .banner.ok { background:#ecfdf5; color:#065f46; border-color:#a7f3d0; }
+    .banner.warn { background:#fffbeb; color:#92400e; border-color:#fde68a; }
+    .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:10px; margin-bottom:12px; }
+    .kpi { border:1px solid var(--line); border-radius:10px; padding:10px 12px; background:#f8fafc; }
+    .kpi .lbl { font-size:12px; color:var(--muted); }
+    .kpi .val { font-size:20px; font-weight:700; margin-top:2px; }
+    .row { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+    .fld { display:flex; flex-direction:column; gap:4px; font-size:13px; font-weight:600; flex:1 1 200px; }
+    input, select, textarea { padding:9px 10px; border:1px solid #cbd5e1; border-radius:8px; font:inherit; font-size:14px; background:#fff; }
+    textarea { min-height:76px; resize:vertical; width:100%; }
+    .btn { border:1px solid #cbd5e1; background:#fff; color:var(--text); border-radius:8px; padding:9px 14px; font:inherit; font-size:14px; font-weight:600; cursor:pointer; text-decoration:none; display:inline-flex; align-items:center; gap:6px; }
+    .btn.primary { background:var(--primary); border-color:var(--primary); color:#fff; }
+    .btn.green { background:var(--green); border-color:var(--green); color:#fff; }
+    .btn:disabled { opacity:.55; cursor:not-allowed; }
+    .toggle-row { display:flex; align-items:center; gap:8px; font-weight:600; font-size:14px; padding:8px 0; }
+    .toggle-row input { width:18px; height:18px; accent-color:var(--green); }
+    .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; background:#e2e8f0; color:#334155; }
+    .badge.on { background:#dcfce7; color:#166534; }
+    .badge.off { background:#fee2e2; color:#991b1b; }
+    .answer-box { background:#f8fafc; border:1px solid var(--line); border-radius:10px; padding:12px; margin-top:10px; white-space:pre-wrap; line-height:1.6; font-size:14px; }
+    .meta { font-size:12px; color:var(--muted); margin-top:6px; display:flex; gap:10px; flex-wrap:wrap; }
+    table { width:100%; border-collapse:collapse; font-size:13px; }
+    th, td { padding:8px 10px; border-bottom:1px solid var(--line); text-align:left; vertical-align:top; }
+    th { background:#f1f5f9; font-weight:700; white-space:nowrap; }
+    .num { text-align:right; font-variant-numeric:tabular-nums; }
+    .login-box { max-width:380px; margin:60px auto; background:#fff; border:1px solid var(--line); border-radius:14px; padding:20px; }
+    .login-box label { display:block; font-size:13px; font-weight:600; margin:10px 0 4px; }
+    .login-box input { width:100%; }
+    .chips { display:flex; gap:6px; flex-wrap:wrap; margin:8px 0; }
+    .chip { border:1px solid #cbd5e1; background:#f8fafc; border-radius:999px; padding:5px 10px; font-size:12px; cursor:pointer; }
+  </style>
+</head>
+<body>
+  <section id="loginView" class="login-box" hidden>
+    <h2 style="margin-top:0">🤖 เข้าสู่ระบบตั้งค่าผู้ช่วย AI</h2>
+    <div id="loginErr" class="banner" hidden></div>
+    <form id="loginForm">
+      <label for="lUser">ชื่อผู้ใช้</label>
+      <input id="lUser" required autocomplete="username" />
+      <label for="lPass">รหัสผ่าน</label>
+      <input id="lPass" type="password" required autocomplete="current-password" />
+      <button type="submit" class="btn primary" style="width:100%;margin-top:14px;justify-content:center">เข้าสู่ระบบ</button>
+    </form>
+  </section>
+
+  <section id="dashView" hidden>
+    <header class="topbar">
+      <h1>🤖 ผู้ช่วย AI (ถาม-ตอบภาษาธรรมชาติ · อ่านอย่างเดียว)</h1>
+      <span id="whoAmI" style="font-size:13px;opacity:.92"></span>
+    </header>
+    <nav class="adminnav"><div class="adminnav-inner" id="adminNav"></div></nav>
+
+    <main class="page">
+      <div id="msgBanner" class="banner" hidden></div>
+      <div id="keyBanner" class="banner warn" hidden></div>
+
+      <div class="grid">
+        <div class="kpi"><div class="lbl">สถานะ GEMINI_API_KEY</div><div class="val" id="stKey">-</div></div>
+        <div class="kpi"><div class="lbl">สถานะระบบผู้ช่วย AI</div><div class="val" id="stActive">-</div></div>
+        <div class="kpi"><div class="lbl">โมเดลที่ใช้งาน</div><div class="val" id="stModel" style="font-size:16px">-</div></div>
+        <div class="kpi"><div class="lbl">จำนวนคำถามวันนี้</div><div class="val" id="stToday">0</div></div>
+      </div>
+
+      <div class="card">
+        <h2>⚙️ ตั้งค่าผู้ช่วย AI</h2>
+        <p class="hint">ผู้ช่วย AI ทำงานแบบอ่านอย่างเดียว (read-only) โดยตรวจสอบสิทธิ์เมนู คลัง สาขา และสิทธิ์ดูต้นทุนของผู้ถามทุกครั้ง · ผู้ใช้เปิด/ปิดเองใน LINE ได้ด้วยคำสั่ง <b>AI เปิด</b> / <b>AI ปิด</b></p>
+        <form id="aiCfgForm">
+          <label class="toggle-row">
+            <input id="fEnabled" type="checkbox" />
+            <span>เปิดใช้งานผู้ช่วย AI (Global On/Off)</span>
+          </label>
+          <div class="row">
+            <label class="fld">
+              โมเดล Gemini (GEMINI_MODEL)
+              <input id="fModel" list="modelPresets" maxlength="80" placeholder="gemini-3.5-flash-lite" />
+              <datalist id="modelPresets"></datalist>
+            </label>
+            <label class="fld">
+              โควตาสูงสุดต่อผู้ใช้ / วัน (คำถาม)
+              <input id="fLimit" type="number" min="1" max="1000" value="50" />
+            </label>
+            <button type="submit" class="btn green" id="btnSaveCfg">💾 บันทึกการตั้งค่า</button>
+          </div>
+        </form>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:6px">
+          <h2 style="margin:0">🔐 ผู้ที่มีสิทธิ์ใช้งานผู้ช่วย AI (ai.assistant)</h2>
+          <a class="btn primary" href="/admin/users?tab=permissions">ไปกำหนดสิทธิ์ผู้ใช้งาน</a>
+        </div>
+        <p class="hint">ค่าเริ่มต้นเปิดให้เฉพาะผู้ดูแลระบบ (admin) สามารถทยอยเปิดให้กลุ่มหรือพนักงานขายรายคนได้ที่หน้า ผู้ใช้และสิทธิ์ใช้งาน</p>
+        <div id="eligibleList" class="chips"></div>
+      </div>
+
+      <div class="card">
+        <h2>💬 ทดสอบถามผู้ช่วย AI (ในสิทธิ์บัญชีของคุณ)</h2>
+        <div class="chips" id="sampleChips">
+          <button type="button" class="chip" data-q="สินค้าใกล้หมดมีอะไร">สินค้าใกล้หมดมีอะไร</button>
+          <button type="button" class="chip" data-q="ยอดขายเดือนนี้หมวดไหนดีสุด">ยอดขายเดือนนี้หมวดไหนดีสุด</button>
+          <button type="button" class="chip" data-q="ลูกหนี้ค้างเกิน 30 วันมีใครบ้าง">ลูกหนี้ค้างเกิน 30 วันมีใครบ้าง</button>
+          <button type="button" class="chip" data-q="โปรโมชั่นตอนนี้มีอะไรบ้าง">โปรโมชั่นตอนนี้มีอะไรบ้าง</button>
+        </div>
+        <form id="testForm">
+          <textarea id="testQuestion" placeholder="พิมพ์คำถามภาษาไทย เช่น กระเบื้อง 60x60 ลายหินอ่อน เหลือที่ไหนบ้าง พอส่ง 80 กล่องไหม"></textarea>
+          <div style="margin-top:8px;display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <button type="submit" class="btn primary" id="btnAsk">🚀 ทดสอบถาม AI</button>
+            <span id="askStatus" class="hint" style="margin:0"></span>
+          </div>
+        </form>
+        <div id="testResult" hidden>
+          <div id="testAnswer" class="answer-box"></div>
+          <div id="testMeta" class="meta"></div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>📊 สถิติการใช้งาน (คำถามต่อผู้ใช้ / วัน)</h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>วันที่</th><th>ผู้ใช้</th><th class="num">จำนวนคำถาม</th><th class="num">โทเคนรวม</th><th class="num">เวลาเฉลี่ย (ms)</th></tr></thead>
+            <tbody id="usageRows"></tbody>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>🧾 ประวัติการถาม-ตอบล่าสุด</h2>
+        <div style="overflow-x:auto">
+          <table>
+            <thead><tr><th>เวลา</th><th>ผู้ใช้</th><th>คำถาม</th><th>เครื่องมือที่เรียก</th><th class="num">โทเคน</th><th class="num">ms</th><th>สถานะ</th></tr></thead>
+            <tbody id="logRows"></tbody>
+          </table>
+        </div>
+      </div>
+    </main>
+  </section>
+
+  <script src="/static/admin-nav.js"></script>
+  <script>
+  (function () {
+    function $(id) { return document.getElementById(id); }
+    function el(tag, cls, txt) { var n = document.createElement(tag); if (cls) n.className = cls; if (txt !== undefined && txt !== null) n.textContent = String(txt); return n; }
+    function showMsg(txt, kind) {
+      var b = $("msgBanner");
+      if (!txt) { b.hidden = true; return; }
+      b.hidden = false;
+      b.className = "banner" + (kind ? " " + kind : "");
+      b.textContent = txt;
+    }
+
+    async function api(url, opts) {
+      opts = opts || {};
+      var headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, opts.headers || {});
+      var r = await fetch(url, Object.assign({ credentials: "same-origin", cache: "no-store" }, opts, { headers: headers }));
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) { var e = new Error(d.detail || "เกิดข้อผิดพลาด (" + r.status + ")"); e.status = r.status; throw e; }
+      return d;
+    }
+
+    function render(d) {
+      $("stKey").textContent = d.configured ? "✅ ตั้งค่าแล้ว" : "⚠️ ยังไม่ได้ตั้งค่า";
+      $("stActive").textContent = d.active ? "🟢 เปิดใช้งาน" : (d.configured ? "🔴 ปิดอยู่" : "⚪ รอ API Key");
+      $("stModel").textContent = d.model || "-";
+      $("stToday").textContent = String((d.usage && d.usage.todayTotal) || 0);
+
+      var kb = $("keyBanner");
+      if (!d.configured) {
+        kb.hidden = false;
+        kb.textContent = "⚠️ ยังไม่พบ Environment Variable ชื่อ GEMINI_API_KEY ระบบผู้ช่วย AI จะปิดอยู่จนกว่าจะเพิ่ม GEMINI_API_KEY บน Render และรีสตาร์ตบริการ";
+      } else {
+        kb.hidden = true;
+      }
+
+      $("fEnabled").checked = !!d.enabled;
+      $("fModel").value = d.model || "";
+      $("fLimit").value = String(d.dailyLimit || 50);
+
+      var dl = $("modelPresets"); dl.textContent = "";
+      (d.availableModels || []).forEach(function (m) { var o = document.createElement("option"); o.value = m; dl.appendChild(o); });
+
+      var elBox = $("eligibleList"); elBox.textContent = "";
+      var elig = d.eligibleUsers || [];
+      if (!elig.length) {
+        elBox.appendChild(el("span", "hint", "ยังไม่มีผู้ใช้ที่เปิดสิทธิ์ ai.assistant"));
+      } else {
+        elig.forEach(function (u) {
+          var s = el("span", "badge " + (u.aiEnabled ? "on" : "off"), (u.full_name || u.username) + " (" + u.username + ")" + (u.aiEnabled ? "" : " · ปิดเอง"));
+          elBox.appendChild(s);
+        });
+      }
+
+      var ub = $("usageRows"); ub.textContent = "";
+      var urows = (d.usage && d.usage.usageByUserDay) || [];
+      if (!urows.length) {
+        var r0 = el("tr"), td0 = el("td", "hint", "ยังไม่มีประวัติการใช้งานผู้ช่วย AI"); td0.colSpan = 5; r0.appendChild(td0); ub.appendChild(r0);
+      } else {
+        urows.forEach(function (x) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", x.date));
+          tr.appendChild(el("td", "", (x.full_name || x.username) + " (" + x.username + ")"));
+          tr.appendChild(el("td", "num", String(x.questions)));
+          tr.appendChild(el("td", "num", Number(x.total_tokens || 0).toLocaleString("th-TH")));
+          tr.appendChild(el("td", "num", Number(x.avg_latency_ms || 0).toLocaleString("th-TH")));
+          ub.appendChild(tr);
+        });
+      }
+
+      var lb = $("logRows"); lb.textContent = "";
+      var lrows = (d.usage && d.usage.recentLogs) || [];
+      if (!lrows.length) {
+        var r1 = el("tr"), td1 = el("td", "hint", "ยังไม่มีรายการถาม-ตอบ"); td1.colSpan = 7; r1.appendChild(td1); lb.appendChild(r1);
+      } else {
+        lrows.forEach(function (x) {
+          var tr = el("tr");
+          tr.appendChild(el("td", "", x.at));
+          tr.appendChild(el("td", "", x.username));
+          tr.appendChild(el("td", "", x.question));
+          tr.appendChild(el("td", "", (x.tools_used || []).join(", ") || "-"));
+          tr.appendChild(el("td", "num", Number(x.total_tokens || 0).toLocaleString("th-TH")));
+          tr.appendChild(el("td", "num", String(x.latency_ms || 0)));
+          tr.appendChild(el("td", "", x.status));
+          lb.appendChild(tr);
+        });
+      }
+    }
+
+    async function load() {
+      var d = await api("/api/admin/ai/settings");
+      render(d);
+    }
+
+    $("aiCfgForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      showMsg("");
+      $("btnSaveCfg").disabled = true;
+      try {
+        var d = await api("/api/admin/ai/settings", {
+          method: "PUT",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled: $("fEnabled").checked,
+            model: $("fModel").value.trim(),
+            daily_limit: Number($("fLimit").value || 50),
+          }),
+        });
+        render(d);
+        showMsg("✅ บันทึกการตั้งค่าผู้ช่วย AI เรียบร้อยแล้ว", "ok");
+      } catch (err) {
+        showMsg(err.message);
+      } finally {
+        $("btnSaveCfg").disabled = false;
+      }
+    });
+
+    $("sampleChips").addEventListener("click", function (e) {
+      var btn = e.target.closest("[data-q]");
+      if (btn) $("testQuestion").value = btn.getAttribute("data-q");
+    });
+
+    $("testForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      var q = $("testQuestion").value.trim();
+      if (!q) return;
+      $("btnAsk").disabled = true;
+      $("askStatus").textContent = "กำลังถามผู้ช่วย AI...";
+      try {
+        var d = await api("/api/admin/ai/test", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ question: q }),
+        });
+        $("testResult").hidden = false;
+        $("testAnswer").textContent = d.answer || "";
+        var meta = $("testMeta"); meta.textContent = "";
+        meta.appendChild(el("span", "", "เครื่องมือ: " + ((d.toolsUsed || []).join(", ") || "ไม่มี")));
+        meta.appendChild(el("span", "", "รอบ: " + String(d.rounds || 0)));
+        meta.appendChild(el("span", "", "เวลา: " + String(d.latencyMs || 0) + " ms"));
+        meta.appendChild(el("span", "", "โทเคน: " + String(d.totalTokens || 0)));
+        meta.appendChild(el("span", "", "สถานะ: " + (d.status || "")));
+        $("askStatus").textContent = "";
+        await load();
+      } catch (err) {
+        $("askStatus").textContent = "";
+        showMsg(err.message);
+      } finally {
+        $("btnAsk").disabled = false;
+      }
+    });
+
+    $("loginForm").addEventListener("submit", async function (e) {
+      e.preventDefault();
+      $("loginErr").hidden = true;
+      try {
+        await api("/api/admin/login", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ username: $("lUser").value.trim(), password: $("lPass").value }),
+        });
+        await init();
+      } catch (err) {
+        $("loginErr").textContent = err.message;
+        $("loginErr").hidden = false;
+      }
+    });
+
+    async function init() {
+      try {
+        var me = await api("/api/me/permissions");
+        if (!me.user || me.user.role !== "admin") throw new Error("admin only");
+        $("loginView").hidden = true;
+        $("dashView").hidden = false;
+        $("whoAmI").textContent = (me.user.full_name || me.user.fullName || me.user.username) + " (" + me.user.role + ")";
+        if (window.refreshAdminNav) window.refreshAdminNav();
+        await load();
+      } catch (_) {
+        $("loginView").hidden = false;
+        $("dashView").hidden = true;
+      }
+    }
+    init();
+  })();
+  </script>
+</body>
+</html>

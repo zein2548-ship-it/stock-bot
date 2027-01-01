@@ -51,6 +51,7 @@ class Settings(BaseSettings):
     # Optional (UO-20): AI Vision / OCR for receipt & document scanning. App starts fine if unset.
     gemini_api_key: str = Field(default="", alias="GEMINI_API_KEY")
     gemini_model: str = Field(default="gemini-3.5-flash-lite", alias="GEMINI_MODEL")
+    ai_daily_limit: int = Field(default=50, alias="AI_DAILY_LIMIT")
     openai_api_key: str = Field(default="", alias="OPENAI_API_KEY")
     openai_model: str = Field(default="gpt-4o-mini", alias="OPENAI_MODEL")
     ocr_provider: str = Field(default="auto", alias="OCR_PROVIDER")
