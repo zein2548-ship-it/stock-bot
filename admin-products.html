@@ -197,6 +197,58 @@
     body.category-report-only #catManageBtn,
     body.category-report-only #imageMaintenance { display: none !important; }
     @media print { #categoryReportOnlyNotice { display: none !important; } }
+
+    /* UO-56: stock by branch and warehouse */
+    .stock-filters { display:flex; flex-wrap:wrap; gap:8px; align-items:center; margin-bottom:10px; }
+    .stock-filters label { display:flex; align-items:center; gap:6px; margin:0; font-size:14px; }
+    .stock-filters select { width:auto; min-width:160px; max-width:100%; padding:8px 10px; font-size:14px; }
+    .stock-note { margin:0 0 10px; font-size:12px; color:var(--muted); }
+    .stock-exports { display:flex; gap:6px; flex-wrap:wrap; margin-left:auto; }
+    .stock-exports a { text-decoration:none; color:var(--dark); }
+    #prodTable th.wh-group { text-align:center; background:#ecfdf3; color:#166534; border-left:1px solid #bbf7d0; border-right:1px solid #bbf7d0; }
+    #prodTable th.wh-group.alt { background:#eff6ff; color:#1d4ed8; border-color:#bfdbfe; }
+    #prodTable .wh-col { text-align:center; white-space:nowrap; font-variant-numeric:tabular-nums; }
+    #prodTable th.wh-col { font-size:12px; vertical-align:bottom; }
+    #prodTable .wh-total { background:#f8fafc; font-weight:700; text-align:right; white-space:nowrap; }
+    #prodTable.stock-wide { font-size:13px; }
+    #prodTable.stock-wide th, #prodTable.stock-wide td { padding:8px 6px; }
+    @media (min-width: 1201px) {
+      body.stock-expanded main.page, body.stock-expanded .topbar-inner, body.stock-expanded .adminnav-inner { max-width: 1600px; }
+    }
+    #prodTable.stock-wide td.sku { word-break: normal; overflow-wrap: anywhere; min-width: 68px; }
+    #prodTable .wh-col .stock-reserved { display:block; }
+    .stock-reserved { white-space:nowrap; }
+    #prodTable #prodRows td.sku { word-break: normal; overflow-wrap: break-word; min-width: 76px; }
+    #prodTable.stock-wide .thumb { width:42px; height:42px; }
+    #prodTable.stock-wide .actions { max-width:190px; min-width:130px; gap:4px; }
+    #prodTable.stock-wide .actions .btn { padding:5px 7px; font-size:12px; }
+    .stock-sub { display:block; color:var(--muted); font-size:11px; font-weight:400; white-space:normal; }
+    .stock-reserved { color:#b45309; font-size:11px; font-weight:500; }
+    .stock-zero { color:#9ca3af; }
+    .stock-compact { text-align:left; min-width:210px; }
+    .stock-compact-total { font-weight:700; white-space:nowrap; }
+    .stock-branch { margin-top:5px; display:flex; flex-wrap:wrap; gap:4px; align-items:center; }
+    .stock-branch-name { font-size:11px; color:var(--muted); font-weight:700; margin-right:2px; }
+    .stock-chip { display:inline-block; padding:2px 6px; border-radius:6px; background:#f1f5f9; border:1px solid var(--border); font-size:11px; line-height:1.5; max-width:100%; overflow-wrap:anywhere; }
+    .stock-card { margin:6px 0; }
+    .stock-more { margin-top:4px; font-size:12px; }
+    .stock-more summary { cursor:pointer; color:var(--blue); }
+    #productDialog.with-stock { max-width:720px; }
+    .detail-stock { margin:14px 0; }
+    .detail-stock h3 { margin:0 0 6px; font-size:16px; }
+    .detail-stock-wrap { overflow-x:auto; border:1px solid var(--border); border-radius:10px; }
+    .detail-stock table { font-size:13px; }
+    .detail-stock th, .detail-stock td { padding:7px 8px; }
+    .detail-stock tr.branch-row td { background:#ecfdf3; color:#166534; font-weight:700; }
+    .detail-stock tfoot td { background:#f8fafc; font-weight:700; }
+    @media (max-width:820px) {
+      #prodCards .pcard { flex-wrap:wrap; }
+      .stock-filters label { flex:1 1 100%; }
+      .stock-filters label span { flex:0 0 48px; }
+      .stock-filters select { flex:1 1 auto; min-width:0; }
+      .stock-exports { margin-left:0; }
+      .detail-stock th, .detail-stock td { padding:6px 4px; font-size:12px; }
+    }
   </style>
 </head>
 <body>
@@ -273,9 +325,13 @@
         · ระหว่างนี้ใช้วิธี <b>วางลิงก์รูป https://</b> ในหน้าจัดการรูปได้ทันที
       </div>
       <div class="pills">
-        <span class="pill">สินค้าทั้งหมด<b id="countAll">0</b></span>
+        <span class="pill"><span id="countAllLabel">สินค้าทั้งหมด</span><b id="countAll">0</b></span>
         <button id="missingPill" type="button" class="pill warn toggle" aria-pressed="false">📷 ยังไม่มีรูป<b id="countMissing">0</b></button>
         <span class="pill off">ปิดใช้งาน<b id="countOff">0</b></span>
+        <span id="stockSummaryPills" hidden style="display:contents">
+          <span class="pill">มีสต็อก<b id="stockInStock">0</b></span>
+          <span class="pill warn">สินค้าใกล้หมด<b id="stockLowCount">0</b></span>
+        </span>
       </div>
       <div class="toolbar">
         <input id="searchBox" type="search" placeholder="ค้นหา SKU / ชื่อ / บาร์โค้ด / แบรนด์" aria-label="ค้นหาสินค้า" />
@@ -285,9 +341,20 @@
         <button id="catManageBtn" data-perm="products.categories" type="button" class="btn" hidden>🗂️ จัดการหมวดหมู่</button>
       </div>
 
+      <div class="stock-filters" id="stockFilters">
+        <label for="branchFilter"><span>สาขา</span><select id="branchFilter" aria-label="กรองตามสาขา"><option value="">ทุกสาขา</option></select></label>
+        <label for="warehouseFilter"><span>คลัง</span><select id="warehouseFilter" aria-label="กรองตามคลัง"><option value="">ทุกคลัง</option></select></label>
+        <button id="clearStockFilters" type="button" class="btn small" hidden>ล้างตัวกรอง</button>
+        <div class="stock-exports">
+          <a id="exportStockCsv" data-perm="reports.category" class="btn small" hidden>⬇️ CSV</a>
+          <a id="exportStockXlsx" data-perm="reports.category" class="btn small" hidden>⬇️ Excel</a>
+          <a id="exportInventoryXlsx" data-perm="stock.web" class="btn small" hidden>⬇️ ส่งออกสต็อก</a>
+        </div>
+      </div>
+      <p id="stockNote" class="stock-note"></p>
       <div class="table-wrap">
-        <table>
-          <thead>
+        <table id="prodTable">
+          <thead id="prodHead">
             <tr>
               <th>รูป</th><th>SKU</th><th>สินค้า</th><th>หมวดหมู่</th><th class="num">ราคาขาย</th>
               <th class="num">สต็อกรวม</th><th>สถานะ</th><th>จัดการ</th>
@@ -414,6 +481,11 @@
       <label for="pKeywords">คำค้นหาเพิ่มเติม (คีย์เวิร์ด)</label>
       <textarea id="pKeywords" maxlength="2000" placeholder="เช่น น้ำเปล่า water bottle (ช่วยให้ค้นหาใน LINE เจอง่ายขึ้น)"></textarea>
       <label class="switch"><input id="pActive" type="checkbox" checked /> เปิดใช้งาน</label>
+
+      <section id="productStockDetail" class="detail-stock" hidden aria-labelledby="productStockTitle">
+        <h3 id="productStockTitle">สต็อกแยกตามสาขาและคลัง</h3>
+        <div id="productStockContent"></div>
+      </section>
 
       <div id="productFormError" class="banner form-error" role="alert" hidden></div>
       <div class="modal-actions">
@@ -649,16 +721,23 @@
 
       async function loadProducts() {
         if (state.categoryReportOnly) return;
+        state.productLoadSeq = (state.productLoadSeq || 0) + 1;
+        var seq = state.productLoadSeq;
+        var filters = stockFilterParams();
         var data = await api("/api/admin/catalog" + qs({
           search: $("searchBox").value, category_id: $("catFilter").value,
-          missing_image: state.missingOnly ? "true" : "", limit: 1000
+          missing_image: state.missingOnly ? "true" : "", limit: 1000,
+          branch: filters.branch, warehouse: filters.warehouse
         }));
+        if (seq !== state.productLoadSeq) return;
         state.products = data.products || [];
+        state.stockScope = data.stockScope || null;
         state.canViewCost = data.canViewCost === true;
         state.counts = data.counts || {};
         state.storageEnabled = !!data.storageUploadEnabled;
         state.maxUploadMb = data.maxUploadMb || 5;
         $("storageNotice").hidden = state.storageEnabled;
+        syncStockFilters();
         render();
       }
 
@@ -882,6 +961,262 @@
         return box;
       }
 
+
+      // ---------------------------------------------------------- UO-56 stock breakdown
+      function stockFilterParams() {
+        return { branch: $("branchFilter").value || "", warehouse: $("warehouseFilter").value || "" };
+      }
+
+      function stockGroups(warehouses) {
+        var groups = [], by = {};
+        (warehouses || []).forEach(function (w) {
+          if (!by[w.branch_code]) {
+            by[w.branch_code] = { code: w.branch_code, name: w.branch_name, warehouses: [] };
+            groups.push(by[w.branch_code]);
+          }
+          by[w.branch_code].warehouses.push(w);
+        });
+        return groups;
+      }
+
+      function whStock(p, w) {
+        var found = (p.warehouse_stock || []).filter(function (s) { return Number(s.warehouse_id) === Number(w.id); })[0];
+        return found || { on_hand_qty: 0, reserved_qty: 0, available_qty: 0, incoming_qty: 0 };
+      }
+
+      function stockValue(node, onHand, reserved, available, suffix) {
+        var main = el("span", Number(onHand || 0) === 0 ? "stock-zero" : "", fmtInt(onHand) + (suffix || ""));
+        node.appendChild(main);
+        if (Number(reserved || 0) > 0) {
+          node.appendChild(document.createTextNode(" "));
+          node.appendChild(el("span", "stock-reserved", "(จอง " + fmtInt(reserved) + ")"));
+          node.appendChild(el("span", "stock-sub", "พร้อมขาย " + fmtInt(available)));
+        }
+        if (available !== undefined && available !== null) {
+          node.title = "คงเหลือจริง " + fmtInt(onHand) + " · จอง " + fmtInt(reserved) + " · พร้อมขาย " + fmtInt(available);
+        }
+        return node;
+      }
+
+      function stockColumnsMode() {
+        var sc = state.stockScope;
+        document.body.classList.toggle("stock-expanded", !!(sc && sc.warehouses && sc.warehouses.length && !state.categoryReportOnly));
+        if (!sc || !sc.warehouses || !sc.warehouses.length) return false;
+        var n = sc.warehouses.length;
+        if (n > 8 || window.innerWidth < 1100) return false;
+        var wrap = $("prodTable").parentElement;
+        var width = wrap.clientWidth || (window.innerWidth - 40);
+        return width >= 650 + n * 90;
+      }
+
+      function fillStockSelect(select, emptyLabel, options, value) {
+        clear(select);
+        var first = el("option", "", emptyLabel); first.value = ""; select.appendChild(first);
+        options.forEach(function (o) {
+          var opt = el("option", "", o.label); opt.value = o.value; select.appendChild(opt);
+        });
+        select.value = options.some(function (o) { return o.value === value; }) ? value : "";
+      }
+
+      function syncStockFilters() {
+        var sc = state.stockScope;
+        if (!sc) return;
+        var bf = $("branchFilter"), wf = $("warehouseFilter");
+        var signature = JSON.stringify([sc.branches, sc.availableWarehouses, bf.value]);
+        if (state.stockFilterSignature !== signature) {
+          fillStockSelect(bf, "ทุกสาขา", (sc.branches || []).map(function (b) {
+            return { value: b.code, label: b.name };
+          }), bf.value);
+          fillStockSelect(wf, "ทุกคลัง", (sc.availableWarehouses || []).filter(function (w) {
+            return !bf.value || w.branch_code === bf.value;
+          }).map(function (w) {
+            return { value: w.code.toUpperCase(), label: w.code + " · " + w.name };
+          }), wf.value);
+          state.stockFilterSignature = JSON.stringify([sc.branches, sc.availableWarehouses, bf.value]);
+        }
+        var params = stockFilterParams();
+        var filtered = !!sc.filtered;
+        $("countAllLabel").textContent = filtered ? "สินค้าที่มีข้อมูลในคลังที่เลือก" : "สินค้าทั้งหมด";
+        var sum = sc.summary || {};
+        $("stockInStock").textContent = fmtInt(sum.products_in_stock);
+        $("stockLowCount").textContent = fmtInt(sum.low_stock);
+        $("stockSummaryPills").hidden = false;
+        $("clearStockFilters").hidden = !(params.branch || params.warehouse);
+        $("stockNote").textContent = (filtered ? "แสดงยอดเฉพาะสาขา/คลังที่เลือก · " : "") +
+          "ตัวเลขแสดงคงเหลือจริง (จอง = จำนวนที่ถูกจอง) · คลังที่ไม่ได้ผูกสาขาอยู่ในสำนักงานใหญ่" +
+          (filtered ? " · แสดงสินค้าทุกรายการ รวมรายการที่ไม่มีสต็อกในคลังที่เลือก" : "") +
+          (!(sc.warehouses || []).length ? " · ไม่มีคลังในขอบเขตที่เลือกหรือไม่มีสิทธิ์ดูคลัง" : "");
+        $("exportStockCsv").href = "/api/admin/products/category-report" + qs({
+          format: "csv", branch: params.branch, warehouse: params.warehouse,
+          q: $("searchBox").value,
+          category: state.categories.filter(function (c) { return String(c.id) === String($("catFilter").value); }).map(function (c) { return c.name; })[0] || ""
+        });
+        $("exportStockXlsx").href = $("exportStockCsv").href.replace("format=csv", "format=xlsx");
+        $("exportInventoryXlsx").href = "/api/admin/export/inventory" + qs({
+          format: "xlsx", branch: params.branch, warehouse: params.warehouse
+        });
+      }
+
+      function renderStockHeader(wide) {
+        var head = $("prodHead"), sc = state.stockScope;
+        var key = JSON.stringify([wide, sc ? sc.warehouses : null, !!(sc && sc.filtered)]);
+        if (state.stockHeaderKey === key) return;
+        state.stockHeaderKey = key;
+        clear(head);
+        $("prodTable").classList.toggle("stock-wide", wide);
+        var top = el("tr");
+        function th(text, cls, span) {
+          var h = el("th", cls || "", text);
+          if (wide) h.rowSpan = 2;
+          if (span) { h.rowSpan = 1; h.colSpan = span; }
+          h.scope = span ? "colgroup" : "col";
+          return h;
+        }
+        [["รูป", ""], ["SKU", ""], ["สินค้า", ""], ["หมวดหมู่", ""], ["ราคาขาย", "num"]].forEach(function (x) {
+          top.appendChild(th(x[0], x[1]));
+        });
+        var totalLabel = sc && sc.filtered ? "รวมที่เลือก" : "สต็อกรวม";
+        if (wide) {
+          var second = el("tr");
+          stockGroups(sc.warehouses).forEach(function (g, i) {
+            top.appendChild(th(g.name, "wh-group" + (i % 2 ? " alt" : ""), g.warehouses.length));
+            g.warehouses.forEach(function (w) {
+              var h = el("th", "wh-col", w.code);
+              h.scope = "col"; h.title = g.name + " · " + w.name;
+              h.appendChild(el("span", "stock-sub", w.name));
+              second.appendChild(h);
+            });
+          });
+          top.appendChild(th(totalLabel, "num wh-total"));
+          top.appendChild(th("สถานะ")); top.appendChild(th("จัดการ"));
+          head.appendChild(top); head.appendChild(second);
+        } else {
+          top.appendChild(th(totalLabel));
+          top.appendChild(th("สถานะ")); top.appendChild(th("จัดการ"));
+          head.appendChild(top);
+        }
+      }
+
+      function stockChips(p, warehouses) {
+        var box = el("div");
+        stockGroups(warehouses).forEach(function (g) {
+          var line = el("div", "stock-branch");
+          line.appendChild(el("span", "stock-branch-name", g.name + ":"));
+          g.warehouses.forEach(function (w, i) {
+            var s = whStock(p, w);
+            var text = w.code + " " + fmtInt(s.on_hand_qty);
+            if (Number(s.reserved_qty) > 0) text += " (จอง " + fmtInt(s.reserved_qty) + ")";
+            var chip = el("span", "stock-chip", text);
+            chip.title = w.name + " · คงเหลือจริง " + fmtInt(s.on_hand_qty) +
+              " · จอง " + fmtInt(s.reserved_qty) + " · พร้อมขาย " + fmtInt(s.available_qty);
+            line.appendChild(chip);
+          });
+          box.appendChild(line);
+        });
+        return box;
+      }
+
+      function compactStock(p) {
+        var sc = state.stockScope;
+        var box = el("div", "stock-compact");
+        var total = el("div", "stock-compact-total");
+        total.appendChild(document.createTextNode((sc && sc.filtered ? "รวมที่เลือก " : "รวม ") ));
+        stockValue(total, p.total_on_hand, p.total_reserved, p.total_available, " " + (p.unit || ""));
+        box.appendChild(total);
+        if (sc && p.warehouse_stock) {
+          var whs = sc.warehouses || [];
+          box.appendChild(stockChips(p, whs.slice(0, 6)));
+          if (whs.length > 6) {
+            var more = el("details", "stock-more");
+            more.appendChild(el("summary", "", "ดูอีก " + (whs.length - 6) + " คลัง"));
+            more.appendChild(stockChips(p, whs.slice(6)));
+            box.appendChild(more);
+          }
+        }
+        return box;
+      }
+
+      function renderDetailStock(p, sc) {
+        var box = $("productStockContent");
+        clear(box);
+        var warehouses = sc && sc.warehouses ? sc.warehouses : [];
+        $("productStockTitle").textContent = sc && sc.filtered ?
+          "สต็อกแยกตามสาขาและคลัง (เฉพาะที่เลือก)" : "สต็อกแยกตามสาขาและคลัง";
+        if (!warehouses.length) {
+          box.appendChild(el("div", "hint", "ไม่มีคลังในขอบเขตนี้ที่คุณมีสิทธิ์ดู"));
+          return;
+        }
+        var wrap = el("div", "detail-stock-wrap"), table = el("table");
+        var head = el("thead"), hr = el("tr");
+        ["คลัง", "คงเหลือจริง", "จอง", "พร้อมขาย", "กำลังเข้า"].forEach(function (name, i) {
+          hr.appendChild(el("th", i ? "num" : "", name));
+        });
+        head.appendChild(hr); table.appendChild(head);
+        var body = el("tbody");
+        stockGroups(warehouses).forEach(function (g) {
+          var gr = el("tr", "branch-row"), gc = el("td", "", g.name);
+          gc.colSpan = 5; gr.appendChild(gc); body.appendChild(gr);
+          g.warehouses.forEach(function (w) {
+            var s = whStock(p, w), tr = el("tr");
+            tr.appendChild(el("td", "", w.code + " · " + w.name));
+            ["on_hand_qty", "reserved_qty", "available_qty", "incoming_qty"].forEach(function (k) {
+              tr.appendChild(el("td", "num", fmtInt(s[k])));
+            });
+            body.appendChild(tr);
+          });
+        });
+        table.appendChild(body);
+        var foot = el("tfoot"), fr = el("tr");
+        fr.appendChild(el("td", "", "รวม (" + (p.unit || "ชิ้น") + ")"));
+        ["total_on_hand", "total_reserved", "total_available", "total_incoming"].forEach(function (k) {
+          fr.appendChild(el("td", "num", fmtInt(p[k])));
+        });
+        foot.appendChild(fr); table.appendChild(foot); wrap.appendChild(table); box.appendChild(wrap);
+      }
+
+      function loadDetailStock(p) {
+        var section = $("productStockDetail"), box = $("productStockContent");
+        state.detailStockSeq = (state.detailStockSeq || 0) + 1;
+        var seq = state.detailStockSeq;
+        section.hidden = !p;
+        $("productDialog").classList.toggle("with-stock", !!p);
+        clear(box);
+        if (!p) return;
+        box.appendChild(el("div", "hint", "กำลังโหลดสต็อก…"));
+        api("/api/admin/catalog/" + encodeURIComponent(p.id) + qs(stockFilterParams())).then(function (data) {
+          if (seq !== state.detailStockSeq) return;
+          renderDetailStock(data.product, data.stockScope);
+        }).catch(function (err) {
+          if (seq !== state.detailStockSeq) return;
+          clear(box);
+          box.appendChild(el("div", "hint", err.message || "โหลดสต็อกไม่สำเร็จ"));
+        });
+      }
+
+      ["branchFilter", "warehouseFilter"].forEach(function (id) {
+        $(id).addEventListener("change", function () {
+          if (id === "branchFilter" && state.stockScope) {
+            var b = $("branchFilter").value, w = $("warehouseFilter").value;
+            var match = (state.stockScope.availableWarehouses || []).some(function (x) {
+              return x.code.toUpperCase() === w && (!b || x.branch_code === b);
+            });
+            if (!match) $("warehouseFilter").value = "";
+          }
+          state.stockFilterSignature = null;
+          if (state.stockScope) syncStockFilters();
+          window.dispatchEvent(new Event("product-stock-filter"));
+          loadProducts().catch(handleApiError);
+        });
+      });
+      $("clearStockFilters").addEventListener("click", function () {
+        $("branchFilter").value = ""; $("warehouseFilter").value = "";
+        $("branchFilter").dispatchEvent(new Event("change"));
+      });
+      window.addEventListener("resize", function () {
+        var wide = stockColumnsMode();
+        if (state.stockScope && wide !== state.stockWide) render();
+      });
+
       function render() {
         var c = state.counts;
         $("countAll").textContent = fmtInt(c.total);
@@ -892,6 +1227,9 @@
 
         var list = state.products;
         var tbody = $("prodRows"), cards = $("prodCards");
+        var wide = stockColumnsMode();
+        state.stockWide = wide;
+        renderStockHeader(wide);
         clear(tbody); clear(cards);
         list.forEach(function (p) {
           var tr = el("tr", p.is_active ? "" : "inactive");
@@ -905,7 +1243,20 @@
           tr.appendChild(tdName);
           tr.appendChild(el("td", "", p.category_name || "-"));
           tr.appendChild(el("td", "num", fmtMoney(p.sale_price)));
-          tr.appendChild(el("td", "num", fmtInt(p.total_on_hand) + " " + (p.unit || "")));
+          if (wide) {
+            state.stockScope.warehouses.forEach(function (w) {
+              var st = whStock(p, w);
+              tr.appendChild(stockValue(el("td", "wh-col"), st.on_hand_qty, st.reserved_qty, st.available_qty));
+            });
+            tr.appendChild(stockValue(el("td", "num wh-total"), p.total_on_hand, p.total_reserved,
+                                      p.total_available, " " + (p.unit || "")));
+          } else if (state.stockScope && p.warehouse_stock) {
+            var tdStock = el("td");
+            tdStock.appendChild(compactStock(p));
+            tr.appendChild(tdStock);
+          } else {
+            tr.appendChild(el("td", "num", fmtInt(p.total_on_hand) + " " + (p.unit || "")));
+          }
           var tdSt = el("td");
           tdSt.appendChild(el("span", "badge " + (p.is_active ? "on" : "off"), p.is_active ? "เปิดใช้งาน" : "ปิดใช้งาน"));
           if (!p.image_count) { tdSt.appendChild(document.createTextNode(" ")); tdSt.appendChild(el("span", "badge noimg", "ยังไม่มีรูป")); }
@@ -922,8 +1273,15 @@
           if (!p.image_count) { top.appendChild(document.createTextNode(" ")); top.appendChild(el("span", "badge noimg", "ยังไม่มีรูป")); }
           body.appendChild(top);
           body.appendChild(el("div", "pname", p.name));
-          var meta = [p.brand, p.category_name, fmtMoney(p.sale_price) + " บาท", "สต็อก " + fmtInt(p.total_on_hand) + " " + (p.unit || "")].filter(Boolean).join(" · ");
+          var meta = [p.brand, p.category_name, fmtMoney(p.sale_price) + " บาท",
+            state.stockScope && p.warehouse_stock ? "" : "สต็อก " + fmtInt(p.total_on_hand) + " " + (p.unit || "")].filter(Boolean).join(" · ");
           body.appendChild(el("div", "meta", meta));
+          if (state.stockScope && p.warehouse_stock) {
+            var cardStock = compactStock(p);
+            cardStock.classList.add("stock-card");
+            cardStock.style.minWidth = "0";
+            body.appendChild(cardStock);
+          }
           if (state.canViewCost) body.appendChild(costLine(p));
           body.appendChild(actionButtons(p));
           card.appendChild(body);
@@ -965,6 +1323,7 @@
         $("pMin").value = p && p.min_stock_level !== null && p.min_stock_level !== undefined ? String(p.min_stock_level) : "0";
         $("pKeywords").value = p && p.search_keywords ? p.search_keywords : "";
         $("pActive").checked = p ? !!p.is_active : true;
+        loadDetailStock(p);
         openDialog("productDialog");
         setTimeout(function () { (p ? $("pName") : $("pSku")).focus(); }, 0);
       }
@@ -1330,6 +1689,7 @@
       if (!box) return;
       var items = [];
       var onlyLow = false;
+      var lowSeq = 0;
       function hideRows() {
         var skus = {};
         items.forEach(function (a) { skus[a.sku] = true; });
@@ -1340,23 +1700,33 @@
         });
       }
       async function load() {
+        var seq = ++lowSeq;
         try {
-          var res = await fetch("/api/admin/alerts/low-stock", { credentials: "same-origin", cache: "no-store",
+          var params = new URLSearchParams();
+          var branch = document.getElementById("branchFilter");
+          var warehouse = document.getElementById("warehouseFilter");
+          if (branch && branch.value) params.set("branch", branch.value);
+          if (warehouse && warehouse.value) params.set("warehouse", warehouse.value);
+          var query = params.toString();
+          var res = await fetch("/api/admin/alerts/low-stock" + (query ? "?" + query : ""), { credentials: "same-origin", cache: "no-store",
             headers: { "X-Requested-With": "stockbot-admin" } });
+          if (seq !== lowSeq) return;
           if (!res.ok) { box.hidden = true; return; }
           var data = await res.json();
+          if (seq !== lowSeq) return;
           items = data.items || [];
-          if (!items.length) { box.hidden = true; onlyLow = false; return; }
+          if (!items.length) { box.hidden = true; onlyLow = false; hideRows(); return; }
           var names = items.slice(0, 5).map(function (a) {
             return a.sku + " (" + a.total_available + "/" + a.min_stock_level + ")";
           }).join(", ");
-          box.textContent = "⚠️ สินค้าใกล้หมด " + items.length + " รายการ: " + names +
+          box.textContent = "⚠️ สินค้าใกล้หมด" + (query ? " (ตามสาขา/คลังที่เลือก)" : "") + " " + items.length + " รายการ: " + names +
             (items.length > 5 ? " …" : "") + (onlyLow ? "  · กดเพื่อแสดงทั้งหมด" : "  · กดเพื่อแสดงเฉพาะสินค้าใกล้หมด");
           box.hidden = false;
           hideRows();
         } catch (e) { box.hidden = true; }
       }
       box.addEventListener("click", function () { onlyLow = !onlyLow; load(); });
+      window.addEventListener("product-stock-filter", function () { box.hidden = true; load(); });
       var timer = null;
       new MutationObserver(function () {
         clearTimeout(timer);

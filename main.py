@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import ai_agent, attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
+from app import stock_breakdown, ai_agent, attendance, branches, db, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, storage
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1462,6 +1462,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         low_stock_only: bool = False,
         include_inactive: bool = False,
         format: str | None = "json",
+        branch: str | None = None,
+        warehouse: str | None = None,
     ) -> Response:
         user = await _logistics_session_user(request)
         fmt = (format or "json").strip().lower()
@@ -1469,19 +1471,33 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(400, "รูปแบบไฟล์ไม่ถูกต้อง (ใช้ json, csv หรือ xlsx)")
         wh_ids, _ = await _sales_warehouse_scope(user)
         show_cost = await db.can_view_cost(user)
+        _scope = await _product_stock_scope(user, branch, warehouse)
+        if _scope is not None and _scope["restricted"]:
+            wh_ids = set(_scope["ids"])
+        include_q = wh_ids is None
+        if _scope is not None and not _scope["is_admin"] and include_q:
+            _full = await _product_stock_scope(user, export_all=True)
+            include_q = bool(_full and any(w["code"].upper() == "WH-RTN" for w in _full["warehouses"]))
         report = await db.product_category_report(
             category=(category or "").strip()[:100] or None,
             q=(q or "").strip()[:100] or None,
             low_stock_only=low_stock_only,
             include_inactive=include_inactive,
             include_cost=show_cost,
-            include_quarantine=(wh_ids is None),
+            include_quarantine=include_q,
             warehouse_ids=sorted(wh_ids) if wh_ids is not None else None,
         )
+        _cat_products = [p for cat in report["categories"] for p in cat["products"]]
+        if _scope is not None:
+            await stock_breakdown.attach(_cat_products, _scope)
         if fmt == "json":
+            if _scope is not None:
+                return JSONResponse({"ok": True, "report": report, "stockScope": stock_breakdown.public(_scope)},
+                                    headers={"Cache-Control": "no-store"})
             return JSONResponse({"ok": True, "report": report}, headers={"Cache-Control": "no-store"})
 
-        show_quarantine = wh_ids is None
+        show_quarantine = include_q
+        _report_wh = _scope["warehouses"] if _scope is not None else []
         headers: list[str] = [
             "หมวดหมู่", "ประเภทแถว", "SKU", "ชื่อสินค้า", "แบรนด์", "หน่วย",
             "ราคาขาย (บาท)", "สต็อกขายได้", "จุดแจ้งเตือนสต็อกต่ำ", "สถานะสต็อก", "มูลค่าขาย (บาท)",
@@ -1491,6 +1507,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if show_cost:
             headers += ["ต้นทุน/หน่วย (บาท)", "มูลค่าต้นทุน (บาท)"]
         headers.append("สถานะสินค้า")
+        for _w in _report_wh:
+            _label = f"{_w['branch_name']} / {_w['name']} ({_w['code']})"
+            headers += [f"{_label} คงเหลือจริง", f"{_label} ติดจอง", f"{_label} ขายได้จริง"]
 
         out: list[list[Any]] = []
         for cat in report["categories"]:
@@ -1518,6 +1537,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                         "" if p.get("cost_value") is None else p["cost_value"],
                     ]
                 row.append("ใช้งาน" if p["is_active"] else "ปิดใช้งาน")
+                for _st in p.get("warehouse_stock", []) if _report_wh else []:
+                    row += [_st["on_hand_qty"], _st["reserved_qty"], _st["available_qty"]]
                 out.append(row)
 
             sub_row: list[Any] = [
@@ -1538,6 +1559,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             if show_cost:
                 sub_row += ["", cat.get("total_cost_value", 0.0)]
             sub_row.append("")
+            for _wi in range(len(_report_wh)):
+                for _key in ("on_hand_qty", "reserved_qty", "available_qty"):
+                    sub_row.append(sum(int(p["warehouse_stock"][_wi][_key]) for p in cat["products"]))
             out.append(sub_row)
 
         s_rep = report["summary"]
@@ -1559,58 +1583,95 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if show_cost:
             grand_row += ["", s_rep.get("total_cost_value", 0.0)]
         grand_row.append("")
+        for _wi in range(len(_report_wh)):
+            for _key in ("on_hand_qty", "reserved_qty", "available_qty"):
+                grand_row.append(sum(int(p["warehouse_stock"][_wi][_key]) for p in _cat_products))
         out.append(grand_row)
         return _export_response(fmt, "product-category-report", "รายงานสินค้าตามหมวดหมู่", headers, out)
 
     @app.get("/api/admin/catalog")
     async def admin_catalog_list(request: Request, search: str | None = None, category_id: int | None = None,
                                  missing_image: bool = False, include_inactive: bool = True,
-                                 limit: int = 500) -> JSONResponse:
+                                 limit: int = 500, branch: str | None = None,
+                                 warehouse: str | None = None) -> JSONResponse:
         s: Settings = request.app.state.settings
         _cat_user = await require_product_editor(request)
-        _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
-        if _wh_ids is not None:
+        _scope = await _product_stock_scope(_cat_user, branch, warehouse)
+        if _scope is not None:
             rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit,
-                                                warehouse_ids=sorted(_wh_ids))
+                                                warehouse_ids=_scope["ids"])
         else:
-            rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
-        counts = await db.count_products_admin()
+            _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
+            if _wh_ids is not None:
+                rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit,
+                                                    warehouse_ids=sorted(_wh_ids))
+            else:
+                rows = await db.list_products_admin(search, category_id, missing_image, include_inactive, limit)
         items = [_catalog_item(p) for p in rows]
+        _scope_out: dict[str, Any] = {}
+        if _scope is not None:
+            await stock_breakdown.attach(items, _scope)
+            if _scope["filtered"]:
+                # Keep every catalog product visible, including those with zero stock in this selection.
+                counts = await stock_breakdown.counts(_scope)
+            else:
+                counts = await db.count_products_admin()
+            _scope_out["stockScope"] = stock_breakdown.public(_scope)
+            _scope_out["stockScope"]["summary"] = {
+                "products_in_stock": sum(1 for p in items if p["is_active"] and p["total_on_hand"] > 0),
+                "products_listed": len(items),
+                "on_hand_qty": sum(p["total_on_hand"] for p in items if p["is_active"]),
+                "reserved_qty": sum(p["total_reserved"] for p in items if p["is_active"]),
+                "available_qty": sum(p["total_available"] for p in items if p["is_active"]),
+                "low_stock": sum(1 for p in items if p["is_active"] and int(p.get("min_stock_level") or 0) > 0
+                                 and p["total_available"] <= int(p.get("min_stock_level") or 0)),
+            }
+        else:
+            counts = await db.count_products_admin()
         _show_cost = await db.can_view_cost(_cat_user)
         if _show_cost:
             await _attach_costs(items, "id", "sale_price")
-        return JSONResponse({"ok": True, "products": items, "counts": counts, "canViewCost": _show_cost,
+        return JSONResponse({"ok": True, "products": items, "counts": counts, "canViewCost": _show_cost, **_scope_out,
                              "storageUploadEnabled": s.storage_upload_enabled, "maxUploadMb": s.max_upload_mb},
                             headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/catalog/{product_id}")
-    async def admin_catalog_get(product_id: int, request: Request) -> JSONResponse:
+    async def admin_catalog_get(product_id: int, request: Request, branch: str | None = None,
+                                warehouse: str | None = None) -> JSONResponse:
         _cat_user = await require_product_editor(request)
         request.state.uo22_user = _cat_user
-        _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
-        if _wh_ids is not None:
-            product = await db.get_product_admin(product_id, warehouse_ids=sorted(_wh_ids))
+        _scope = await _product_stock_scope(_cat_user, branch, warehouse)
+        if _scope is not None:
+            product = await db.get_product_admin(product_id, warehouse_ids=_scope["ids"])
         else:
-            product = await db.get_product_admin(product_id)
+            _wh_ids, _ = await _sales_warehouse_scope(_cat_user)
+            if _wh_ids is not None:
+                product = await db.get_product_admin(product_id, warehouse_ids=sorted(_wh_ids))
+            else:
+                product = await db.get_product_admin(product_id)
         if not product:
             raise _admin_error(404, "ไม่พบสินค้านี้")
+        item = _catalog_item(product)
+        extra: dict[str, Any] = {}
+        if _scope is not None:
+            await stock_breakdown.attach([item], _scope)
+            extra["stockScope"] = stock_breakdown.public(_scope)
         if await db.can_view_cost(_cat_user):
-            item = _catalog_item(product)
             await _attach_costs([item], "id", "sale_price")
-            return JSONResponse({"ok": True, "product": item, "canViewCost": True},
-                                headers={"Cache-Control": "no-store"})
-        return _catalog_response(product)
+            extra["canViewCost"] = True
+        return JSONResponse({"ok": True, "product": item, **extra},
+                            headers={"Cache-Control": "no-store"})
 
     @app.post("/api/admin/catalog")
     async def admin_catalog_create(payload: AdminProductRequest, request: Request) -> JSONResponse:
-        await require_product_edit(request)
+        creator = await require_product_edit(request)
         _check_admin_csrf(request)
         fields = _product_fields(payload)
         try:
             product = await db.create_product(**fields)
         except db.CatalogError as exc:
             raise _catalog_error(exc) from exc
-        return _catalog_response(product, 201)
+        return await _scoped_catalog_response(product, creator, 201)
 
     @app.put("/api/admin/catalog/{product_id}")
     async def admin_catalog_update(product_id: int, payload: AdminProductRequest, request: Request) -> JSONResponse:
@@ -1626,7 +1687,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if changes:
             await db.write_audit(db.AUDIT_PRODUCT_EVENT, int(editor["id"]),
                                  {"sku": product.get("sku"), "changes": changes, "source": "web"}, product_id)
-        return _catalog_response(product)
+        return await _scoped_catalog_response(product, editor)
 
     @app.post("/api/admin/catalog/{product_id}/images/upload")
     async def admin_catalog_upload_image(product_id: int, payload: AdminImageUploadRequest,
@@ -1670,7 +1731,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         note = storage.compression_note(image_stats)
         if note:
             extra["compression_note"] = note
-        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url, **extra)
+        return await _scoped_catalog_response(added["product"], photo_editor, 201, image_id=added["image_id"], image_url=url, **extra)
 
     @app.post("/api/admin/catalog/{product_id}/images")
     async def admin_catalog_add_image_url(product_id: int, payload: AdminImageUrlRequest,
@@ -1686,11 +1747,11 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await db.write_audit(db.AUDIT_PHOTO_ADD_EVENT, int(photo_editor["id"]),
                              {"sku": (added["product"] or {}).get("sku"), "image_id": added["image_id"],
                               "source": "web"}, product_id)
-        return _catalog_response(added["product"], 201, image_id=added["image_id"], image_url=url)
+        return await _scoped_catalog_response(added["product"], photo_editor, 201, image_id=added["image_id"], image_url=url)
 
     @app.post("/api/admin/catalog/{product_id}/images/{image_id}/primary")
     async def admin_catalog_set_primary(product_id: int, image_id: int, request: Request) -> JSONResponse:
-        await require_product_edit(request)
+        photo_editor = await require_product_edit(request)
         _check_admin_csrf(request)
         try:
             product = await db.set_primary_product_image(product_id, image_id)
@@ -1698,7 +1759,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _catalog_error(exc) from exc
         if product is None:
             raise _admin_error(404, "ไม่พบรูปนี้ของสินค้า")
-        return _catalog_response(product)
+        return await _scoped_catalog_response(product, photo_editor)
 
     @app.delete("/api/admin/catalog/{product_id}/images/{image_id}")
     async def admin_catalog_delete_image(product_id: int, image_id: int, request: Request) -> JSONResponse:
@@ -1717,7 +1778,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         await db.write_audit(db.AUDIT_PHOTO_DEL_EVENT, int(photo_editor["id"]),
                              {"sku": (deleted["product"] or {}).get("sku"), "image_id": image_id, "source": "web"},
                              product_id)
-        return _catalog_response(deleted["product"])
+        return await _scoped_catalog_response(deleted["product"], photo_editor)
 
     @app.delete("/api/admin/catalog/{product_id}")
     async def admin_catalog_delete_product(product_id: int, request: Request,
@@ -1749,6 +1810,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             raise _admin_error(404, "ไม่พบสินค้านี้")
         if res["status"] == "blocked":
             info = await db.get_product_delete_info(product_id) or info
+            _scope = await _product_stock_scope(user)
+            if _scope is not None and _scope["restricted"]:
+                _detail = (await stock_breakdown.attach([{"id": int(product_id)}], _scope))[0]
+                return JSONResponse(
+                    {"ok": False,
+                     "detail": f"ลบสินค้า {sku} ถาวรไม่ได้ เนื่องจากสินค้ามีประวัติหรือข้อมูลสต็อกในระบบ"
+                               " — ใช้ ปลดรหัส SKU และปิดใช้งาน แทนได้",
+                     "code": "has_history_or_stock",
+                     "total_on_hand": _detail["total_on_hand"], "can_archive_release": True},
+                    status_code=409, headers={"Cache-Control": "no-store"})
             return JSONResponse(
                 {"ok": False, "detail": _delete_blocked_message(sku, info), "code": "has_history_or_stock",
                  "stock_movements_count": info["movements_count"], "total_on_hand": info["total_on_hand"],
@@ -1849,9 +1920,14 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return JSONResponse(body, headers={"Cache-Control": "no-store"})
 
     @app.get("/api/admin/alerts/low-stock")
-    async def admin_low_stock(request: Request, search: str | None = None, limit: int = 500) -> JSONResponse:
-        await require_product_editor(request)
-        items = await db.list_low_stock(search, limit)
+    async def admin_low_stock(request: Request, search: str | None = None, limit: int = 500,
+                              branch: str | None = None, warehouse: str | None = None) -> JSONResponse:
+        _low_user = await require_product_editor(request)
+        _scope = await _product_stock_scope(_low_user, branch, warehouse)
+        if _scope is not None and _scope["restricted"]:
+            items = await db.list_low_stock(search, limit, warehouse_ids=_scope["ids"])
+        else:
+            items = await db.list_low_stock(search, limit)
         return JSONResponse({"ok": True, "count": len(items), "items": [_alert_public(a) for a in items],
                              "rule": "พร้อมขายรวมทุกคลังที่เปิดใช้งาน <= จุดแจ้งเตือนสต็อกต่ำ (min_stock_level > 0)"},
                             headers={"Cache-Control": "no-store"})
@@ -2852,11 +2928,23 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     # ---------------------------- export
     @app.get("/api/admin/export/inventory")
-    async def export_inventory(request: Request, format: str | None = "csv") -> Response:
+    async def export_inventory(request: Request, format: str | None = "csv",
+                               branch: str | None = None, warehouse: str | None = None) -> Response:
         _exp_user = await require_feature(request, "stock.web")
         _exp_cost = await db.can_view_cost(_exp_user)
         _exp_costs = await db.latest_costs() if _exp_cost else {}
         rows_db = await db.export_inventory_rows()
+        _exp_labels: dict[str, str] = {}
+        _scope = await _product_stock_scope(_exp_user, branch, warehouse, export_all=True)
+        if _scope is not None:
+            _allowed = {w["code"].upper(): w for w in _scope["warehouses"]}
+            if _scope["filtered"]:
+                _sellable = {int(x["id"]) for x in await db.list_warehouses()}
+                _allowed = {c: w for c, w in _allowed.items() if int(w["id"]) in _sellable}
+            rows_db = [r for r in rows_db if str(r["warehouse_code"]).upper() in _allowed]
+            _order = {code: i for i, code in enumerate(_allowed)}
+            rows_db.sort(key=lambda r: (r["sku"], _order.get(str(r["warehouse_code"]).upper(), 0)))
+            _exp_labels = {w["code"]: w["branch_name"] for w in _scope["warehouses"]}
         whs: list[tuple[str, str]] = []
         for r in rows_db:
             if (r["warehouse_code"], r["warehouse_name"]) not in whs:
@@ -2867,7 +2955,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             p["wh"][r["warehouse_code"]] = r
         headers = ["SKU", "ชื่อสินค้า", "บาร์โค้ด", "แบรนด์", "หมวดหมู่", "หน่วย", "ราคาขาย (บาท)", "จุดแจ้งเตือนสต็อกต่ำ"]
         for code, name in whs:
-            headers += [f"{name} ({code}) คงเหลือจริง", f"{name} ({code}) ติดจอง", f"{name} ({code}) ขายได้จริง"]
+            _prefix = f"{_exp_labels[code]} / " if code in _exp_labels else ""
+            headers += [f"{_prefix}{name} ({code}) คงเหลือจริง", f"{_prefix}{name} ({code}) ติดจอง",
+                        f"{_prefix}{name} ({code}) ขายได้จริง"]
         headers += ["รวมคงเหลือจริง", "รวมติดจอง", "รวมขายได้จริง", "สถานะสต็อก"]
         out = []
         for p in products.values():
@@ -2979,13 +3069,18 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     # ---------------------------- spec text (web copy button)
     @app.get("/api/admin/catalog/{product_id}/spec")
     async def admin_catalog_spec(product_id: int, request: Request) -> JSONResponse:
-        await require_product_editor(request)
+        spec_user = await require_product_editor(request)
         row = await db.fetch_one("SELECT sku FROM products WHERE id = %s AND is_active", (int(product_id),))
         if not row:
             raise _admin_error(404, "ไม่พบสินค้านี้ หรือสินค้าถูกปิดใช้งาน")
         product = await _spec_product(row["sku"])
-        totals = await db.product_stock_totals(int(product["id"])) or {}
-        avail = int(totals.get("total_available") or 0)
+        _scope = await _product_stock_scope(spec_user)
+        if _scope is not None:
+            detail = await stock_breakdown.attach([{"id": int(product_id)}], _scope)
+            avail = int(detail[0]["total_available"])
+        else:
+            totals = await db.product_stock_totals(int(product["id"])) or {}
+            avail = int(totals.get("total_available") or 0)
         return JSONResponse({"ok": True, "sku": product["sku"], "text": flex.spec_quote_text(product, avail),
                              "total_available": avail}, headers={"Cache-Control": "no-store"})
 
@@ -4475,6 +4570,27 @@ def _catalog_response(product: dict[str, Any] | None, status: int = 200, **extra
                         status_code=status, headers={"Cache-Control": "no-store"})
 
 
+async def _product_stock_scope(user: dict[str, Any], branch: str | None = None,
+                               warehouse: str | None = None, *, export_all: bool = False) -> dict[str, Any] | None:
+    # Unit tests with an in-memory database have no PostgreSQL pool.
+    if getattr(db, "_pool", None) is None:
+        return None
+    return await stock_breakdown.resolve(user, branch, warehouse, export_all=export_all)
+
+
+async def _scoped_catalog_response(product: dict[str, Any] | None, user: dict[str, Any],
+                                   status: int = 200, **extra: Any) -> JSONResponse:
+    if not product:
+        return _catalog_response(product, status, **extra)
+    scope = await _product_stock_scope(user)
+    if scope is None:
+        return _catalog_response(product, status, **extra)
+    item = _catalog_item(product)
+    await stock_breakdown.attach([item], scope)
+    return JSONResponse({"ok": True, "product": item, "stockScope": stock_breakdown.public(scope), **extra},
+                        status_code=status, headers={"Cache-Control": "no-store"})
+
+
 def _decode_base64_image(v: Any) -> bytes:
     s = str(v or "").strip()
     if s.startswith("data:"):
@@ -5879,6 +5995,18 @@ async def product_check_messages(product: dict[str, Any], user: dict[str, Any], 
         stock = [r for r in stock
                  if (r.get("warehouse_id") is not None and int(r["warehouse_id"]) in wh_ids)
                  or (wh_codes is not None and str(r.get("code") or "").upper() in wh_codes)]
+    _scope = await _product_stock_scope(user)
+    if _scope is not None:
+        _visible = {int(w["id"]): w for w in _scope["warehouses"]}
+        annotated = []
+        for _r in stock:
+            _w = _visible.get(int(_r.get("warehouse_id") or 0))
+            if _w is not None:
+                annotated.append(dict(_r, branch_code=_w["branch_code"], branch_name=_w["branch_name"]))
+        _order = {wid: i for i, wid in enumerate(_visible)}
+        stock = sorted(annotated, key=lambda r: _order[int(r["warehouse_id"])])
+        if _scope["restricted"]:
+            wh_ids = set(_scope["ids"])
     menu = await _stock_menu_buttons(product, stock, user, line_user_id, s) if line_user_id else []
     extra: list[tuple[str, Any]] = []
     if line_user_id and permissions.can(user, "reports.movement"):

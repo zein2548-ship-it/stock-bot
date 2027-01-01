@@ -149,7 +149,22 @@ def product_stock_card(
         },
         {"type": "separator", "margin": "sm"},
     ]
+    current_branch = None
+    warehouse_entries: list[dict[str, Any]] = []
     for r in stock_rows:
+        branch_code = r.get("branch_code")
+        if branch_code and branch_code != current_branch:
+            current_branch = branch_code
+            branch_rows = [x for x in stock_rows if x.get("branch_code") == branch_code]
+            b_on = sum(int(x.get("on_hand_qty") or 0) for x in branch_rows)
+            b_res = sum(int(x.get("reserved_qty") or 0) for x in branch_rows)
+            b_av = sum(int(x.get("available_qty") or 0) for x in branch_rows)
+            branch_text = f"{str(r.get('branch_name') or branch_code)[:120]} · คงเหลือ {_fmt_qty(b_on)}"
+            if b_res:
+                branch_text += f" (จอง {_fmt_qty(b_res)}) · พร้อมขาย {_fmt_qty(b_av)}"
+            branch_header = _txt(branch_text, size="sm", color=BRAND, weight="bold", margin="md")
+            branch_header["_uo56"] = "branch"
+            rows.append(branch_header)
         avail = int(r.get("available_qty") or 0)
         rows.append(
             {
@@ -166,6 +181,7 @@ def product_stock_card(
                 ],
             }
         )
+        warehouse_entries.append(rows[-1])
     rows.append({"type": "separator", "margin": "md"})
     total_color = DANGER if total_available <= min_level else BRAND
     rows.append(
@@ -261,6 +277,48 @@ def product_stock_card(
         _pairs([_btn(label, data) for label, data in manage])
     if footer_rows:
         bubble["footer"] = {"type": "box", "layout": "vertical", "contents": footer_rows}
+
+    # LINE limits each Flex bubble to 30 KB and each box to a limited number of elements.
+    # Preserve totals calculated from every visible warehouse while shortening only the displayed rows.
+    for item in rows:
+        item.pop("_uo56", None)
+
+    def _size() -> int:
+        return len(json.dumps(_flex(
+            f"{str(product.get('name', ''))[:200]} ({str(product.get('sku', ''))[:64]}) พร้อมขายรวม "
+            f"{_fmt_qty(total_available)} {unit}", bubble), ensure_ascii=False).encode("utf-8"))
+
+    if _size() >= 28000 or len(rows) > 45:
+        omitted = _txt("", size="xs", color=MUTED, margin="sm")
+        total_index = next(i for i, item in enumerate(rows) if i >= 2 and item.get("type") == "separator"
+                           and item.get("margin") == "md")
+        rows.insert(total_index, omitted)
+        hidden_count = 0
+        for entry in reversed(warehouse_entries):
+            idx = next(i for i, item in enumerate(rows) if item is entry)
+            rows.pop(idx)
+            hidden_count += 1
+            # Remove a branch heading if none of its warehouse rows remain.
+            if idx > 0 and idx < len(rows):
+                prev = rows[idx - 1]
+                nxt = rows[idx]
+                if prev.get("type") == "text" and prev.get("weight") == "bold" and prev.get("color") == BRAND \
+                        and (nxt is omitted):
+                    rows.pop(idx - 1)
+            omitted["text"] = f"มีอีก {hidden_count} คลัง ดูทั้งหมดได้ที่หน้าจัดการสินค้า · ยอดรวมด้านล่างรวมทุกคลังที่มีสิทธิ์"
+            # Keep room; check in batches to limit repeated serialization.
+            if hidden_count % 5 == 0 or hidden_count == len(warehouse_entries):
+                if _size() < 26000 and len(rows) <= 40:
+                    break
+        if _size() >= 30000:
+            bubble.pop("hero", None)
+        if _size() >= 30000:
+            for item in header_lines:
+                if item.get("type") == "text":
+                    item["text"] = str(item.get("text") or "-")[:200]
+            for item in rows:
+                if item.get("type") == "text" and len(str(item.get("text") or "")) > 500:
+                    item["text"] = str(item["text"])[:500]
 
     alt = f"{product.get('name', '')} ({product.get('sku', '')}) พร้อมขายรวม {_fmt_qty(total_available)} {unit}"
     return _flex(alt, bubble)
