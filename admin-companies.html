@@ -1,0 +1,295 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🏛️ จัดการหัวบิลหลายบริษัท</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: wrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .wrap { max-width: 1100px; margin: 14px auto; padding: 0 12px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 10px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 3px; }
+  input, select, textarea { width: 100%; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; font-family: inherit; }
+  .btn { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 12.5px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 4px; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.sm { padding: 5px 9px; font-size: 12px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .comp-card { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin-bottom: 10px; background: #fff; }
+  .comp-card.def { border-color: #2563eb; background: #eff6ff; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .b-def { background: #1e40af; color: #fff; }
+  .b-ok { background: #dcfce7; color: #166534; }
+  .b-off { background: #e2e8f0; color: #475569; }
+  .b-vat { background: #fef3c7; color: #92400e; }
+  .muted { font-size: 12.5px; color: #64748b; }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🏛️ จัดการหัวบิลบริษัท (Multi-Company)</h1>
+    <div class="row">
+      <a class="btn" href="/admin/branches">🏢 ผูกบริษัทกับสาขา</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบผู้ดูแล</h3>
+    <div class="grid">
+      <div><label for="uName">ชื่อผู้ใช้</label><input id="uName"></div>
+      <div><label for="uPass">รหัสผ่าน</label><input id="uPass" type="password"></div>
+      <div style="align-self:end"><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+    </div>
+  </section>
+
+  <section id="mainApp" hidden>
+    <div class="card">
+      <div class="hdr" style="margin-bottom:8px">
+        <h3 style="margin:0">รายการหัวบิลบริษัททั้งหมด</h3>
+        <button class="btn primary" id="newCompBtn" type="button">➕ เพิ่มบริษัทใหม่</button>
+      </div>
+      <p class="muted" style="margin:0 0 10px">ใบเสนอราคา ใบเสร็จ POS ใบกำกับภาษี และเอกสารขายส่งจะเลือกหัวบิลบริษัทได้ และแยกเลขรันเอกสารตามรหัสนำหน้าของแต่ละบริษัท</p>
+      <div id="compList">กำลังโหลด...</div>
+    </div>
+
+    <div class="card" id="formCard">
+      <h3 id="formTitle" style="margin:0 0 10px">➕ เพิ่มบริษัทใหม่</h3>
+      <input type="hidden" id="fCompId">
+      <div class="grid">
+        <div><label for="fNameTh">ชื่อบริษัท (ภาษาไทย) *</label><input id="fNameTh" placeholder="เช่น บจก. เฮ้าส์ เซรามิก"></div>
+        <div><label for="fNameEn">ชื่อบริษัท (ภาษาอังกฤษ)</label><input id="fNameEn" placeholder="HOUSE CERAMIC CO.,LTD."></div>
+        <div><label for="fTaxId">เลขประจำตัวผู้เสียภาษี 13 หลัก *</label><input id="fTaxId" maxlength="17" placeholder="0115560005354"></div>
+        <div>
+          <label for="fBranchType">ประเภทสำนักงาน</label>
+          <select id="fBranchType">
+            <option value="head_office">สำนักงานใหญ่ (00000)</option>
+            <option value="branch">สาขา</option>
+          </select>
+        </div>
+        <div id="branchCodeWrap" hidden><label for="fBranchCode">รหัสสาขา (5 หลัก)</label><input id="fBranchCode" maxlength="5" placeholder="00001"></div>
+        <div><label for="fPhone">เบอร์โทรศัพท์</label><input id="fPhone" placeholder="02-xxx-xxxx"></div>
+        <div><label for="fLogo">ลิงก์โลโก้ (https:// เท่านั้น)</label><input id="fLogo" placeholder="https://..."></div>
+        <div><label for="fPrefix">รหัสนำหน้าเลขเอกสาร (แยกเลขรัน)</label><input id="fPrefix" maxlength="8" placeholder="ว่างไว้สำหรับบริษัทหลัก หรือเช่น C2"></div>
+        <div>
+          <label for="fVat">จดทะเบียนภาษีมูลค่าเพิ่ม (VAT)</label>
+          <select id="fVat">
+            <option value="1">จดทะเบียน VAT 7%</option>
+            <option value="0">ไม่ได้จดทะเบียน VAT</option>
+          </select>
+        </div>
+      </div>
+      <div style="margin-top:10px">
+        <label for="fAddress">ที่อยู่บริษัท</label>
+        <textarea id="fAddress" rows="2" placeholder="ที่อยู่เต็มสำหรับแสดงบนหัวบิล"></textarea>
+      </div>
+      <div class="row" style="margin-top:12px">
+        <label style="display:inline-flex;align-items:center;gap:6px;margin:0;cursor:pointer">
+          <input type="checkbox" id="fDefault" style="width:auto"> ตั้งเป็นบริษัทหลัก (Default)
+        </label>
+        <button class="btn primary" id="saveBtn" type="button">💾 บันทึกข้อมูลบริษัท</button>
+        <button class="btn" id="cancelBtn" type="button">ล้างฟอร์ม</button>
+      </div>
+    </div>
+  </section>
+</div>
+
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var companies = [];
+
+  function showMsg(txt, ok) {
+    var b = $("alertBox");
+    b.textContent = txt;
+    b.className = "msg " + (ok ? "ok" : "err");
+    b.hidden = false;
+  }
+
+  async function api(url, opts) {
+    var o = Object.assign({ credentials: "same-origin" }, opts || {}); o.headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, o.headers || {}); var r = await fetch(url, o);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(d.detail || d.message || ("HTTP " + r.status));
+    return d;
+  }
+
+  function clearForm() {
+    $("formTitle").textContent = "➕ เพิ่มบริษัทใหม่";
+    $("fCompId").value = "";
+    $("fNameTh").value = "";
+    $("fNameEn").value = "";
+    $("fTaxId").value = "";
+    $("fBranchType").value = "head_office";
+    $("fBranchCode").value = "00000";
+    $("branchCodeWrap").hidden = true;
+    $("fPhone").value = "";
+    $("fLogo").value = "";
+    $("fPrefix").value = "";
+    $("fVat").value = "1";
+    $("fAddress").value = "";
+    $("fDefault").checked = false;
+  }
+
+  function editCompany(c) {
+    $("formTitle").textContent = "✏️ แก้ไขบริษัท: " + c.company_id;
+    $("fCompId").value = c.company_id;
+    $("fNameTh").value = c.name_th || "";
+    $("fNameEn").value = c.name_en || "";
+    $("fTaxId").value = c.tax_id || "";
+    $("fBranchType").value = c.branch_type || "head_office";
+    $("fBranchCode").value = c.branch_code || "00000";
+    $("branchCodeWrap").hidden = ($("fBranchType").value !== "branch");
+    $("fPhone").value = c.phone || "";
+    $("fLogo").value = c.logo_url || "";
+    $("fPrefix").value = c.doc_prefix || "";
+    $("fVat").value = c.vat_registered ? "1" : "0";
+    $("fAddress").value = c.address || "";
+    $("fDefault").checked = !!c.is_default;
+    $("formCard").scrollIntoView({ behavior: "smooth" });
+  }
+
+  function renderList() {
+    var box = $("compList");
+    box.innerHTML = "";
+    if (!companies.length) {
+      box.textContent = "ยังไม่มีข้อมูลบริษัท";
+      return;
+    }
+    companies.forEach(function (c) {
+      var div = document.createElement("div");
+      div.className = "comp-card" + (c.is_default ? " def" : "");
+      var badges = [];
+      if (c.is_default) badges.push('<span class="badge b-def">⭐ บริษัทหลัก</span>');
+      badges.push(c.is_active ? '<span class="badge b-ok">เปิดใช้งาน</span>' : '<span class="badge b-off">ปิดใช้งาน</span>');
+      badges.push(c.vat_registered ? '<span class="badge b-vat">VAT 7%</span>' : '<span class="badge b-off">ไม่จด VAT</span>');
+      var prefTxt = c.doc_prefix ? (c.doc_prefix + "-QT / " + c.doc_prefix + "-INV") : "QT / INV (มาตรฐาน)";
+      div.innerHTML =
+        '<div style="display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap">' +
+          '<div>' +
+            '<div style="font-weight:700;font-size:15px;color:#1e3a8a">' + c.name_th + (c.name_en ? ' <span class="muted">(' + c.name_en + ')</span>' : '') + '</div>' +
+            '<div class="muted" style="margin-top:3px">รหัส: <strong>' + c.company_id + '</strong> · เลขผู้เสียภาษี: <strong>' + (c.tax_id || '-') + '</strong> · ' + (c.branch_label || 'สำนักงานใหญ่') + '</div>' +
+            '<div class="muted">ที่อยู่: ' + (c.address || '-') + (c.phone ? ' · โทร. ' + c.phone : '') + '</div>' +
+            '<div class="muted">รูปแบบเลขเอกสาร: <strong>' + prefTxt + '</strong></div>' +
+          '</div>' +
+          '<div class="row" style="align-items:flex-start">' + badges.join(" ") + '</div>' +
+        '</div>';
+      var acts = document.createElement("div");
+      acts.className = "row";
+      acts.style.marginTop = "8px";
+      var bEdit = document.createElement("button");
+      bEdit.className = "btn sm"; bEdit.type = "button"; bEdit.textContent = "✏️ แก้ไข";
+      bEdit.onclick = function () { editCompany(c); };
+      acts.appendChild(bEdit);
+
+      if (!c.is_default) {
+        var bDef = document.createElement("button");
+        bDef.className = "btn sm primary"; bDef.type = "button"; bDef.textContent = "⭐ ตั้งเป็นบริษัทหลัก";
+        bDef.onclick = async function () {
+          try {
+            await api("/api/admin/companies/" + encodeURIComponent(c.company_id) + "/default", { method: "POST" });
+            showMsg("ตั้ง " + c.name_th + " เป็นบริษัทหลักแล้ว", true);
+            await loadAll();
+          } catch (e) { showMsg(e.message, false); }
+        };
+        acts.appendChild(bDef);
+
+        var bTog = document.createElement("button");
+        bTog.className = "btn sm"; bTog.type = "button";
+        bTog.textContent = c.is_active ? "⏸️ ปิดใช้งาน" : "▶️ เปิดใช้งาน";
+        bTog.onclick = async function () {
+          try {
+            await api("/api/admin/companies/" + encodeURIComponent(c.company_id) + "/toggle", {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ is_active: !c.is_active }),
+            });
+            showMsg("อัปเดตสถานะแล้ว", true);
+            await loadAll();
+          } catch (e) { showMsg(e.message, false); }
+        };
+        acts.appendChild(bTog);
+      }
+      div.appendChild(acts);
+      box.appendChild(div);
+    });
+  }
+
+  async function loadAll() {
+    var d = await api("/api/admin/companies?include_inactive=1");
+    companies = d.companies || [];
+    renderList();
+  }
+
+  $("fBranchType").addEventListener("change", function () {
+    $("branchCodeWrap").hidden = ($("fBranchType").value !== "branch");
+  });
+  $("newCompBtn").addEventListener("click", function () { clearForm(); $("formCard").scrollIntoView({ behavior: "smooth" }); });
+  $("cancelBtn").addEventListener("click", clearForm);
+
+  $("saveBtn").addEventListener("click", async function () {
+    try {
+      var body = {
+        company_id: $("fCompId").value || undefined,
+        name_th: $("fNameTh").value.trim(),
+        name_en: $("fNameEn").value.trim(),
+        tax_id: $("fTaxId").value.trim(),
+        branch_type: $("fBranchType").value,
+        branch_code: $("fBranchCode").value.trim(),
+        address: $("fAddress").value.trim(),
+        phone: $("fPhone").value.trim(),
+        logo_url: $("fLogo").value.trim(),
+        doc_prefix: $("fPrefix").value.trim(),
+        vat_registered: $("fVat").value === "1",
+        is_default: $("fDefault").checked,
+      };
+      var d = await api("/api/admin/companies", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      showMsg("บันทึกบริษัท " + d.company.name_th + " สำเร็จ", true);
+      clearForm();
+      await loadAll();
+    } catch (e) { showMsg(e.message, false); }
+  });
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("uName").value.trim(), password: $("uPass").value }),
+      });
+      $("loginCard").hidden = true;
+      $("mainApp").hidden = false;
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await loadAll();
+    } catch (e) { showMsg(e.message, false); }
+  });
+
+  (async function boot() {
+    try {
+      await loadAll();
+      $("mainApp").hidden = false;
+    } catch (e) {
+      $("loginCard").hidden = false;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

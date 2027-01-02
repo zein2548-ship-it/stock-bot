@@ -157,6 +157,13 @@ def parse_message(text: str | None) -> Command:
     if cleaned in ("📱 พร้อมเพย์", "📱พร้อมเพย์"):
         return Command("promptpay_qr", query="")
 
+    # UO-69: Wholesale & customer AR lookup (ยอดค้างลูกค้า <ชื่อ>, ขายส่ง)
+    if cleaned in ("ขายส่ง", "ระบบขายส่ง", "ลูกหนี้ขายส่ง"):
+        return Command(kind="ws_ar", query="")
+    m_ws = re.match(r"^(?:ยอดค้างลูกค้า|ยอดค้าง|ลูกหนี้ขายส่ง|ขายส่ง)\s+(.+)$", cleaned)
+    if m_ws:
+        return Command(kind="ws_ar", query=m_ws.group(1).strip())
+
     # UO-23: AR aging / overdue bills (checked before search).
     if low in AR_WORDS:
         return Command("ar_aging")

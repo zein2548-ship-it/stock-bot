@@ -10,7 +10,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any
 
-from . import branches, db, promptpay
+from . import branches, companies, db, promptpay
 
 QUOTE_EVENT = "quote_event"
 QUOTE_PROFILE_EVENT = "quote_profile"
@@ -569,6 +569,12 @@ async def _build(fields: dict[str, Any], base: dict[str, Any] | None) -> dict[st
         base["branch_code"] = branches.normalize_branch_code(fields.get("branch_code"))
     elif not base.get("branch_code"):
         base["branch_code"] = branches.DEFAULT_BRANCH_CODE
+    await companies.ensure_loaded()
+    if "company_id" in fields or (is_new and not base.get("company_id")):
+        req_cid = str(fields.get("company_id") or "").strip().upper() or None
+        comp = companies.resolve_company(req_cid, base.get("branch_code"))
+        base["company_id"] = comp["company_id"]
+        base["company_snapshot"] = companies.company_snapshot(comp)
     base["totals"] = compute_totals(items, dtype, dval, str(vat_mode))
     return base
 
@@ -577,9 +583,9 @@ async def _lock(conn: Any) -> None:
     await conn.execute("SELECT pg_advisory_xact_lock(hashtext(%s))", ("uo24:quote",))
 
 
-def _next_no(latest: dict[str, dict[str, Any]], issue: str) -> tuple[str, str]:
+def _next_no(latest: dict[str, dict[str, Any]], issue: str, comp: dict[str, Any] | None = None) -> tuple[str, str]:
     d = date.fromisoformat(issue)
-    prefix = f"QT-{d.strftime('%y%m%d')}-"
+    prefix = companies.doc_prefix_str(comp, f"QT-{d.strftime('%y%m%d')}-")
     nums = [int(str(q["quote_no"])[len(prefix):]) for q in latest.values()
             if str(q.get("quote_no") or "").startswith(prefix) and str(q["quote_no"])[len(prefix):].isdigit()]
     ids = [int(k[3:]) for k in latest if k.startswith("QID") and k[3:].isdigit()]
@@ -593,7 +599,7 @@ async def create_quote(fields: dict[str, Any], actor: dict[str, Any], source_id:
         async with conn.transaction():
             await _lock(conn)
             latest = _latest_map(await db._rows_of_type(QUOTE_EVENT, conn))
-            no, qid = _next_no(latest, state["issue_date"])
+            no, qid = _next_no(latest, state["issue_date"], state.get("company_snapshot"))
             state.update({"quote_id": qid, "quote_no": no, "status": "draft", "created_at": now,
                           "created_by": actor.get("username"), "share_token": None, "share_revoked": False,
                           "deleted": False, "duplicated_from": source_id,

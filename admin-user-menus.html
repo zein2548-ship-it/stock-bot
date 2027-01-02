@@ -1,0 +1,324 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🎛️ ตารางสิทธิ์เมนูรายคน (User Menu Matrix)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: wrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .wrap { max-width: 1240px; margin: 14px auto; padding: 0 12px 56px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 12px; }
+  .tab { padding: 7px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; font-size: 12.5px; cursor: pointer; white-space: nowrap; color: #334155; font-family: inherit; }
+  .tab.active { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  .btn { padding: 7px 11px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 12.5px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 4px; font-family: inherit; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .muted { font-size: 12px; color: #64748b; }
+  input, select { padding: 7px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13px; font-family: inherit; }
+  .tbl-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 6px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: middle; }
+  th { background: #f8fafc; font-weight: 700; color: #334155; position: sticky; top: 0; }
+  th.ucell, td.ucell { text-align: center; min-width: 96px; }
+  tr.grp-row td { background: #eff6ff; font-weight: 700; color: #1e3a8a; font-size: 13px; }
+  .tog { border: 0; border-radius: 999px; padding: 4px 10px; font-size: 11.5px; font-weight: 700; cursor: pointer; font-family: inherit; }
+  .tog.on { background: #dcfce7; color: #166534; }
+  .tog.off { background: #f1f5f9; color: #94a3b8; }
+  .tog.lock { background: #e2e8f0; color: #475569; cursor: default; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .b-on { background: #dcfce7; color: #166534; }
+  .b-off { background: #fee2e2; color: #991b1b; }
+  .b-info { background: #dbeafe; color: #1e40af; }
+  .pv-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 10px; }
+  .pv-box { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px; background: #f8fafc; }
+  .pv-box h4 { margin: 0 0 6px; font-size: 13.5px; color: #1e3a8a; }
+  .pv-pill { display: inline-block; background: #fff; border: 1px solid #cbd5e1; border-radius: 8px; padding: 4px 8px; margin: 2px; font-size: 12px; }
+  dialog { border: 0; border-radius: 12px; max-width: 720px; width: 95vw; max-height: 88vh; overflow-y: auto; padding: 16px; box-shadow: 0 12px 32px rgba(0,0,0,.25); }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🎛️ ตารางสิทธิ์เมนูรายคน (User Menu Audit)</h1>
+    <div class="row">
+      <a class="btn" href="/admin/users">👥 จัดการผู้ใช้และกลุ่ม</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบผู้ดูแล</h3>
+    <div class="row">
+      <input id="uName" placeholder="ชื่อผู้ใช้">
+      <input id="uPass" type="password" placeholder="รหัสผ่าน">
+      <button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button>
+    </div>
+  </section>
+
+  <section id="mainApp" hidden>
+    <div class="tabs" id="tabBar">
+      <button class="tab active" data-tab="matrix" type="button">🧩 ตารางสิทธิ์เมนู (Matrix)</button>
+      <button class="tab" data-tab="changelog" type="button">📜 ประวัติการเปลี่ยนแปลงสิทธิ์</button>
+    </div>
+
+    <div id="pane-matrix" class="pane">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <div class="row">
+            <select id="userFilter"><option value="">แสดงผู้ใช้ทุกคน</option></select>
+            <select id="grpFilter"><option value="">แสดงทุกหมวด (6 หมวด)</option></select>
+          </div>
+          <div class="muted">ผู้ใช้แต่ละคนจะเห็นเฉพาะเมนูที่เปิดสิทธิ์ไว้เท่านั้น (ซ่อนเมนูที่ไม่มีสิทธิ์ทั้งหมด)</div>
+        </div>
+        <div class="tbl-wrap">
+          <table id="matrixTbl"><thead></thead><tbody></tbody></table>
+        </div>
+      </div>
+    </div>
+
+    <div id="pane-changelog" class="pane" hidden>
+      <div class="card">
+        <div class="hdr" style="margin-bottom:8px">
+          <h3 style="margin:0">📜 ประวัติการเปิด/ปิดสิทธิ์เมนู</h3>
+          <button class="btn sm" id="refreshLogBtn" type="button">🔄 รีเฟรช</button>
+        </div>
+        <div class="tbl-wrap">
+          <table id="logTbl">
+            <thead><tr><th>วันเวลา (UTC+7)</th><th>ผู้แก้ไข</th><th>ผู้ใช้เป้าหมาย</th><th>รายละเอียดการเปลี่ยนแปลง</th></tr></thead>
+            <tbody></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<dialog id="pvDlg">
+  <div class="hdr" style="margin-bottom:8px">
+    <h3 id="pvTitle" style="margin:0">👁️ ตัวอย่างเมนูในมุมมองผู้ใช้</h3>
+    <button class="btn sm" type="button" onclick="document.getElementById('pvDlg').close()">ปิด</button>
+  </div>
+  <div id="pvBody">กำลังโหลด...</div>
+</dialog>
+
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var matrixData = null;
+
+  function showMsg(txt, ok) {
+    var b = $("alertBox");
+    b.textContent = txt;
+    b.className = "msg " + (ok ? "ok" : "err");
+    b.hidden = false;
+  }
+
+  async function api(url, opts) {
+    var o = Object.assign({ credentials: "same-origin" }, opts || {});
+    o.headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, o.headers || {});
+    var r = await fetch(url, o);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(d.detail || d.message || ("HTTP " + r.status));
+    return d;
+  }
+
+  $("tabBar").addEventListener("click", function (ev) {
+    var btn = ev.target.closest(".tab");
+    if (!btn) return;
+    document.querySelectorAll(".tab").forEach(function (t) { t.classList.remove("active"); });
+    document.querySelectorAll(".pane").forEach(function (p) { p.hidden = true; });
+    btn.classList.add("active");
+    var pane = $("pane-" + btn.getAttribute("data-tab"));
+    if (pane) pane.hidden = false;
+    if (btn.getAttribute("data-tab") === "changelog") loadChangelog();
+  });
+
+  async function openPreview(user) {
+    $("pvTitle").textContent = "👁️ ดูเมนูในมุมมองของ: " + (user.full_name || user.username) + " (" + user.group_label + ")";
+    $("pvBody").innerHTML = "กำลังโหลด...";
+    $("pvDlg").showModal();
+    try {
+      var d = await api("/api/admin/user-menus/preview/" + user.id);
+      var html = '<div class="pv-grid">';
+      // 1. Web Admin Nav
+      html += '<div class="pv-box"><h4>🌐 เมนูหน้าเว็บแอดมิน (' + (d.web_count || 0) + ' เมนู)</h4>';
+      if (!d.nav_groups || !d.nav_groups.length) {
+        html += '<div class="muted">ไม่มีสิทธิ์เข้าเมนูหน้าเว็บ</div>';
+      } else {
+        d.nav_groups.forEach(function (g) {
+          html += '<div style="margin-bottom:6px"><strong style="font-size:12px">' + g.label + '</strong><div>' +
+            g.items.map(function (i) { return '<span class="pv-pill">' + i.label + '</span>'; }).join("") +
+            '</div></div>';
+        });
+      }
+      html += '</div>';
+      // 2. LINE Menu
+      html += '<div class="pv-box"><h4>💬 เมนูใน LINE (' + (d.line_count || 0) + ' ปุ่ม)</h4>';
+      (d.line_sections || []).forEach(function (s) {
+        html += '<div style="margin-bottom:6px"><strong style="font-size:12px">' + s.title + '</strong><div>' +
+          (s.items || []).map(function (i) { return '<span class="pv-pill">' + i.label + '</span>'; }).join("") +
+          '</div></div>';
+      });
+      html += '</div>';
+      // 3. Secretary Grid
+      html += '<div class="pv-box"><h4>🤵 เมนูเลขาส่วนตัว AI</h4>';
+      if (!d.has_secretary) {
+        html += '<div class="muted">ปิดสิทธิ์เลขาส่วนตัว AI (ซ่อนเมนูทั้งหมด)</div>';
+      } else {
+        html += '<div>' + (d.secretary_items || []).map(function (i) {
+          return '<span class="pv-pill">' + (i.icon || "") + " " + i.label + '</span>';
+        }).join("") + '</div>';
+      }
+      html += '</div></div>';
+      $("pvBody").innerHTML = html;
+    } catch (e) {
+      $("pvBody").innerHTML = '<div class="msg err">' + e.message + '</div>';
+    }
+  }
+
+  function renderMatrix() {
+    if (!matrixData) return;
+    var uSel = $("userFilter").value;
+    var gSel = $("grpFilter").value;
+    var users = (matrixData.users || []).filter(function (u) { return !uSel || String(u.id) === uSel; });
+    var groups = (matrixData.groups || []).filter(function (g) { return !gSel || g.key === gSel; });
+
+    var thead = $("matrixTbl").querySelector("thead");
+    var trH = document.createElement("tr");
+    trH.innerHTML = '<th style="min-width:210px">เมนู (แบ่ง 6 หมวด)</th>';
+    users.forEach(function (u) {
+      var th = document.createElement("th");
+      th.className = "ucell";
+      th.innerHTML = '<div>' + (u.full_name || u.username) + '</div><div class="muted" style="font-weight:400">' + u.group_label + '</div>';
+      var bPv = document.createElement("button");
+      bPv.className = "btn sm"; bPv.type = "button"; bPv.style.marginTop = "4px";
+      bPv.textContent = "👁️ ดูมุมมองนี้";
+      bPv.onclick = function () { openPreview(u); };
+      th.appendChild(bPv);
+      trH.appendChild(th);
+    });
+    thead.innerHTML = "";
+    thead.appendChild(trH);
+
+    var tbody = $("matrixTbl").querySelector("tbody");
+    tbody.innerHTML = "";
+    groups.forEach(function (g) {
+      var gtr = document.createElement("tr");
+      gtr.className = "grp-row";
+      gtr.innerHTML = '<td colspan="' + (users.length + 1) + '">' + g.label + '</td>';
+      tbody.appendChild(gtr);
+
+      (g.items || []).forEach(function (item) {
+        var tr = document.createElement("tr");
+        tr.innerHTML = '<td><strong>' + item.label + '</strong><div class="muted">' + item.href +
+          (item.locked ? ' · เฉพาะ Admin' : '') + '</div></td>';
+        users.forEach(function (u) {
+          var td = document.createElement("td");
+          td.className = "ucell";
+          var cell = (u.items && u.items[item.href]) || { visible: false, override: "inherit" };
+          var btn = document.createElement("button");
+          btn.type = "button";
+          if (u.is_admin || item.locked || item.always_on) {
+            btn.className = "tog " + (cell.visible ? "on" : "lock");
+            btn.disabled = true;
+            btn.textContent = cell.visible ? "✅ เห็น" : "🔒 ซ่อน";
+          } else {
+            btn.className = "tog " + (cell.visible ? "on" : "off");
+            btn.textContent = cell.visible ? "✅ เปิด" : "— ซ่อน";
+            btn.onclick = async function () {
+              try {
+                await api("/api/admin/user-menus/toggle", {
+                  method: "POST",
+                  headers: { "Content-Type": "application/json" },
+                  body: JSON.stringify({ user_id: u.id, href: item.href, enabled: !cell.visible }),
+                });
+                showMsg((!cell.visible ? "เปิด" : "ซ่อน") + "เมนู " + item.label + " ให้ " + (u.full_name || u.username) + " แล้ว", true);
+                await loadMatrix();
+              } catch (e) { showMsg(e.message, false); }
+            };
+          }
+          td.appendChild(btn);
+          tr.appendChild(td);
+        });
+        tbody.appendChild(tr);
+      });
+    });
+  }
+
+  async function loadMatrix() {
+    matrixData = await api("/api/admin/user-menus/matrix");
+    var curU = $("userFilter").value;
+    $("userFilter").innerHTML = '<option value="">แสดงผู้ใช้ทุกคน (' + (matrixData.users || []).length + ')</option>' +
+      (matrixData.users || []).map(function (u) {
+        return '<option value="' + u.id + '">' + (u.full_name || u.username) + ' (' + u.group_label + ')</option>';
+      }).join("");
+    $("userFilter").value = curU;
+
+    var curG = $("grpFilter").value;
+    $("grpFilter").innerHTML = '<option value="">แสดงทุกหมวด (6 หมวด)</option>' +
+      (matrixData.groups || []).map(function (g) {
+        return '<option value="' + g.key + '">' + g.label + '</option>';
+      }).join("");
+    $("grpFilter").value = curG;
+    renderMatrix();
+  }
+
+  async function loadChangelog() {
+    try {
+      var d = await api("/api/admin/user-menus/changelog");
+      var tb = $("logTbl").querySelector("tbody");
+      tb.innerHTML = "";
+      (d.entries || []).forEach(function (e) {
+        var tr = document.createElement("tr");
+        tr.innerHTML = "<td>" + e.at + "</td><td><strong>" + e.actor + "</strong></td><td>" + e.target + "</td><td>" + e.summary + "</td>";
+        tb.appendChild(tr);
+      });
+      if (!tb.children.length) {
+        tb.innerHTML = '<tr><td colspan="4" class="muted">ยังไม่มีประวัติการแก้ไขสิทธิ์</td></tr>';
+      }
+    } catch (e) { showMsg(e.message, false); }
+  }
+
+  $("userFilter").addEventListener("change", renderMatrix);
+  $("grpFilter").addEventListener("change", renderMatrix);
+  $("refreshLogBtn").addEventListener("click", loadChangelog);
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("uName").value.trim(), password: $("uPass").value }),
+      });
+      $("loginCard").hidden = true;
+      $("mainApp").hidden = false;
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await loadMatrix();
+    } catch (e) { showMsg(e.message, false); }
+  });
+
+  (async function boot() {
+    try {
+      await loadMatrix();
+      $("mainApp").hidden = false;
+    } catch (e) {
+      $("loginCard").hidden = false;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

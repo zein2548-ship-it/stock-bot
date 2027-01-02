@@ -173,6 +173,12 @@
       $("fCode").disabled = false; $("fCode").value = "";
       $("fName").value = ""; $("fTax").value = ""; $("fPhone").value = ""; $("fAddr").value = "";
       renderWhCheckboxes([]);
+    fetch("/api/admin/companies", { credentials: "same-origin" }).then(function(r){ return r.ok ? r.json() : null; }).then(function(d){
+      if (!d || !d.companies || !$("fDefCompany")) return;
+      $("fDefCompany").innerHTML = '<option value="">(ใช้บริษัทหลัก)</option>' + d.companies.map(function(c){
+        return '<option value="' + c.company_id + '">' + c.name_th + (c.is_default ? ' ⭐' : '') + '</option>';
+      }).join("");
+    }).catch(function(){});
       $("brCancelBtn").hidden = true;
     }
 
@@ -195,6 +201,7 @@
           $("fCode").value = b.code; $("fCode").disabled = true;
           $("fName").value = b.name || ""; $("fTax").value = b.tax_branch_no || "";
           $("fPhone").value = b.phone || ""; $("fAddr").value = b.address || "";
+          if ($("fDefCompany")) $("fDefCompany").value = b.default_company_id || "";
           renderWhCheckboxes(b.warehouse_codes || []);
           $("brCancelBtn").hidden = false;
         });
@@ -235,7 +242,7 @@
       var body = {
         code: $("fCode").value.trim(), name: $("fName").value.trim(),
         tax_branch_no: $("fTax").value.trim(), phone: $("fPhone").value.trim(),
-        address: $("fAddr").value.trim(), warehouse_codes: whs,
+        address: $("fAddr").value.trim(), warehouse_codes: whs, default_company_id: $("fDefCompany") ? $("fDefCompany").value : "",
       };
       try {
         if (editingCode) {

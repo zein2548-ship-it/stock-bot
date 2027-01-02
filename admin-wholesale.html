@@ -1,0 +1,753 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🏭 ระบบขายส่งและลูกหนี้การค้า</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: wrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .wrap { max-width: 1200px; margin: 14px auto; padding: 0 12px 56px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .tabs { display: flex; gap: 6px; overflow-x: auto; padding-bottom: 6px; margin-bottom: 12px; }
+  .tab { padding: 7px 11px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; font-size: 12.5px; cursor: pointer; white-space: nowrap; color: #334155; font-family: inherit; }
+  .tab.active { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: #fff; border-radius: 10px; padding: 12px; border: 1px solid #e2e8f0; }
+  .kpi .lbl { font-size: 12px; color: #64748b; }
+  .kpi .val { font-size: 19px; font-weight: 700; color: #1e3a8a; margin-top: 3px; }
+  .kpi.warn .val { color: #dc2626; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 8px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 3px; }
+  input, select, textarea { width: 100%; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; font-family: inherit; }
+  .btn { padding: 7px 11px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 12.5px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 4px; font-family: inherit; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.amber { background: #d97706; color: #fff; border-color: #d97706; }
+  .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .msg.warn { background: #fef3c7; color: #92400e; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th, td { padding: 7px 6px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-weight: 700; color: #334155; }
+  .tbl-wrap { overflow-x: auto; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .b-ok { background: #dcfce7; color: #166534; }
+  .b-warn { background: #fef3c7; color: #92400e; }
+  .b-err { background: #fee2e2; color: #991b1b; }
+  .b-info { background: #dbeafe; color: #1e40af; }
+  .muted { font-size: 12px; color: #64748b; }
+  dialog { border: 0; border-radius: 12px; max-width: 520px; width: 94vw; padding: 16px; box-shadow: 0 12px 32px rgba(0,0,0,.22); }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🏭 ระบบขายส่งและลูกหนี้การค้า (Wholesale ERP)</h1>
+    <div class="row">
+      <a class="btn" href="/admin/companies">🏛️ หัวบิลบริษัท</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบ</h3>
+    <div class="grid">
+      <div><label for="uName">ชื่อผู้ใช้</label><input id="uName"></div>
+      <div><label for="uPass">รหัสผ่าน</label><input id="uPass" type="password"></div>
+      <div style="align-self:end"><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+    </div>
+  </section>
+
+  <section id="mainApp" hidden>
+    <div class="tabs" id="tabBar">
+      <button class="tab active" data-tab="dash" type="button">📊 แดชบอร์ด &amp; AR Aging</button>
+      <button class="tab" data-tab="orders" type="button">📝 ใบสั่งขาย (SO)</button>
+      <button class="tab" data-tab="deliveries" type="button">🚚 ใบส่งของ (DO)</button>
+      <button class="tab" data-tab="invoices" type="button">🧾 ใบแจ้งหนี้ (INV)</button>
+      <button class="tab" data-tab="billings" type="button">📑 ใบวางบิล (BN)</button>
+      <button class="tab" data-tab="receipts" type="button">💵 ใบเสร็จรับเงิน (REC)</button>
+      <button class="tab" data-tab="notes" type="button">⚖️ ลดหนี้/เพิ่มหนี้</button>
+      <button class="tab" data-tab="customers" type="button">👥 ลูกค้า &amp; ราคาส่ง</button>
+    </div>
+
+    <!-- TAB 1: DASHBOARD -->
+    <div id="pane-dash" class="pane">
+      <div class="kpis" id="kpiGrid"></div>
+      <div class="card">
+        <h3 style="margin:0 0 8px">⏳ รายงานอายุลูกหนี้ (AR Aging)</h3>
+        <div class="kpis" id="agingGrid"></div>
+      </div>
+      <div class="card" id="overLimitCard" hidden>
+        <h3 style="margin:0 0 8px;color:#dc2626">⚠️ ลูกค้าที่มียอดค้างเกินวงเงินเครดิต</h3>
+        <div id="overLimitList"></div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px">📋 ใบแจ้งหนี้ค้างชำระ</h3>
+        <div class="tbl-wrap"><table id="openInvTbl"><thead><tr><th>เลขที่</th><th>ลูกค้า</th><th>ครบกำหนด</th><th>สถานะ</th><th>ยอดค้าง</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 2: ORDERS -->
+    <div id="pane-orders" class="pane" hidden>
+      <div class="card" data-perm="wholesale.sell">
+        <div class="hdr" style="margin-bottom:8px">
+          <h3 style="margin:0">➕ สร้างใบสั่งขาย (SO)</h3>
+          <button class="btn" id="convertQuoteBtn" type="button">📄 ดึงจากใบเสนอราคา</button>
+        </div>
+        <div class="grid">
+          <div><label>หัวบิลบริษัท</label><select id="soCompany"></select></div>
+          <div><label>ลูกค้าขายส่ง *</label><select id="soCustomer"></select></div>
+          <div><label>คลังตัดสต๊อก</label><select id="soWarehouse"></select></div>
+          <div><label>ภาษี VAT</label><select id="soVat"><option value="exclude">แยก VAT 7%</option><option value="include">รวม VAT 7%</option><option value="none">ไม่มี VAT</option></select></div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <select id="soProdPick" style="flex:2;min-width:180px"></select>
+          <input id="soQty" type="number" min="1" value="1" style="width:80px" placeholder="จำนวน">
+          <input id="soPrice" type="number" step="0.01" style="width:110px" placeholder="ราคา/หน่วย">
+          <button class="btn" id="soAddItemBtn" type="button">➕ เพิ่มรายการ</button>
+        </div>
+        <div class="tbl-wrap" style="margin-top:8px"><table id="soItemsTbl"><thead><tr><th>สินค้า</th><th>จำนวน</th><th>ราคา/หน่วย</th><th>รวม</th><th></th></tr></thead><tbody></tbody></table></div>
+        <div class="row" style="margin-top:10px;justify-content:space-between">
+          <div id="soTotalLbl" style="font-weight:700;color:#1e3a8a">รวม: 0.00 บาท</div>
+          <button class="btn primary" id="soSaveBtn" type="button">💾 บันทึกใบสั่งขาย</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px">รายการใบสั่งขาย (SO)</h3>
+        <div class="tbl-wrap"><table id="soListTbl"><thead><tr><th>เลขที่ SO</th><th>บริษัท</th><th>ลูกค้า</th><th>ยอดสุทธิ</th><th>สถานะ</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 3: DELIVERIES -->
+    <div id="pane-deliveries" class="pane" hidden>
+      <div class="card">
+        <h3 style="margin:0 0 8px">🚚 รายการใบส่งของ (DO) — ตัดสต๊อกจริง</h3>
+        <div class="tbl-wrap"><table id="doListTbl"><thead><tr><th>เลขที่ DO</th><th>อ้างอิง SO</th><th>ลูกค้า</th><th>คลัง</th><th>วันที่</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 4: INVOICES -->
+    <div id="pane-invoices" class="pane" hidden>
+      <div class="card">
+        <div class="hdr" style="margin-bottom:8px">
+          <h3 style="margin:0">🧾 ใบแจ้งหนี้ / ใบกำกับภาษี (INV)</h3>
+          <button class="btn primary" id="makeBillingBtn" type="button" data-perm="wholesale.sell">📑 รวมใบที่เลือกเป็นใบวางบิล</button>
+        </div>
+        <div class="tbl-wrap"><table id="invListTbl"><thead><tr><th>เลือก</th><th>เลขที่ INV</th><th>ลูกค้า</th><th>ครบกำหนด</th><th>ยอดสุทธิ</th><th>ค้างชำระ</th><th>สถานะ</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 5: BILLINGS -->
+    <div id="pane-billings" class="pane" hidden>
+      <div class="card">
+        <h3 style="margin:0 0 8px">📑 รายการใบวางบิล (BN)</h3>
+        <div class="tbl-wrap"><table id="bnListTbl"><thead><tr><th>เลขที่ BN</th><th>ลูกค้า</th><th>จำนวนใบ</th><th>นัดชำระ</th><th>ยอดรวม</th><th>สถานะ</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 6: RECEIPTS -->
+    <div id="pane-receipts" class="pane" hidden>
+      <div class="card">
+        <h3 style="margin:0 0 8px">💵 รายการใบเสร็จรับเงิน (REC)</h3>
+        <div class="tbl-wrap"><table id="recListTbl"><thead><tr><th>เลขที่ REC</th><th>ลูกค้า</th><th>วันที่</th><th>วิธีชำระ</th><th>ตัดหนี้</th><th>WHT</th><th>รับสุทธิ</th><th>PDF</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 7: CREDIT / DEBIT NOTES -->
+    <div id="pane-notes" class="pane" hidden>
+      <div class="card">
+        <h3 style="margin:0 0 8px">⚖️ ใบลดหนี้ (CN) / ใบเพิ่มหนี้ (DN)</h3>
+        <div class="tbl-wrap"><table id="noteListTbl"><thead><tr><th>เลขที่</th><th>ประเภท</th><th>อ้างอิง INV</th><th>ลูกค้า</th><th>เหตุผล</th><th>ยอดสุทธิ</th><th>คืนสต๊อก</th><th>PDF</th></tr></thead><tbody></tbody></table></div>
+      </div>
+    </div>
+
+    <!-- TAB 8: CUSTOMERS & PRICE TIERS -->
+    <div id="pane-customers" class="pane" hidden>
+      <div class="card" data-perm="wholesale.sell">
+        <h3 style="margin:0 0 8px">➕ เพิ่ม / แก้ไขลูกค้าขายส่ง</h3>
+        <input type="hidden" id="cId">
+        <div class="grid">
+          <div><label>ชื่อลูกค้า / บริษัท *</label><input id="cName" placeholder="บจก. ค้าส่งสุขภัณฑ์"></div>
+          <div><label>ผู้ติดต่อ</label><input id="cContact"></div>
+          <div><label>เบอร์โทร</label><input id="cPhone"></div>
+          <div><label>เลขผู้เสียภาษี 13 หลัก</label><input id="cTax" maxlength="17"></div>
+          <div><label>เครดิตเทอม (วัน)</label><input id="cTerm" type="number" value="30"></div>
+          <div><label>วงเงินเครดิต (บาท)</label><input id="cLimit" type="number" value="100000"></div>
+          <div>
+            <label>ระดับราคาขายส่ง</label>
+            <select id="cTier">
+              <option value="tier1">ราคาส่ง 1</option>
+              <option value="tier2">ราคาส่ง 2</option>
+              <option value="tier3">ราคาส่ง 3</option>
+              <option value="percent">ส่วนลด % จากราคาปลีก</option>
+              <option value="retail">ราคาปลีกปกติ</option>
+            </select>
+          </div>
+          <div><label>ส่วนลด % (เมื่อเลือกส่วนลด %)</label><input id="cDisc" type="number" step="0.5" value="0"></div>
+        </div>
+        <div style="margin-top:8px"><label>ที่อยู่</label><textarea id="cAddr" rows="2"></textarea></div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn primary" id="cSaveBtn" type="button">💾 บันทึกลูกค้า</button>
+          <button class="btn" id="cClearBtn" type="button">ล้างฟอร์ม</button>
+        </div>
+      </div>
+      <div class="card">
+        <h3 style="margin:0 0 8px">รายชื่อลูกค้าขายส่ง</h3>
+        <div class="tbl-wrap"><table id="custTbl"><thead><tr><th>รหัส</th><th>ชื่อลูกค้า</th><th>เครดิต</th><th>วงเงิน</th><th>ระดับราคา</th><th>จัดการ</th></tr></thead><tbody></tbody></table></div>
+      </div>
+      <div class="card" data-perm="wholesale.approve">
+        <h3 style="margin:0 0 8px">🏷️ ตั้งราคาส่ง 3 ระดับต่อสินค้า</h3>
+        <div class="grid">
+          <div><label>เลือกสินค้า</label><select id="ptProd"></select></div>
+          <div><label>ราคาส่ง 1 (บาท)</label><input id="pt1" type="number" step="0.01"></div>
+          <div><label>ราคาส่ง 2 (บาท)</label><input id="pt2" type="number" step="0.01"></div>
+          <div><label>ราคาส่ง 3 (บาท)</label><input id="pt3" type="number" step="0.01"></div>
+        </div>
+        <div class="row" style="margin-top:8px">
+          <button class="btn primary" id="ptSaveBtn" type="button">💾 บันทึกราคาส่ง</button>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<!-- Payment Modal -->
+<dialog id="payDlg">
+  <h3 style="margin:0 0 8px">💵 บันทึกรับชำระเงิน (ใบเสร็จรับเงิน)</h3>
+  <div id="payInfo" class="muted" style="margin-bottom:8px"></div>
+  <input type="hidden" id="payInvId">
+  <input type="hidden" id="payBnId">
+  <div class="grid">
+    <div><label>ยอดตัดชำระ (บาท)</label><input id="payAmt" type="number" step="0.01"></div>
+    <div><label>วิธีรับชำระ</label><select id="payMethod"><option value="transfer">โอนเงิน</option><option value="cash">เงินสด</option><option value="cheque">เช็ค</option></select></div>
+    <div><label>หัก ณ ที่จ่าย (WHT)</label><select id="payWht"><option value="0">ไม่มี (0%)</option><option value="1">1% (ค่าขนส่ง)</option><option value="3">3% (ค่าบริการ/รับเหมา)</option></select></div>
+    <div><label>ธนาคาร / หมายเหตุ</label><input id="payBank" placeholder="กสิกรไทย / เลขเช็ค"></div>
+  </div>
+  <div class="row" style="margin-top:12px;justify-content:flex-end">
+    <button class="btn" type="button" onclick="document.getElementById('payDlg').close()">ยกเลิก</button>
+    <button class="btn green" id="paySubmitBtn" type="button">✅ ออกใบเสร็จรับเงิน</button>
+  </div>
+</dialog>
+
+<!-- Credit/Debit Note Modal -->
+<dialog id="noteDlg">
+  <h3 style="margin:0 0 8px">⚖️ ออกใบลดหนี้ / ใบเพิ่มหนี้</h3>
+  <div id="noteInfo" class="muted" style="margin-bottom:8px"></div>
+  <input type="hidden" id="noteInvId">
+  <div class="grid">
+    <div><label>ประเภท</label><select id="noteType"><option value="credit">ใบลดหนี้ (CN)</option><option value="debit">ใบเพิ่มหนี้ (DN)</option></select></div>
+    <div><label>จำนวนสินค้า</label><input id="noteQty" type="number" min="1" value="1"></div>
+    <div><label>ราคาต่อหน่วย (บาท)</label><input id="notePrice" type="number" step="0.01"></div>
+  </div>
+  <div style="margin-top:8px"><label>เหตุผล *</label><input id="noteReason" placeholder="เช่น สินค้าชำรุด / รับคืนสินค้า / ปรับราคา"></div>
+  <div style="margin-top:8px">
+    <label style="display:inline-flex;align-items:center;gap:6px;cursor:pointer">
+      <input type="checkbox" id="noteReturnStock" style="width:auto" checked> รับคืนสต๊อกเข้าคลังพักสินค้า (WH-RTN)
+    </label>
+  </div>
+  <div class="row" style="margin-top:12px;justify-content:flex-end">
+    <button class="btn" type="button" onclick="document.getElementById('noteDlg').close()">ยกเลิก</button>
+    <button class="btn primary" id="noteSubmitBtn" type="button">💾 ออกเอกสาร</button>
+  </div>
+</dialog>
+
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var fmt = function (n) { return Number(n || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); };
+  var state = { companies: [], customers: [], catalog: [], warehouses: [], soItems: [], invoices: [] };
+
+  function showMsg(txt, kind) {
+    var b = $("alertBox");
+    b.textContent = txt;
+    b.className = "msg " + (kind || "ok");
+    b.hidden = false;
+  }
+
+  async function api(url, opts) {
+    var o = Object.assign({ credentials: "same-origin" }, opts || {}); o.headers = Object.assign({ "X-Requested-With": "stockbot-admin" }, o.headers || {}); var r = await fetch(url, o);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) throw new Error(d.detail || d.message || ("HTTP " + r.status));
+    return d;
+  }
+
+  // Tab switching
+  $("tabBar").addEventListener("click", function (ev) {
+    var btn = ev.target.closest(".tab");
+    if (!btn) return;
+    document.querySelectorAll(".tab").forEach(function (t) { t.classList.remove("active"); });
+    document.querySelectorAll(".pane").forEach(function (p) { p.hidden = true; });
+    btn.classList.add("active");
+    var pane = $("pane-" + btn.getAttribute("data-tab"));
+    if (pane) pane.hidden = false;
+  });
+
+  function renderSoItems() {
+    var tb = $("soItemsTbl").querySelector("tbody");
+    tb.innerHTML = "";
+    var tot = 0;
+    state.soItems.forEach(function (it, idx) {
+      var lt = Number(it.qty) * Number(it.unit_price);
+      tot += lt;
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td>" + (it.sku ? "[" + it.sku + "] " : "") + it.name + "</td>" +
+        "<td>" + it.qty + " " + (it.unit || "") + "</td>" +
+        "<td>" + fmt(it.unit_price) + "</td>" +
+        "<td><strong>" + fmt(lt) + "</strong></td>" +
+        '<td><button class="btn sm" type="button">✕</button></td>';
+      tr.querySelector("button").onclick = function () { state.soItems.splice(idx, 1); renderSoItems(); };
+      tb.appendChild(tr);
+    });
+    $("soTotalLbl").textContent = "รวมก่อนภาษี: " + fmt(tot) + " บาท";
+  }
+
+  function openPayDialog(inv, bn) {
+    $("payInvId").value = inv ? inv.invoice_id : "";
+    $("payBnId").value = bn ? bn.billing_id : "";
+    if (bn) {
+      $("payInfo").textContent = "ชำระใบวางบิล " + bn.billing_no + " (" + (bn.customer_snapshot && bn.customer_snapshot.name || "") + ")";
+      $("payAmt").value = Number(bn.total_amount || 0).toFixed(2);
+    } else if (inv) {
+      $("payInfo").textContent = "ชำระใบแจ้งหนี้ " + inv.invoice_no + " (ยอดค้าง " + fmt(inv.remaining_amount) + " บาท)";
+      $("payAmt").value = Number(inv.remaining_amount || 0).toFixed(2);
+    }
+    $("payWht").value = "0";
+    $("payBank").value = "";
+    $("payDlg").showModal();
+  }
+
+  function openNoteDialog(inv) {
+    $("noteInvId").value = inv.invoice_id;
+    $("noteInfo").textContent = "อ้างอิงใบแจ้งหนี้ " + inv.invoice_no + " (" + (inv.customer_snapshot && inv.customer_snapshot.name || "") + ")";
+    var first = (inv.items && inv.items[0]) || {};
+    $("noteQty").value = 1;
+    $("notePrice").value = Number(first.unit_price || inv.grand_total || 0).toFixed(2);
+    $("noteReason").value = "";
+    $("noteDlg").showModal();
+  }
+
+  async function loadAll() {
+    var [dash, comps, custs, whs, cat, orders, delivs, invs, bns, recs, notes] = await Promise.all([
+      api("/api/admin/wholesale/dashboard"),
+      api("/api/admin/companies"),
+      api("/api/admin/wholesale/customers?include_inactive=1"),
+      api("/api/admin/wholesale/warehouses"),
+      api("/api/admin/wholesale/catalog"),
+      api("/api/admin/wholesale/orders"),
+      api("/api/admin/wholesale/deliveries"),
+      api("/api/admin/wholesale/invoices"),
+      api("/api/admin/wholesale/billings"),
+      api("/api/admin/wholesale/receipts"),
+      api("/api/admin/wholesale/notes"),
+    ]);
+
+    state.companies = comps.companies || [];
+    state.customers = custs.customers || [];
+    state.catalog = cat.items || [];
+    state.warehouses = (whs.warehouses || []).filter(function (w) { return w.is_active && String(w.code).toUpperCase() !== "WH-RTN"; });
+    state.invoices = invs.invoices || [];
+
+    // Populate selectors
+    $("soCompany").innerHTML = state.companies.map(function (c) {
+      return '<option value="' + c.company_id + '">' + c.name_th + (c.doc_prefix ? " (" + c.doc_prefix + ")" : "") + "</option>";
+    }).join("");
+    $("soCustomer").innerHTML = '<option value="">-- เลือกลูกค้า --</option>' + state.customers.map(function (c) {
+      return '<option value="' + c.customer_id + '">' + c.name + " (" + c.price_tier_label + " · เครดิต " + c.credit_term_days + " วัน)</option>";
+    }).join("");
+    $("soWarehouse").innerHTML = state.warehouses.map(function (w) {
+      return '<option value="' + w.code + '">' + w.code + " — " + w.name + "</option>";
+    }).join("");
+    var prodOpts = state.catalog.map(function (p) {
+      return '<option value="' + p.product_id + '">[' + p.sku + "] " + p.name + " (พร้อมขาย " + p.available_qty + " · " + fmt(p.effective_price) + "บ.)</option>";
+    }).join("");
+    $("soProdPick").innerHTML = prodOpts;
+    $("ptProd").innerHTML = prodOpts;
+    if (state.catalog[0]) $("soPrice").value = Number(state.catalog[0].effective_price || 0).toFixed(2);
+
+    // Dashboard KPIs
+    var d = dash.dashboard || {};
+    $("kpiGrid").innerHTML =
+      '<div class="kpi"><div class="lbl">ยอดลูกหนี้ค้างชำระรวม</div><div class="val">' + fmt(d.total_outstanding) + ' ฿</div></div>' +
+      '<div class="kpi warn"><div class="lbl">ยอดเกินกำหนดชำระ</div><div class="val">' + fmt(d.total_overdue) + ' ฿</div></div>' +
+      '<div class="kpi"><div class="lbl">ใบแจ้งหนี้ค้างชำระ</div><div class="val">' + (d.open_invoice_count || 0) + ' ใบ</div></div>' +
+      '<div class="kpi"><div class="lbl">ใบสั่งขายรอส่งของ</div><div class="val">' + (d.pending_order_count || 0) + ' ใบ</div></div>' +
+      '<div class="kpi' + ((d.over_limit_count || 0) > 0 ? ' warn' : '') + '"><div class="lbl">ลูกค้าเกินวงเงิน</div><div class="val">' + (d.over_limit_count || 0) + ' ราย</div></div>';
+
+    var bks = d.aging_buckets || {};
+    $("agingGrid").innerHTML = ["current", "1_30", "31_60", "61_90", "90_plus"].map(function (k) {
+      var b = bks[k] || { label: k, count: 0, amount: 0 };
+      return '<div class="kpi' + (k !== "current" && b.amount > 0 ? ' warn' : '') + '"><div class="lbl">' + b.label + ' (' + b.count + ' ใบ)</div><div class="val">' + fmt(b.amount) + ' ฿</div></div>';
+    }).join("");
+
+    var ol = d.over_limit_customers || [];
+    $("overLimitCard").hidden = !ol.length;
+    $("overLimitList").innerHTML = ol.map(function (c) {
+      return '<div class="msg warn">⚠️ <strong>' + c.name + '</strong>: ค้าง ' + fmt(c.outstanding) + ' ฿ / วงเงิน ' + fmt(c.credit_limit) + ' ฿</div>';
+    }).join("");
+
+    // Open invoices table on dashboard
+    var otb = $("openInvTbl").querySelector("tbody");
+    otb.innerHTML = "";
+    (d.open_invoices || []).forEach(function (i) {
+      var tr = document.createElement("tr");
+      var badge = i.days_overdue > 0 ? '<span class="badge b-err">เกิน ' + i.days_overdue + ' วัน</span>' : '<span class="badge b-info">ยังไม่ครบกำหนด</span>';
+      tr.innerHTML = "<td><strong>" + i.invoice_no + "</strong></td><td>" + i.customer_name + "</td><td>" + i.due_date + "</td><td>" + badge + "</td><td><strong>" + fmt(i.remaining_amount) + "</strong></td><td></td>";
+      var btn = document.createElement("button");
+      btn.className = "btn sm green"; btn.type = "button"; btn.textContent = "💵 รับชำระ";
+      btn.onclick = function () { openPayDialog(i, null); };
+      tr.lastChild.appendChild(btn);
+      otb.appendChild(tr);
+    });
+
+    // Orders table
+    var stb = $("soListTbl").querySelector("tbody");
+    stb.innerHTML = "";
+    (orders.orders || []).forEach(function (o) {
+      var tr = document.createElement("tr");
+      var cw = o.credit_warning && o.credit_warning.exceeded ? ' <span class="badge b-err">เกินวงเงิน</span>' : "";
+      tr.innerHTML = "<td><strong>" + o.order_no + "</strong>" + (o.quote_no ? '<div class="muted">จาก ' + o.quote_no + "</div>" : "") + "</td>" +
+        "<td>" + ((o.company_snapshot && o.company_snapshot.name_th) || o.company_id) + "</td>" +
+        "<td>" + ((o.customer_snapshot && o.customer_snapshot.name) || o.customer_id) + cw + "</td>" +
+        "<td><strong>" + fmt(o.grand_total) + "</strong></td>" +
+        '<td><span class="badge b-info">' + o.status + "</span></td><td></td>";
+      var td = tr.lastChild;
+      if (o.status !== "delivered" && o.status !== "cancelled") {
+        var bDo = document.createElement("button");
+        bDo.className = "btn sm primary"; bDo.type = "button"; bDo.textContent = "🚚 ส่งของ (DO)";
+        bDo.onclick = async function () {
+          try {
+            var res = await api("/api/admin/wholesale/orders/" + o.order_id + "/deliver", {
+              method: "POST", headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ warehouse_code: o.warehouse_code }),
+            });
+            showMsg("ออกใบส่งของ " + res.delivery.delivery_no + " และตัดสต๊อกเรียบร้อย", "ok");
+            await loadAll();
+          } catch (e) { showMsg(e.message, "err"); }
+        };
+        td.appendChild(bDo);
+      }
+      var bInv = document.createElement("button");
+      bInv.className = "btn sm green"; bInv.type = "button"; bInv.textContent = "🧾 ออกใบแจ้งหนี้";
+      bInv.style.marginLeft = "4px";
+      bInv.onclick = async function () {
+        try {
+          var res = await api("/api/admin/wholesale/invoices", {
+            method: "POST", headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ order_id: o.order_id }),
+          });
+          showMsg("ออกใบแจ้งหนี้ " + res.invoice.invoice_no + " สำเร็จ", "ok");
+          await loadAll();
+        } catch (e) { showMsg(e.message, "err"); }
+      };
+      td.appendChild(bInv);
+      var aPdf = document.createElement("a");
+      aPdf.className = "btn sm"; aPdf.style.marginLeft = "4px"; aPdf.target = "_blank";
+      aPdf.href = "/api/admin/wholesale/pdf/so/" + o.order_id; aPdf.textContent = "📄 PDF";
+      td.appendChild(aPdf);
+      stb.appendChild(tr);
+    });
+
+    // Deliveries table
+    var dtb = $("doListTbl").querySelector("tbody");
+    dtb.innerHTML = "";
+    (delivs.deliveries || []).forEach(function (doRec) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td><strong>" + doRec.delivery_no + "</strong></td><td>" + doRec.order_no + "</td><td>" +
+        ((doRec.customer_snapshot && doRec.customer_snapshot.name) || "-") + "</td><td>" + doRec.warehouse_code + "</td><td>" + doRec.delivery_date +
+        '</td><td><a class="btn sm" target="_blank" href="/api/admin/wholesale/pdf/do/' + doRec.delivery_id + '">📄 PDF</a></td>';
+      dtb.appendChild(tr);
+    });
+
+    // Invoices table
+    var itb = $("invListTbl").querySelector("tbody");
+    itb.innerHTML = "";
+    state.invoices.forEach(function (inv) {
+      var tr = document.createElement("tr");
+      var canPay = inv.status === "unpaid" || inv.status === "partial";
+      tr.innerHTML = '<td>' + (canPay ? '<input type="checkbox" class="invChk" value="' + inv.invoice_id + '" style="width:auto">' : "") + '</td>' +
+        "<td><strong>" + inv.invoice_no + "</strong></td>" +
+        "<td>" + ((inv.customer_snapshot && inv.customer_snapshot.name) || "-") + "</td>" +
+        "<td>" + inv.due_date + "</td><td>" + fmt(inv.grand_total) + "</td><td><strong>" + fmt(inv.remaining_amount) + "</strong></td>" +
+        '<td><span class="badge ' + (inv.status === "paid" ? "b-ok" : "b-warn") + '">' + inv.status + "</span></td><td></td>";
+      var td = tr.lastChild;
+      if (canPay) {
+        var bPay = document.createElement("button");
+        bPay.className = "btn sm green"; bPay.type = "button"; bPay.textContent = "💵 รับชำระ";
+        bPay.onclick = function () { openPayDialog(inv, null); };
+        td.appendChild(bPay);
+      }
+      var bNote = document.createElement("button");
+      bNote.className = "btn sm amber"; bNote.type = "button"; bNote.textContent = "⚖️ CN/DN";
+      bNote.style.marginLeft = "4px";
+      bNote.onclick = function () { openNoteDialog(inv); };
+      td.appendChild(bNote);
+      var aPdf = document.createElement("a");
+      aPdf.className = "btn sm"; aPdf.style.marginLeft = "4px"; aPdf.target = "_blank";
+      aPdf.href = "/api/admin/wholesale/pdf/inv/" + inv.invoice_id; aPdf.textContent = "📄 PDF";
+      td.appendChild(aPdf);
+      itb.appendChild(tr);
+    });
+
+    // Billings table
+    var btb = $("bnListTbl").querySelector("tbody");
+    btb.innerHTML = "";
+    (bns.billings || []).forEach(function (bn) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td><strong>" + bn.billing_no + "</strong></td><td>" + ((bn.customer_snapshot && bn.customer_snapshot.name) || "-") +
+        "</td><td>" + ((bn.invoice_rows && bn.invoice_rows.length) || 0) + " ใบ</td><td>" + bn.due_date + "</td><td><strong>" + fmt(bn.total_amount) +
+        '</strong></td><td><span class="badge ' + (bn.status === "paid" ? "b-ok" : "b-warn") + '">' + bn.status + "</span></td><td></td>";
+      var td = tr.lastChild;
+      if (bn.status !== "paid") {
+        var bp = document.createElement("button");
+        bp.className = "btn sm green"; bp.type = "button"; bp.textContent = "💵 รับชำระ";
+        bp.onclick = function () { openPayDialog(null, bn); };
+        td.appendChild(bp);
+      }
+      var ap = document.createElement("a");
+      ap.className = "btn sm"; ap.style.marginLeft = "4px"; ap.target = "_blank";
+      ap.href = "/api/admin/wholesale/pdf/bn/" + bn.billing_id; ap.textContent = "📄 PDF";
+      td.appendChild(ap);
+      btb.appendChild(tr);
+    });
+
+    // Receipts table
+    var rtb = $("recListTbl").querySelector("tbody");
+    rtb.innerHTML = "";
+    (recs.receipts || []).forEach(function (r) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td><strong>" + r.receipt_no + "</strong></td><td>" + ((r.customer_snapshot && r.customer_snapshot.name) || "-") +
+        "</td><td>" + r.payment_date + "</td><td>" + (r.payment_method_label || r.payment_method) + "</td><td>" + fmt(r.gross_paid) +
+        "</td><td>" + fmt(r.wht_amount) + " (" + (r.wht_rate || 0) + "%)</td><td><strong>" + fmt(r.net_received) +
+        '</strong></td><td><a class="btn sm" target="_blank" href="/api/admin/wholesale/pdf/rec/' + r.receipt_id + '">📄 PDF</a></td>';
+      rtb.appendChild(tr);
+    });
+
+    // Notes table
+    var ntb = $("noteListTbl").querySelector("tbody");
+    ntb.innerHTML = "";
+    (notes.notes || []).forEach(function (n) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td><strong>" + n.note_no + "</strong></td><td>" + n.note_type_label + "</td><td>" + n.invoice_no + "</td><td>" +
+        ((n.customer_snapshot && n.customer_snapshot.name) || "-") + "</td><td>" + n.reason + "</td><td><strong>" + fmt(n.grand_total) +
+        "</strong></td><td>" + (n.return_to_stock ? "✅ " + (n.return_warehouse_code || "WH-RTN") : "-") +
+        '</td><td><a class="btn sm" target="_blank" href="/api/admin/wholesale/pdf/note/' + n.note_id + '">📄 PDF</a></td>';
+      ntb.appendChild(tr);
+    });
+
+    // Customers table
+    var ctb = $("custTbl").querySelector("tbody");
+    ctb.innerHTML = "";
+    state.customers.forEach(function (c) {
+      var tr = document.createElement("tr");
+      tr.innerHTML = "<td><strong>" + c.customer_id + "</strong></td><td>" + c.name + (c.tax_id ? '<div class="muted">Tax: ' + c.tax_id + "</div>" : "") +
+        "</td><td>" + c.credit_term_days + " วัน</td><td>" + fmt(c.credit_limit) + "</td><td>" + (c.price_tier_label || c.price_tier) + "</td><td></td>";
+      var bEdit = document.createElement("button");
+      bEdit.className = "btn sm"; bEdit.type = "button"; bEdit.textContent = "✏️ แก้ไข";
+      bEdit.onclick = function () {
+        $("cId").value = c.customer_id; $("cName").value = c.name || ""; $("cContact").value = c.contact_name || "";
+        $("cPhone").value = c.phone || ""; $("cTax").value = c.tax_id || ""; $("cTerm").value = c.credit_term_days || 30;
+        $("cLimit").value = c.credit_limit || 0; $("cTier").value = c.price_tier || "retail"; $("cDisc").value = c.discount_percent || 0;
+        $("cAddr").value = c.address || "";
+      };
+      tr.lastChild.appendChild(bEdit);
+      ctb.appendChild(tr);
+    });
+  }
+
+  // Reload catalog price when customer changes
+  $("soCustomer").addEventListener("change", async function () {
+    var cid = $("soCustomer").value;
+    try {
+      var cat = await api("/api/admin/wholesale/catalog?customer_id=" + encodeURIComponent(cid));
+      state.catalog = cat.items || [];
+      $("soProdPick").innerHTML = state.catalog.map(function (p) {
+        return '<option value="' + p.product_id + '">[' + p.sku + "] " + p.name + " (พร้อมขาย " + p.available_qty + " · " + fmt(p.effective_price) + "บ.)</option>";
+      }).join("");
+      if (state.catalog[0]) $("soPrice").value = Number(state.catalog[0].effective_price || 0).toFixed(2);
+    } catch (_) {}
+  });
+  $("soProdPick").addEventListener("change", function () {
+    var pid = Number($("soProdPick").value);
+    var p = state.catalog.find(function (x) { return x.product_id === pid; });
+    if (p) $("soPrice").value = Number(p.effective_price || 0).toFixed(2);
+  });
+  $("soAddItemBtn").addEventListener("click", function () {
+    var pid = Number($("soProdPick").value);
+    var p = state.catalog.find(function (x) { return x.product_id === pid; });
+    if (!p) return;
+    state.soItems.push({
+      product_id: p.product_id, sku: p.sku, name: p.name, unit: p.unit,
+      qty: Math.max(1, Number($("soQty").value || 1)),
+      unit_price: Number($("soPrice").value || p.effective_price || 0),
+    });
+    renderSoItems();
+  });
+
+  $("soSaveBtn").addEventListener("click", async function () {
+    try {
+      var res = await api("/api/admin/wholesale/orders", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          company_id: $("soCompany").value,
+          customer_id: $("soCustomer").value,
+          warehouse_code: $("soWarehouse").value,
+          vat_mode: $("soVat").value,
+          items: state.soItems,
+        }),
+      });
+      state.soItems = []; renderSoItems();
+      var cw = res.order && res.order.credit_warning;
+      if (cw && cw.exceeded) showMsg("สร้าง " + res.order.order_no + " แล้ว — " + cw.message, "warn");
+      else showMsg("สร้างใบสั่งขาย " + res.order.order_no + " สำเร็จ", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("convertQuoteBtn").addEventListener("click", async function () {
+    var qid = window.prompt("กรุณากรอกรหัสใบเสนอราคา (เช่น QID00001):");
+    if (!qid) return;
+    try {
+      var res = await api("/api/admin/wholesale/orders/from-quote/" + encodeURIComponent(qid.trim()), {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ warehouse_code: $("soWarehouse").value }),
+      });
+      showMsg("แปลงเป็นใบสั่งขาย " + res.order.order_no + " สำเร็จ", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("makeBillingBtn").addEventListener("click", async function () {
+    var ids = Array.from(document.querySelectorAll(".invChk:checked")).map(function (el) { return el.value; });
+    if (!ids.length) { showMsg("กรุณาติ๊กเลือกใบแจ้งหนี้อย่างน้อย 1 ใบ", "err"); return; }
+    try {
+      var res = await api("/api/admin/wholesale/billings", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ invoice_ids: ids }),
+      });
+      showMsg("สร้างใบวางบิล " + res.billing.billing_no + " สำเร็จ", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("paySubmitBtn").addEventListener("click", async function () {
+    try {
+      var body = {
+        payment_method: $("payMethod").value,
+        wht_rate: Number($("payWht").value || 0),
+        bank_name: $("payBank").value.trim(),
+      };
+      if ($("payBnId").value) body.billing_id = $("payBnId").value;
+      else { body.invoice_id = $("payInvId").value; body.amount = Number($("payAmt").value || 0); }
+      var res = await api("/api/admin/wholesale/receipts", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      });
+      $("payDlg").close();
+      showMsg("ออกใบเสร็จ " + res.receipt.receipt_no + " รับสุทธิ " + fmt(res.receipt.net_received) + " บาท", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("noteSubmitBtn").addEventListener("click", async function () {
+    try {
+      var inv = state.invoices.find(function (x) { return x.invoice_id === $("noteInvId").value; });
+      var first = (inv && inv.items && inv.items[0]) || { name: "ปรับยอดสินค้า", unit: "ชิ้น" };
+      var res = await api("/api/admin/wholesale/notes", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          invoice_id: $("noteInvId").value,
+          note_type: $("noteType").value,
+          reason: $("noteReason").value.trim(),
+          return_to_stock: $("noteReturnStock").checked,
+          items: [{
+            product_id: first.product_id || null, sku: first.sku || "", name: first.name || "สินค้า",
+            unit: first.unit || "ชิ้น", qty: Number($("noteQty").value || 1), unit_price: Number($("notePrice").value || 0),
+          }],
+        }),
+      });
+      $("noteDlg").close();
+      showMsg("ออก " + res.note.note_type_label + " " + res.note.note_no + " สำเร็จ", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("cClearBtn").addEventListener("click", function () {
+    ["cId", "cName", "cContact", "cPhone", "cTax", "cAddr"].forEach(function (id) { $(id).value = ""; });
+    $("cTerm").value = "30"; $("cLimit").value = "100000"; $("cTier").value = "tier1"; $("cDisc").value = "0";
+  });
+  $("cSaveBtn").addEventListener("click", async function () {
+    try {
+      var res = await api("/api/admin/wholesale/customers", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          customer_id: $("cId").value || undefined,
+          name: $("cName").value.trim(),
+          contact_name: $("cContact").value.trim(),
+          phone: $("cPhone").value.trim(),
+          tax_id: $("cTax").value.trim(),
+          credit_term_days: Number($("cTerm").value || 30),
+          credit_limit: Number($("cLimit").value || 0),
+          price_tier: $("cTier").value,
+          discount_percent: Number($("cDisc").value || 0),
+          address: $("cAddr").value.trim(),
+        }),
+      });
+      showMsg("บันทึกลูกค้า " + res.customer.name + " (" + res.customer.customer_id + ") สำเร็จ", "ok");
+      $("cClearBtn").click();
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("ptSaveBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/wholesale/price-tiers", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          product_id: Number($("ptProd").value),
+          tier1_price: Number($("pt1").value || 0),
+          tier2_price: Number($("pt2").value || 0),
+          tier3_price: Number($("pt3").value || 0),
+        }),
+      });
+      showMsg("บันทึกราคาส่งสินค้าเรียบร้อย", "ok");
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ username: $("uName").value.trim(), password: $("uPass").value }),
+      });
+      $("loginCard").hidden = true;
+      $("mainApp").hidden = false;
+      if (window.refreshAdminNav) window.refreshAdminNav();
+      await loadAll();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  (async function boot() {
+    try {
+      await loadAll();
+      $("mainApp").hidden = false;
+    } catch (e) {
+      $("loginCard").hidden = false;
+    }
+  })();
+})();
+</script>
+</body>
+</html>

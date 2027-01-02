@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf, chat_archive, backup_system, pos, pos_render
+from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, companies, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf, chat_archive, backup_system, pos, pos_render, wholesale, wholesale_pdf
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1017,41 +1017,68 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         def _any(*keys: str) -> bool:
             return True if not keys else any(feat_map.get(k, False) for k in keys)
 
+        nav_group_meta = [
+            ("sales", "💰 ขาย"),
+            ("stock", "📦 สต็อก"),
+            ("purchase", "🛒 ซื้อ/ค่าใช้จ่าย"),
+            ("accounting", "📊 บัญชี/การเงิน"),
+            ("ai", "🤖 เลขา AI"),
+            ("settings", "⚙️ ตั้งค่า/สำรอง"),
+        ]
+        nav_group_label = dict(nav_group_meta)
         nav_defs = [
-            ("/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า หมวดหมู่ และจัดการรูปภาพ", ("products.edit", "products.delete", "products.import", "products.categories", "reports.category")),
-            ("/admin/stock", "📦 สต็อกและประวัติเข้า-ออก", "ดูยอดสต็อก รับเข้า โอนย้าย และประวัติเข้า-ออก", ("stock.web",)),
-            ("/admin/logistics", "🚚 แพ็กและจัดส่งสินค้า", "ติดตามสถานะแพ็กของและจัดส่งให้ลูกค้า", ("logistics.view", "logistics.manage")),
-            ("/admin/ocr", "🧾 สแกนเอกสารและบัญชี", "สแกนใบเสร็จ สลิป PO และดูสรุปบัญชี", ("ocr.manage",)),
-            ("/admin/expenses", "💳 เบิกค่าใช้จ่ายส่วนตัว", "ดูและจัดการรายการเบิกค่าใช้จ่าย", ("expenses.use", "expenses.approve")),
-            ("/admin/rma", "↩️ รับคืนและของชำรุด", "จัดการเคสรับคืนสินค้าและคลังพักของชำรุด", ("rma.view", "rma.create", "rma.manage")),
-            ("/admin/stocktake", "🧮 นับสต็อกตรวจยอด", "เปิดรอบตรวจนับสต็อกและตรวจผลต่าง", ("stocktake.view", "stocktake.count", "stocktake.approve")),
-            ("/admin/po", "🛒 ใบสั่งซื้อและรับของเข้า", "ดูใบสั่งซื้อซัพพลายเออร์และรับของเข้าคลัง", ("po.view", "po.receive", "po.manage")),
-            ("/admin/ar", "💰 ลูกค้าและลูกหนี้", "จัดการลูกค้าโครงการ ใบแจ้งหนี้ และยอดค้างชำระ", ("ar.view", "ar.manage")),
-            ("/admin/quote", "📄 ใบเสนอราคา", "สร้าง แก้ไข และพิมพ์ใบเสนอราคา", ("quote.use",)),
-            ("/admin/attendance", "🕘 รายงานลงเวลาพนักงาน", "ดูสรุปเวลาเข้า-ออกงานและเช็คอิน GPS", ("attendance.view_all",)),
-            ("/admin/trips", "🗓️ แผนเดินทางเซลล์", "ปฏิทินวางแผนเข้าพบลูกค้าและเทียบผลเช็คอิน GPS", ("trips.own", "trips.view_all")),
-            ("/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่นและแจ้งเตือนผ่าน LINE", ("promo.view", "promo.manage")),
-            ("/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
-            ("/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
-            ("/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดของฝ่ายขายและเถ้าแก่น้อย รายวัน สัปดาห์ เดือน ปี หรือกำหนดเอง", ("sales.daily_report", "kpi.view_all")),
-            ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
-            ("/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่า ทดสอบ และดูสถิติผู้ช่วย AI ภาษาธรรมชาติ", ("admin.users", "admin.permissions")),
-            ("/admin/secretary", "🤵 เลขาส่วนตัว AI", "เซ็นเอกสาร 2 ฝ่าย, ตั้งเตือน, ความจำ AI และกลุ่มงาน LINE", ("ai.secretary", "admin.users")),
-            ("/admin/chat-archive", "🗂️ คลังแชท", "ค้นหาข้อความ รูปภาพ และไฟล์จากกลุ่มงาน LINE", ("chat.archive.view",)),
-            ("/admin/backup", "💾 สำรองข้อมูล", "สำรองฐานข้อมูล Excel และซอร์สโค้ดโปรแกรม", ("admin.audit", "admin.users")),
-            ("/pos", "🧾 ขายหน้าร้าน POS", "ขายเงินสด ออกใบกำกับภาษีอย่างย่อ และตัดสต็อกทันที", ("pos.sell",)),
-            ("/admin/pos", "📋 รายการใบเสร็จ POS", "ค้นหาใบเสร็จ พิมพ์ซ้ำ ยกเลิก สรุปปิดยอด และออกใบกำกับเต็มรูป", ("pos.sell", "pos.void", "pos.settings")),
-            ("/admin/pos-settings", "🎨 ออกแบบใบเสร็จ POS", "ตั้งค่าขนาดกระดาษ 80/58mm, ภ.พ.06, QR และคูปองท้ายใบเสร็จ", ("pos.settings",)),
-            ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
-            ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
-            ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
-            ("/admin/guide", "📖 คู่มือวิธีใช้งาน", "ดูคำอธิบายการใช้งานระบบ", ()),
-            ("/liff/scan", "📷 สแกนบาร์โค้ดสินค้า", "เปิดกล้องสแกนบาร์โค้ดเพื่อเช็กสต็อก", ("stock.view",)),
+            # 1. ขาย (หน้าร้าน / ขายส่ง / ใบเสนอราคา)
+            ("sales", "/pos", "🧾 ขายหน้าร้าน POS", "ขายเงินสด ออกใบกำกับภาษีอย่างย่อ และตัดสต็อกทันที", ("pos.sell",)),
+            ("sales", "/admin/pos", "📋 รายการใบเสร็จ POS", "ค้นหาใบเสร็จ พิมพ์ซ้ำ ยกเลิก สรุปปิดยอด และออกใบกำกับเต็มรูป", ("pos.sell", "pos.void", "pos.settings")),
+            ("sales", "/admin/pos-settings", "🎨 ออกแบบใบเสร็จ POS", "ตั้งค่าขนาดกระดาษ 80/58mm, ภ.พ.06, QR และคูปองท้ายใบเสร็จ", ("pos.settings",)),
+            ("sales", "/admin/wholesale", "🏭 ขายส่งและลูกหนี้การค้า", "ลูกค้าขายส่ง ราคาส่ง SO → ใบส่งของ → ใบแจ้งหนี้ → วางบิล → ใบเสร็จ → ลดหนี้/เพิ่มหนี้", ("wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")),
+            ("sales", "/admin/quote", "📄 ใบเสนอราคา", "สร้าง แก้ไข และพิมพ์ใบเสนอราคา", ("quote.use",)),
+            ("sales", "/admin/ar", "💰 ลูกค้าโครงการและลูกหนี้", "จัดการลูกค้าโครงการ ใบแจ้งหนี้ และยอดค้างชำระ", ("ar.view", "ar.manage")),
+            ("sales", "/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่นและแจ้งเตือนผ่าน LINE", ("promo.view", "promo.manage")),
+            ("sales", "/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดของฝ่ายขายและเถ้าแก่น้อย รายวัน สัปดาห์ เดือน ปี หรือกำหนดเอง", ("sales.daily_report", "kpi.view_all")),
+            ("sales", "/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความกระตุ้นยอดขายอัตโนมัติ 09:24 น.", ("admin.sales_push",)),
+            ("sales", "/admin/trips", "🗓️ แผนเดินทางเซลล์", "ปฏิทินวางแผนเข้าพบลูกค้าและเทียบผลเช็คอิน GPS", ("trips.own", "trips.view_all")),
+            # 2. สต็อก
+            ("stock", "/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า หมวดหมู่ และจัดการรูปภาพ", ("products.edit", "products.delete", "products.import", "products.categories", "reports.category")),
+            ("stock", "/admin/stock", "📦 สต็อกและประวัติเข้า-ออก", "ดูยอดสต็อก รับเข้า โอนย้าย และประวัติเข้า-ออก", ("stock.web",)),
+            ("stock", "/admin/logistics", "🚚 แพ็กและจัดส่งสินค้า", "ติดตามสถานะแพ็กของและจัดส่งให้ลูกค้า", ("logistics.view", "logistics.manage")),
+            ("stock", "/admin/rma", "↩️ รับคืนและของชำรุด", "จัดการเคสรับคืนสินค้าและคลังพักของชำรุด", ("rma.view", "rma.create", "rma.manage")),
+            ("stock", "/admin/stocktake", "🧮 นับสต็อกตรวจยอด", "เปิดรอบตรวจนับสต็อกและตรวจผลต่าง", ("stocktake.view", "stocktake.count", "stocktake.approve")),
+            ("stock", "/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
+            ("stock", "/liff/scan", "📷 สแกนบาร์โค้ดสินค้า", "เปิดกล้องสแกนบาร์โค้ดเพื่อเช็กสต็อก", ("stock.view",)),
+            # 3. ซื้อ/ค่าใช้จ่าย
+            ("purchase", "/admin/po", "🛒 ใบสั่งซื้อและรับของเข้า", "ดูใบสั่งซื้อซัพพลายเออร์และรับของเข้าคลัง", ("po.view", "po.receive", "po.manage")),
+            ("purchase", "/admin/expenses", "💳 เบิกค่าใช้จ่ายส่วนตัว", "ดูและจัดการรายการเบิกค่าใช้จ่าย", ("expenses.use", "expenses.approve")),
+            # 4. บัญชี/การเงิน
+            ("accounting", "/admin/ocr", "🧾 สแกนเอกสารและบัญชี", "สแกนใบเสร็จ สลิป PO และดูสรุปบัญชี", ("ocr.manage",)),
+            ("accounting", "/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา แผนเดินทาง ยอดขาย และสต็อก", ("kpi.own", "kpi.view_all")),
+            # 5. เลขา AI
+            ("ai", "/admin/secretary", "🤵 เลขาส่วนตัว AI", "เซ็นเอกสาร 2 ฝ่าย, ตั้งเตือน, ความจำ AI และกลุ่มงาน LINE", ("ai.secretary", "admin.users")),
+            ("ai", "/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่า ทดสอบ และดูสถิติผู้ช่วย AI ภาษาธรรมชาติ", ("admin.users", "admin.permissions")),
+            ("ai", "/admin/chat-archive", "🗂️ คลังแชท", "ค้นหาข้อความ รูปภาพ และไฟล์จากกลุ่มงาน LINE", ("chat.archive.view",)),
+            # 6. ตั้งค่า/สำรองข้อมูล
+            ("settings", "/admin/companies", "🏛️ หัวบิลบริษัท (หลายบริษัท)", "จัดการชื่อบริษัท เลขผู้เสียภาษี โลโก้ และเลขรันเอกสารแยกตามบริษัท", ("companies.manage", "admin.users")),
+            ("settings", "/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
+            ("settings", "/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
+            ("settings", "/admin/user-menus", "🎛️ ตารางสิทธิ์เมนูรายคน", "ดูและเปิด/ปิดสิทธิ์เมนูรายบุคคล พร้อมตัวอย่างเมนูและประวัติแก้ไข", ("admin.permissions", "admin.users")),
+            ("settings", "/admin/attendance", "🕘 รายงานลงเวลาพนักงาน", "ดูสรุปเวลาเข้า-ออกงานและเช็คอิน GPS", ("attendance.view_all",)),
+            ("settings", "/admin/backup", "💾 สำรองข้อมูล", "สำรองฐานข้อมูล Excel และซอร์สโค้ดโปรแกรม", ("admin.audit", "admin.users")),
+            ("settings", "/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
+            ("settings", "/admin/guide", "📖 คู่มือวิธีใช้งาน", "ดูคำอธิบายการใช้งานระบบ", ()),
         ]
         nav = [
-            {"href": href, "label": label, "desc": desc}
-            for href, label, desc, req in nav_defs
+            {"href": href, "label": label, "desc": desc, "group": grp, "groupLabel": nav_group_label.get(grp, grp)}
+            for grp, href, label, desc, req in nav_defs
             if _any(*req)
+        ]
+        nav_groups = [
+            {
+                "key": gkey,
+                "label": glabel,
+                "items": [it for it in nav if it["group"] == gkey],
+            }
+            for gkey, glabel in nav_group_meta
+            if any(it["group"] == gkey for it in nav)
         ]
         vis_wh = permissions.visible_warehouse_codes(user)
         eff_wh = permissions.effective_warehouses(user)
@@ -1072,6 +1099,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     "effective": eff_wh,
                 },
                 "nav": nav,
+                "nav_groups": nav_groups,
             },
             headers={"Cache-Control": "no-store"},
         )
@@ -3099,6 +3127,554 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         if not feats or any(permissions.can(user, f) for f in feats):
             return user
         raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์ใช้งานระบบขายหน้าร้าน POS")
+
+    # ------------------------------------------------------------------ UO-69: Multi-Company Bill Headers
+    async def _require_company_admin(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if user.get("role") == "admin" or permissions.can(user, "companies.manage"):
+            return user
+        raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์จัดการหัวบิลบริษัท")
+
+    @app.get("/admin/companies", response_class=HTMLResponse)
+    async def admin_companies_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-companies.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/admin/companies")
+    async def api_companies_list(request: Request, include_inactive: int = 0) -> JSONResponse:
+        await _logistics_session_user(request)
+        await companies.ensure_loaded()
+        rows = companies.list_companies(include_inactive=bool(include_inactive))
+        return JSONResponse({"ok": True, "companies": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/companies")
+    async def api_companies_upsert(request: Request) -> JSONResponse:
+        user = await _require_company_admin(request)
+        body = await request.json()
+        try:
+            comp = await companies.upsert_company(body if isinstance(body, dict) else {}, user)
+        except companies.CompanyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "company": comp}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/companies/{company_id}/default")
+    async def api_companies_set_default(company_id: str, request: Request) -> JSONResponse:
+        user = await _require_company_admin(request)
+        try:
+            comp = await companies.set_default_company(company_id, user)
+        except companies.CompanyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "company": comp}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/companies/{company_id}/toggle")
+    async def api_companies_toggle(company_id: str, request: Request) -> JSONResponse:
+        user = await _require_company_admin(request)
+        body = await request.json()
+        try:
+            comp = await companies.toggle_company_active(company_id, bool((body or {}).get("is_active", True)), user)
+        except companies.CompanyError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "company": comp}, headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------------------------ UO-69: Wholesale ERP
+    async def _require_ws_user(request: Request, *feats: str) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if user.get("role") == "admin":
+            return user
+        if not feats or any(permissions.can(user, f) for f in feats):
+            return user
+        raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์ใช้งานระบบขายส่ง")
+
+    @app.get("/admin/wholesale", response_class=HTMLResponse)
+    async def admin_wholesale_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-wholesale.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/admin/wholesale/dashboard")
+    async def api_ws_dashboard(request: Request, company_id: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        dash = await wholesale.ar_dashboard(company_id=company_id)
+        return JSONResponse({"ok": True, "dashboard": dash}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/customers")
+    async def api_ws_customers_list(request: Request, q: str | None = None, include_inactive: int = 0) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_customers(q=q, include_inactive=bool(include_inactive))
+        return JSONResponse({"ok": True, "customers": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/customers")
+    async def api_ws_customers_upsert(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.manage")
+        body = await request.json()
+        try:
+            cust = await wholesale.upsert_customer(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "customer": cust}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/catalog")
+    async def api_ws_catalog(request: Request, warehouse_code: str | None = None, customer_id: str | None = None, q: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        items = await wholesale.wholesale_catalog(warehouse_code=warehouse_code, customer_id=customer_id, search=q)
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/price-tiers")
+    async def api_ws_price_tiers_list(request: Request) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        tiers = await wholesale.list_price_tiers()
+        return JSONResponse({"ok": True, "tiers": list(tiers.values())}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/price-tiers")
+    async def api_ws_price_tiers_save(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.approve")
+        body = await request.json()
+        try:
+            rec = await wholesale.save_price_tier(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "tier": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/orders")
+    async def api_ws_orders_list(request: Request, customer_id: str | None = None, status: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_orders(customer_id=customer_id, status=status)
+        return JSONResponse({"ok": True, "orders": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/orders")
+    async def api_ws_orders_create(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        body = await request.json()
+        try:
+            order = await wholesale.create_order(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "order": order}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/orders/from-quote/{quote_id}")
+    async def api_ws_order_from_quote(quote_id: str, request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            order = await wholesale.convert_quote_to_order(quote_id, body if isinstance(body, dict) else {}, user)
+        except (wholesale.WholesaleError, quotes.QuoteError) as exc:
+            status = getattr(exc, "status_code", getattr(exc, "status", 400))
+            raise HTTPException(status_code=status, detail=getattr(exc, "message", str(exc))) from None
+        return JSONResponse({"ok": True, "order": order}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/orders/{order_id}/deliver")
+    async def api_ws_order_deliver(order_id: str, request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            deliv = await wholesale.create_delivery(order_id, body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "delivery": deliv}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/deliveries")
+    async def api_ws_deliveries_list(request: Request, order_id: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_deliveries(order_id=order_id)
+        return JSONResponse({"ok": True, "deliveries": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/invoices")
+    async def api_ws_invoices_list(request: Request, customer_id: str | None = None, status: str | None = None, company_id: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_invoices(customer_id=customer_id, status=status, company_id=company_id)
+        return JSONResponse({"ok": True, "invoices": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/invoices")
+    async def api_ws_invoices_create(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        body = await request.json()
+        try:
+            inv = await wholesale.create_invoice(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "invoice": inv}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/billings")
+    async def api_ws_billings_list(request: Request, customer_id: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_billing_notes(customer_id=customer_id)
+        return JSONResponse({"ok": True, "billings": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/billings")
+    async def api_ws_billings_create(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve")
+        body = await request.json()
+        try:
+            bn = await wholesale.create_billing_note(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "billing": bn}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/receipts")
+    async def api_ws_receipts_list(request: Request, customer_id: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_receipts(customer_id=customer_id)
+        return JSONResponse({"ok": True, "receipts": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/receipts")
+    async def api_ws_receipts_create(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.manage")
+        body = await request.json()
+        try:
+            rec = await wholesale.record_payment(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "receipt": rec}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/notes")
+    async def api_ws_notes_list(request: Request, note_type: str | None = None) -> JSONResponse:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        rows = await wholesale.list_notes(note_type=note_type)
+        return JSONResponse({"ok": True, "notes": rows}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/wholesale/notes")
+    async def api_ws_notes_create(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.approve")
+        body = await request.json()
+        try:
+            note = await wholesale.create_credit_debit_note(body if isinstance(body, dict) else {}, user)
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "note": note}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/wholesale/pdf/{doc_type}/{doc_id}")
+    async def api_ws_pdf(doc_type: str, doc_id: str, request: Request) -> Response:
+        await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        dt = doc_type.lower()
+        try:
+            if dt == "so":
+                data = await wholesale.get_order(doc_id)
+                fname = data["order_no"]
+            elif dt == "do":
+                data = await wholesale.get_delivery(doc_id)
+                fname = data["delivery_no"]
+            elif dt == "inv":
+                data = await wholesale.get_invoice(doc_id)
+                fname = data["invoice_no"]
+            elif dt == "bn":
+                data = await wholesale.get_billing_note(doc_id)
+                fname = data["billing_no"]
+            elif dt == "rec":
+                data = await wholesale.get_receipt(doc_id)
+                fname = data["receipt_no"]
+            elif dt in ("note", "cn", "dn"):
+                data = await wholesale.get_note(doc_id)
+                fname = data["note_no"]
+            else:
+                raise HTTPException(status_code=400, detail="ประเภทเอกสารไม่ถูกต้อง")
+        except wholesale.WholesaleError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        pdf_bytes = wholesale_pdf.render_wholesale_pdf(dt, data)
+        return Response(
+            content=pdf_bytes,
+            media_type="application/pdf",
+            headers={
+                "Content-Disposition": f'inline; filename="{fname}.pdf"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.get("/api/admin/wholesale/warehouses")
+    async def api_ws_warehouses(request: Request) -> JSONResponse:
+        user = await _require_ws_user(request, "wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        vis_wh = permissions.visible_warehouse_codes(user)
+        rows = await db.fetch_all("SELECT id, code, name, is_active FROM warehouses WHERE is_active ORDER BY code ASC")
+        out = [
+            {"id": int(w["id"]), "code": w["code"], "name": w["name"], "is_active": True}
+            for w in (rows or [])
+            if not db.is_quarantine_warehouse(w["code"])
+            and (vis_wh is None or w["code"].upper() in {x.upper() for x in vis_wh})
+        ]
+        return JSONResponse({"ok": True, "warehouses": out}, headers={"Cache-Control": "no-store"})
+
+    # ------------------------------------------------------------------ UO-69: Per-User Menu Matrix, Preview & Change Log
+    _MENU_GROUP_META = [
+        ("sales", "💰 ขาย"),
+        ("stock", "📦 สต็อก"),
+        ("purchase", "🛒 ซื้อ/ค่าใช้จ่าย"),
+        ("accounting", "📊 บัญชี/การเงิน"),
+        ("ai", "🤖 เลขา AI"),
+        ("settings", "⚙️ ตั้งค่า/สำรอง"),
+    ]
+    _MENU_DEFS = [
+        ("sales", "/pos", "🧾 ขายหน้าร้าน POS", "ขายเงินสด ออกใบกำกับภาษีอย่างย่อ และตัดสต็อกทันที", ("pos.sell",)),
+        ("sales", "/admin/pos", "📋 รายการใบเสร็จ POS", "ค้นหาใบเสร็จ พิมพ์ซ้ำ ยกเลิก สรุปปิดยอด", ("pos.sell", "pos.void", "pos.settings")),
+        ("sales", "/admin/pos-settings", "🎨 ออกแบบใบเสร็จ POS", "ตั้งค่ากระดาษ 80/58mm, ภ.พ.06 และคูปอง", ("pos.settings",)),
+        ("sales", "/admin/wholesale", "🏭 ขายส่งและลูกหนี้การค้า", "ลูกค้าขายส่ง ราคาส่ง SO → DO → INV → BN → REC → CN/DN", ("wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")),
+        ("sales", "/admin/quote", "📄 ใบเสนอราคา", "สร้าง แก้ไข และพิมพ์ใบเสนอราคา", ("quote.use",)),
+        ("sales", "/admin/ar", "💰 ลูกค้าโครงการและลูกหนี้", "จัดการลูกค้าโครงการและใบแจ้งหนี้", ("ar.view", "ar.manage")),
+        ("sales", "/admin/promotions", "🔥 สินค้าโปรโมชั่น", "ดูและจัดการสินค้าโปรโมชั่น", ("promo.view", "promo.manage")),
+        ("sales", "/admin/sales-report", "📈 ยอดขายแยกหมวด", "รายงานยอดขายแยกหมวดสินค้า", ("sales.daily_report", "kpi.view_all")),
+        ("sales", "/admin/sales-push", "🔔 แจ้งเตือนกระตุ้นยอดขาย", "ตั้งค่าส่งข้อความ 09:24 น.", ("admin.sales_push",)),
+        ("sales", "/admin/trips", "🗓️ แผนเดินทางเซลล์", "ปฏิทินเข้าพบลูกค้าและเช็คอิน GPS", ("trips.own", "trips.view_all")),
+        ("stock", "/admin/products", "🏷️ จัดการสินค้าและรูป", "เพิ่ม แก้ไขสินค้า หมวดหมู่ และรูปภาพ", ("products.edit", "products.delete", "products.import", "products.categories", "reports.category")),
+        ("stock", "/admin/stock", "📦 สต็อกและประวัติเข้า-ออก", "ดูยอดสต็อก รับเข้า โอนย้าย", ("stock.web",)),
+        ("stock", "/admin/logistics", "🚚 แพ็กและจัดส่งสินค้า", "ติดตามสถานะแพ็กของและจัดส่ง", ("logistics.view", "logistics.manage")),
+        ("stock", "/admin/rma", "↩️ รับคืนและของชำรุด", "จัดการเคสรับคืนและคลังพัก", ("rma.view", "rma.create", "rma.manage")),
+        ("stock", "/admin/stocktake", "🧮 นับสต็อกตรวจยอด", "เปิดรอบตรวจนับสต็อก", ("stocktake.view", "stocktake.count", "stocktake.approve")),
+        ("stock", "/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่ม/แก้ไข/ปิดคลังสินค้า", ("admin.warehouses",)),
+        ("stock", "/liff/scan", "📷 สแกนบาร์โค้ดสินค้า", "สแกนบาร์โค้ดเพื่อเช็กสต็อก", ("stock.view",)),
+        ("purchase", "/admin/po", "🛒 ใบสั่งซื้อและรับของเข้า", "ดูใบสั่งซื้อและรับของเข้าคลัง", ("po.view", "po.receive", "po.manage")),
+        ("purchase", "/admin/expenses", "💳 เบิกค่าใช้จ่ายส่วนตัว", "ดูและจัดการรายการเบิกค่าใช้จ่าย", ("expenses.use", "expenses.approve")),
+        ("accounting", "/admin/ocr", "🧾 สแกนเอกสารและบัญชี", "สแกนใบเสร็จ สลิป PO และดูสรุปบัญชี", ("ocr.manage",)),
+        ("accounting", "/admin/kpi", "📊 รายงาน KPI", "แดชบอร์ด KPI การจัดส่ง ลงเวลา ยอดขาย", ("kpi.own", "kpi.view_all")),
+        ("ai", "/admin/secretary", "🤵 เลขาส่วนตัว AI", "ใบเสนอราคา เซ็นเอกสาร ตั้งเตือน ความจำ", ("ai.secretary", "admin.users")),
+        ("ai", "/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่าและสถิติผู้ช่วย AI", ("admin.users", "admin.permissions")),
+        ("ai", "/admin/chat-archive", "🗂️ คลังแชท", "ค้นหาข้อความ รูป และไฟล์จากกลุ่มงาน LINE", ("chat.archive.view",)),
+        ("settings", "/admin/companies", "🏛️ หัวบิลบริษัท (หลายบริษัท)", "จัดการหัวบิลบริษัทและเลขรันเอกสาร", ("companies.manage", "admin.users")),
+        ("settings", "/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาและสิทธิ์รายสาขา", ("admin.users", "admin.permissions")),
+        ("settings", "/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์", ("admin.users", "admin.permissions")),
+        ("settings", "/admin/user-menus", "🎛️ ตารางสิทธิ์เมนูรายคน", "ดูและเปิด/ปิดสิทธิ์เมนูรายบุคคล", ("admin.permissions", "admin.users")),
+        ("settings", "/admin/attendance", "🕘 รายงานลงเวลาพนักงาน", "ดูสรุปเวลาเข้า-ออกงาน", ("attendance.view_all",)),
+        ("settings", "/admin/backup", "💾 สำรองข้อมูล", "สำรองฐานข้อมูล Excel และซอร์สโค้ด", ("admin.audit", "admin.users")),
+        ("settings", "/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งาน", ("admin.audit",)),
+        ("settings", "/admin/guide", "📖 คู่มือวิธีใช้งาน", "ดูคำอธิบายการใช้งานระบบ", ()),
+    ]
+    _MENU_BY_HREF = {href: (grp, label, desc, req) for grp, href, label, desc, req in _MENU_DEFS}
+
+    async def _require_perm_admin(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if user.get("role") == "admin" or permissions.can(user, "admin.permissions") or permissions.can(user, "admin.users"):
+            return user
+        raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์จัดการตารางเมนูรายคน")
+
+    @app.get("/admin/user-menus", response_class=HTMLResponse)
+    async def admin_user_menus_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-user-menus.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/admin/user-menus/matrix")
+    async def api_user_menus_matrix(request: Request) -> JSONResponse:
+        await _require_perm_admin(request)
+        await permissions.ensure_loaded(force=True)
+        urows = await db.fetch_all(
+            "SELECT id, username, full_name, role, is_active FROM users WHERE is_active ORDER BY (role='admin') DESC, id ASC"
+        )
+        groups = []
+        for gkey, glabel in _MENU_GROUP_META:
+            items = []
+            for grp, href, label, desc, req in _MENU_DEFS:
+                if grp != gkey:
+                    continue
+                editable = [k for k in req if not (permissions.FEATURE_BY_KEY.get(k) or {}).get("locked")]
+                items.append({
+                    "href": href,
+                    "label": label,
+                    "desc": desc,
+                    "features": list(req),
+                    "locked": bool(req) and not editable,
+                    "always_on": len(req) == 0,
+                })
+            groups.append({"key": gkey, "label": glabel, "items": items})
+
+        users_out = []
+        for u in urows or []:
+            ud = dict(u)
+            uid = int(ud["id"])
+            item_map = {}
+            for _grp, href, _label, _desc, req in _MENU_DEFS:
+                vis = True if not req else any(permissions.can(ud, k) for k in req)
+                ov = permissions.user_setting(uid, req[0]) if req else "inherit"
+                item_map[href] = {"visible": bool(vis), "override": ov}
+            users_out.append({
+                "id": uid,
+                "username": ud["username"],
+                "full_name": ud.get("full_name") or ud["username"],
+                "role": ud["role"],
+                "group_label": permissions.user_group_label(ud),
+                "is_admin": ud["role"] == "admin",
+                "items": item_map,
+            })
+        return JSONResponse({"ok": True, "groups": groups, "users": users_out}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/user-menus/toggle")
+    async def api_user_menus_toggle(request: Request) -> JSONResponse:
+        actor = await _require_perm_admin(request)
+        body = await request.json()
+        try:
+            target_id = int((body or {}).get("user_id") or 0)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="user_id ไม่ถูกต้อง")
+        href = str((body or {}).get("href") or "").strip()
+        if href not in _MENU_BY_HREF:
+            raise HTTPException(status_code=404, detail="ไม่พบเมนูนี้ในระบบ")
+        target = await db.fetch_one("SELECT id, username, full_name, role, is_active FROM users WHERE id = %s", (target_id,))
+        if not target:
+            raise HTTPException(status_code=404, detail="ไม่พบผู้ใช้นี้")
+        if target["role"] == "admin":
+            raise HTTPException(status_code=400, detail="บัญชีแอดมินมีสิทธิ์ครบทุกเมนูอยู่แล้ว ไม่สามารถปิดเมนูได้")
+
+        _grp, mlabel, _desc, req = _MENU_BY_HREF[href]
+        editable = [k for k in req if not (permissions.FEATURE_BY_KEY.get(k) or {}).get("locked")]
+        if not editable:
+            raise HTTPException(status_code=400, detail="เมนูนี้ล็อกไว้เฉพาะผู้ดูแลระบบ (Admin) เท่านั้น")
+
+        raw_en = (body or {}).get("enabled")
+        await permissions.ensure_loaded(force=True)
+        was_visible = any(permissions.can(dict(target), k) for k in req)
+
+        if raw_en == "inherit":
+            changes = {k: "inherit" for k in editable}
+            action_th = "คืนค่าตามกลุ่ม"
+        elif bool(raw_en):
+            # Grant the primary editable feature for this menu item
+            changes = {editable[0]: "allow"}
+            action_th = "เปิดสิทธิ์"
+        else:
+            # Deny all editable features backing this menu item so it is completely hidden
+            changes = {k: "deny" for k in editable}
+            action_th = "ซ่อนเมนู"
+
+        try:
+            await permissions.save_user(target_id, changes, int(actor["id"]))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+
+        await db.write_audit(
+            permissions.AUDIT_EVENT,
+            int(actor["id"]),
+            {
+                "scope": "user_menu",
+                "target_user_id": target_id,
+                "target_username": target["username"],
+                "menu_href": href,
+                "menu_label": mlabel,
+                "action": action_th,
+                "was_visible": was_visible,
+                "now_visible": any(permissions.can(dict(target), k) for k in req),
+                "changes": changes,
+            },
+        )
+        return JSONResponse({"ok": True, "href": href, "user_id": target_id, "changes": changes}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/user-menus/preview/{user_id}")
+    async def api_user_menus_preview(user_id: int, request: Request) -> JSONResponse:
+        await _require_perm_admin(request)
+        await permissions.ensure_loaded(force=True)
+        target = await db.fetch_one("SELECT id, username, full_name, role, line_user_id, is_active FROM users WHERE id = %s", (int(user_id),))
+        if not target:
+            raise HTTPException(status_code=404, detail="ไม่พบผู้ใช้นี้")
+        td = dict(target)
+
+        # 1. Web Admin Nav Groups (strictly permitted only, empty groups omitted)
+        nav_groups = []
+        web_count = 0
+        for gkey, glabel in _MENU_GROUP_META:
+            g_items = [
+                {"href": href, "label": label, "desc": desc}
+                for grp, href, label, desc, req in _MENU_DEFS
+                if grp == gkey and (not req or any(permissions.can(td, k) for k in req))
+            ]
+            if g_items:
+                web_count += len(g_items)
+                nav_groups.append({"key": gkey, "label": glabel, "items": g_items})
+
+        # 2. LINE Menu Sections (extract from actual menu_messages Flex card)
+        line_sections: list[dict[str, Any]] = []
+        line_count = 0
+        try:
+            msgs = await menu_messages(td)
+            if msgs and msgs[0].get("type") == "flex":
+                cur_sec = {"title": "เมนู LINE", "items": []}
+                for node in (msgs[0].get("contents", {}).get("body", {}).get("contents") or []):
+                    if node.get("type") == "text" and node.get("weight") == "bold" and node.get("size") == "sm":
+                        if cur_sec["items"]:
+                            line_sections.append(cur_sec)
+                        cur_sec = {"title": str(node.get("text") or ""), "items": []}
+                    elif node.get("type") == "button":
+                        lbl = str((node.get("action") or {}).get("label") or "")
+                        if lbl:
+                            cur_sec["items"].append({"label": lbl})
+                            line_count += 1
+                    elif node.get("type") == "box":
+                        for ch in node.get("contents") or []:
+                            if ch.get("type") == "button":
+                                lbl = str((ch.get("action") or {}).get("label") or "")
+                                if lbl:
+                                    cur_sec["items"].append({"label": lbl})
+                                    line_count += 1
+                if cur_sec["items"]:
+                    line_sections.append(cur_sec)
+        except Exception:
+            pass
+
+        # 3. Secretary Grid (hidden completely if user lacks ai.secretary)
+        has_sec = td["role"] == "admin" or permissions.can(td, "ai.secretary")
+        sec_items = secretary.build_secretary_shortcuts(td) if has_sec else []
+
+        return JSONResponse({
+            "ok": True,
+            "user": {
+                "id": int(td["id"]),
+                "username": td["username"],
+                "full_name": td.get("full_name") or td["username"],
+                "role": td["role"],
+                "group_label": permissions.user_group_label(td),
+            },
+            "web_count": web_count,
+            "nav_groups": nav_groups,
+            "line_count": line_count,
+            "line_sections": line_sections,
+            "has_secretary": has_sec,
+            "secretary_items": sec_items,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/user-menus/changelog")
+    async def api_user_menus_changelog(request: Request, limit: int = 80) -> JSONResponse:
+        await _require_perm_admin(request)
+        rows = await db.fetch_all(
+            """
+            SELECT l.id, l.created_at, l.user_id, l.raw_query,
+                   u.username AS actor_username, u.full_name AS actor_name
+            FROM chatbot_logs l
+            LEFT JOIN users u ON u.id = l.user_id
+            WHERE l.response_type = %s
+            ORDER BY l.id DESC
+            LIMIT %s
+            """,
+            (permissions.AUDIT_EVENT, max(1, min(limit, 200))),
+        )
+        urows = await db.fetch_all("SELECT id, username, full_name FROM users")
+        umap = {int(r["id"]): (r.get("full_name") or r["username"]) for r in (urows or [])}
+        from datetime import timedelta, timezone
+        bkk = timezone(timedelta(hours=7))
+        entries = []
+        for r in rows or []:
+            try:
+                data = json.loads(r["raw_query"]) if isinstance(r["raw_query"], str) else (r["raw_query"] or {})
+            except Exception:
+                continue
+            scope = data.get("scope") or ""
+            if scope not in ("user_menu", "user"):
+                continue
+            tid = data.get("target_user_id")
+            tname = umap.get(int(tid), data.get("target_username") or f"User #{tid}") if tid else "-"
+            actor = r.get("actor_name") or r.get("actor_username") or f"User #{r.get('user_id')}"
+            ca = r.get("created_at")
+            if hasattr(ca, "astimezone"):
+                at_str = ca.astimezone(bkk).strftime("%d/%m/%Y %H:%M:%S")
+            else:
+                at_str = str(ca or "")[:19]
+            if scope == "user_menu":
+                summary = f"{data.get('action', 'แก้ไข')} เมนู {data.get('menu_label') or data.get('menu_href')} ({', '.join(f'{k}={v}' for k, v in (data.get('changes') or {}).items())})"
+            else:
+                chg = data.get("changes") or {}
+                summary = "แก้ไขสิทธิ์รายคน: " + (", ".join(f"{k}={v}" for k, v in chg.items()) or "รีเซ็ต")
+            entries.append({"id": int(r["id"]), "at": at_str, "actor": actor, "target": tname, "summary": summary, "scope": scope})
+        return JSONResponse({"ok": True, "entries": entries}, headers={"Cache-Control": "no-store"})
 
     @app.get("/pos", response_class=HTMLResponse)
     async def pos_page() -> HTMLResponse:
@@ -6733,6 +7309,47 @@ async def handle_text(event: dict[str, Any], line_user_id: str | None, s: Settin
     if cmd.kind in ("transfer", "transfer_start"):
         return await transfer_command_messages(cmd, text, user, line_user_id, s)
 
+    if cmd.kind == "ws_ar":
+        await permissions.ensure_loaded()
+        if user.get("role") != "admin" and not any(
+            permissions.can(user, f) for f in ("wholesale.sell", "wholesale.approve", "ar.view", "ar.manage")
+        ):
+            return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูข้อมูลขายส่ง/ยอดค้างลูกค้า")]
+        res = await wholesale.lookup_customer_ar_line(cmd.query or "")
+        await _log(text, user, line_user_id, None, "ws_ar_lookup")
+        web_link = _web_url(s, "/admin/wholesale")
+        if not cmd.query:
+            sm = res["summary"]
+            lines = [
+                "🏭 สรุปขายส่ง & ลูกหนี้การค้า",
+                f"• ยอดค้างชำระรวม: {sm['total_outstanding']:,.2f} บาท ({sm['open_invoice_count']} ใบ)",
+                f"• เกินกำหนดชำระ: {sm['total_overdue']:,.2f} บาท ({sm['overdue_count']} ใบ)",
+                f"• ใบสั่งขายรอส่งของ: {sm['pending_order_count']} ใบ",
+            ]
+            if sm["over_limit_count"] > 0:
+                lines.append(f"⚠️ ลูกค้าเกินวงเงินเครดิต: {sm['over_limit_count']} ราย")
+            lines.append("\nพิมพ์: ยอดค้างลูกค้า <ชื่อลูกค้า> เพื่อเช็กยอดรายราย")
+            if web_link:
+                lines.append(f"🌐 เปิดระบบขายส่ง: {web_link}")
+            return [flex.text_message("\n".join(lines))]
+        matches = res["matches"]
+        if not matches:
+            return [flex.text_message(f"ไม่พบลูกค้าขายส่งที่ตรงกับ \"{cmd.query}\"")]
+        out_lines = [f"💰 ยอดค้างชำระลูกค้า (ค้นหา: {cmd.query})"]
+        for m in matches[:4]:
+            warn = " ⚠️เกินวงเงิน" if m["over_limit"] else ""
+            out_lines.append(
+                f"\n🏢 {m['name']} ({m['customer_id']}){warn}\n"
+                f"• ค้างชำระ: {m['outstanding']:,.2f} บาท ({m['open_count']} ใบ)\n"
+                f"• เกินกำหนด: {m['overdue']:,.2f} บาท · วงเงิน: {m['credit_limit']:,.2f} บาท"
+            )
+            for inv in m["invoices"][:3]:
+                od = f" (เกิน {inv['days_overdue']} วัน)" if inv["days_overdue"] > 0 else ""
+                out_lines.append(f"  - {inv['invoice_no']}: {inv['remaining_amount']:,.2f} บ. ครบ {inv['due_date']}{od}")
+        if web_link:
+            out_lines.append(f"\n🌐 จัดการขายส่ง: {web_link}")
+        return [flex.text_message("\n".join(out_lines))]
+
     if cmd.kind == "low_stock":
         await _log(text, user, line_user_id, None, "low_stock_view")
         return await low_stock_messages(user)
@@ -7796,6 +8413,12 @@ async def menu_messages(user: dict[str, Any]) -> list[dict[str, Any]]:
             "label": "💰 ดูรายงานลูกหนี้",
             "desc": "ดูยอดค้างชำระและใบแจ้งหนี้ของลูกค้าโครงการ",
             "text": "รายงานลูกหนี้คงเหลือ",
+        })
+    if can_feat("wholesale.sell") or can_feat("wholesale.approve") or can_feat("ar.view"):
+        sales_items.append({
+            "label": "🏭 ขายส่ง / ยอดค้าง",
+            "desc": "ดูสรุปขายส่ง ใบสั่งขาย และยอดค้างชำระลูกหนี้",
+            "text": "ขายส่ง",
         })
     if sales_items:
         sections.append({"title": "💼 งานขายและลูกค้า", "items": sales_items})

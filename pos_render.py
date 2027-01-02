@@ -81,6 +81,14 @@ def _tax_invoice_url(sale: dict[str, Any], base_url: str) -> str:
 
 
 # ------------------------------------------------------------------ 1. Thermal Receipt HTML (80mm / 58mm)
+def _effective_profile(doc: dict[str, Any], profile: dict[str, Any]) -> dict[str, Any]:
+    snap = doc.get("company_snapshot") if isinstance(doc, dict) else None
+    if isinstance(snap, dict) and snap:
+        from app import companies as _companies
+        return _companies.to_quote_profile(snap, profile)
+    return profile
+
+
 def render_thermal_receipt_html(
     sale: dict[str, Any],
     pos_settings: dict[str, Any],
@@ -97,6 +105,7 @@ def render_thermal_receipt_html(
     if width_mm == 58:
         base_px = max(10.5, base_px - 1.5)
 
+    profile = _effective_profile(sale, profile)
     is_void = sale.get("status") == "void"
     seller_name = str(profile.get("company_name") or branch_info.get("name") or "ร้านค้า")
     tax_id = str(profile.get("tax_id") or "")
@@ -356,6 +365,7 @@ def render_thermal_receipt_image(
             ops.append(("img", ((W - sz) // 2, y, im)))
             y += sz + 10
 
+    profile = _effective_profile(sale, profile)
     seller_name = str(profile.get("company_name") or branch_info.get("name") or "ร้านค้า")
     add_center(seller_name, 24, True, NAVY)
     if branch_info.get("display_title"):
@@ -443,6 +453,7 @@ def render_full_tax_invoice_html(
     profile: dict[str, Any],
     branch_info: dict[str, str],
 ) -> str:
+    profile = _effective_profile(tx, profile)
     seller_name = str(profile.get("company_name") or branch_info.get("name") or "บริษัท")
     tax_id = str(profile.get("tax_id") or "-")
     branch_no = str(branch_info.get("tax_branch_no") or "00000")

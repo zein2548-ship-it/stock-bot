@@ -48,6 +48,7 @@ _DEFAULT_BRANCH: dict[str, Any] = {
     "address": "",
     "phone": "",
     "warehouse_codes": [],
+    "default_company_id": "",
     "is_active": True,
     "is_default": True,
 }
@@ -148,6 +149,7 @@ async def ensure_loaded(force: bool = False) -> None:
                     "address": str(item.get("address") or "").strip()[:400],
                     "phone": str(item.get("phone") or "").strip()[:60],
                     "warehouse_codes": _clean_wh_codes(item.get("warehouse_codes")),
+                    "default_company_id": _clean_code(item.get("default_company_id")),
                     "is_active": True if is_def else bool(item.get("is_active", True)),
                     "is_default": is_def,
                 }
@@ -370,6 +372,7 @@ async def create_branch(fields: dict[str, Any], actor_id: int) -> dict[str, Any]
         "address": address,
         "phone": phone,
         "warehouse_codes": wh_codes,
+        "default_company_id": _clean_code(fields.get("default_company_id")),
         "is_active": True,
         "is_default": False,
     }
@@ -395,6 +398,8 @@ async def update_branch(code: str, fields: dict[str, Any], actor_id: int) -> dic
         br["address"] = str(fields.get("address") or "").strip()[:400]
     if "phone" in fields:
         br["phone"] = str(fields.get("phone") or "").strip()[:60]
+    if "default_company_id" in fields:
+        br["default_company_id"] = _clean_code(fields.get("default_company_id"))
     if "warehouse_codes" in fields:
         br["warehouse_codes"] = await _validated_branch_warehouses(
             fields, {str(w).upper() for w in (_branches[c].get("warehouse_codes") or [])})

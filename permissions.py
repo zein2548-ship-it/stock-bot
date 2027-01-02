@@ -113,6 +113,9 @@ FEATURES: list[dict[str, Any]] = [
     _f("pos.sell", "ขายหน้าร้าน POS เงินสด และพิมพ์ใบเสร็จอย่างย่อ", "ขายหน้าร้าน POS", (A,)),
     _f("pos.void", "ยกเลิกใบเสร็จ POS (คืนสต็อก)", "ขายหน้าร้าน POS", (A,)),
     _f("pos.settings", "ออกแบบใบเสร็จ POS / ตั้งค่า ภ.พ.06 / ออกใบกำกับเต็มรูป", "ขายหน้าร้าน POS", (A,)),
+    _f("wholesale.sell", "ขายส่ง (ลูกค้า, ใบสั่งขาย, ใบส่งของ, ใบแจ้งหนี้, ใบวางบิล, ใบเสร็จ)", "ขายส่ง", (A, S)),
+    _f("wholesale.approve", "อนุมัติขายส่ง / ออกใบลดหนี้-เพิ่มหนี้ / ตั้งราคาส่ง", "ขายส่ง", (A,)),
+    _f("companies.manage", "จัดการหัวบิลบริษัท (หลายนิติบุคคล)", "ผู้ดูแลระบบ (ล็อกเฉพาะ admin)", (A,), locked=True),
 ]
 FEATURE_BY_KEY = {f["key"]: f for f in FEATURES}
 LEGACY_FEATURES = {f["legacy"]: f["key"] for f in FEATURES if f["legacy"]}

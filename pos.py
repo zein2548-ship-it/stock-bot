@@ -16,7 +16,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, ROUND_HALF_UP
 from typing import Any
 
-from app import branches, db, exports, permissions, quotes
+from app import branches, companies, db, exports, permissions, quotes
 
 log = logging.getLogger(__name__)
 
@@ -393,13 +393,17 @@ async def create_cash_sale(payload: dict[str, Any], cashier: dict[str, Any]) -> 
 
     cash_received = _d2(payload.get("cash_received") or 0)
     pos_settings = await get_pos_settings()
-    profile = await quotes.get_profile()
+    await companies.ensure_loaded()
+    req_cid = str(payload.get("company_id") or "").strip().upper() or None
+    comp = companies.resolve_company(req_cid, bcode)
+    comp_snap = companies.company_snapshot(comp)
+    profile = companies.to_quote_profile(comp_snap, await quotes.get_profile())
     branch_info = branches.branch_print_info(bcode, profile)
     pos_id, rd_approval_no = branch_pos_meta(pos_settings, bcode)
 
     now = _now_bkk()
     yymm = now.strftime("%y%m")
-    rc_prefix = f"RC-{bcode}-{yymm}-"
+    rc_prefix = companies.doc_prefix_str(comp_snap, f"RC-{bcode}-{yymm}-")
 
     async with db._get_pool().connection() as conn:
         async with conn.transaction():
@@ -511,6 +515,8 @@ async def create_cash_sale(payload: dict[str, Any], cashier: dict[str, Any]) -> 
                 "receipt_no": receipt_no,
                 "public_token": public_token,
                 "payment_method": "cash",
+                "company_id": comp_snap["company_id"],
+                "company_snapshot": comp_snap,
                 "branch_code": bcode,
                 "branch_label": branch_info["display_title"],
                 "warehouse_code": wh["code"],
@@ -838,8 +844,12 @@ async def issue_full_tax_invoice(
     b_phone = _clean_text(buyer.get("buyer_phone") or "", 32)
 
     bcode = branches.normalize_branch_code(sale.get("branch_code"))
+    await companies.ensure_loaded()
+    comp_snap = sale.get("company_snapshot")
+    if not isinstance(comp_snap, dict) or not comp_snap:
+        comp_snap = companies.company_snapshot(companies.resolve_company(sale.get("company_id"), bcode))
     now = _now_bkk()
-    tx_prefix = f"TX-{bcode}-{now.strftime('%y%m')}-"
+    tx_prefix = companies.doc_prefix_str(comp_snap, f"TX-{bcode}-{now.strftime('%y%m')}-")
 
     async with db._get_pool().connection() as conn:
         async with conn.transaction():
@@ -851,6 +861,8 @@ async def issue_full_tax_invoice(
                 "sale_id": sale["sale_id"],
                 "receipt_no": sale["receipt_no"],
                 "public_token": sale["public_token"],
+                "company_id": comp_snap["company_id"],
+                "company_snapshot": comp_snap,
                 "branch_code": bcode,
                 "branch_label": sale.get("branch_label") or bcode,
                 "sale_date": str(sale.get("created_at") or "")[:10],
