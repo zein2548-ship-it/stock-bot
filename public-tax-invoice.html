@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🧾 ขอใบกำกับภาษีเต็มรูปออนไลน์</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  .wrap { max-width: 560px; margin: 14px auto; padding: 0 12px 48px; }
+  .card { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 2px 10px rgba(15,23,42,.08); margin-bottom: 12px; }
+  h1 { margin: 0 0 4px; font-size: 20px; color: #1e3a8a; }
+  .sub { font-size: 13px; color: #64748b; margin-bottom: 12px; }
+  label { display: block; font-size: 13px; font-weight: 700; color: #334155; margin: 10px 0 4px; }
+  input, textarea, select { width: 100%; padding: 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 15px; font-family: inherit; }
+  .btn { width: 100%; padding: 12px; border-radius: 9px; border: 0; background: #1e40af; color: #fff; font-weight: 700; font-size: 15px; cursor: pointer; text-decoration: none; display: inline-block; text-align: center; }
+  .btn.green { background: #16a34a; }
+  .btn.sec { background: #334155; margin-top: 8px; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .msg.warn { background: #fef3c7; color: #92400e; }
+  .row { display: flex; justify-content: space-between; font-size: 13.5px; margin: 4px 0; }
+  .item { border-top: 1px solid #e2e8f0; padding: 6px 0; font-size: 13px; display: flex; justify-content: space-between; gap: 8px; }
+  .hint { font-size: 12px; color: #64748b; margin-top: 3px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="card">
+    <h1>🧾 ขอใบกำกับภาษีเต็มรูปออนไลน์</h1>
+    <div class="sub">กรอกข้อมูลผู้ซื้อเพื่อออกใบกำกับภาษี / ใบเสร็จรับเงินฉบับเต็มจากใบกำกับภาษีอย่างย่อ</div>
+    <div id="alertBox" class="msg" hidden></div>
+    <div id="summaryBox" hidden>
+      <div class="row"><span>เลขที่ใบกำกับภาษีอย่างย่อ</span><strong id="rcNo"></strong></div>
+      <div class="row"><span>วันที่ซื้อ</span><span id="rcDate"></span></div>
+      <div class="row"><span>สาขา</span><span id="rcBranch"></span></div>
+      <div id="rcItems" style="margin:8px 0"></div>
+      <div class="row" style="border-top:1px solid #cbd5e1;padding-top:6px;font-weight:700;font-size:16px;color:#1e3a8a">
+        <span>ยอดสุทธิ (รวม VAT 7%)</span><span id="rcGrand"></span>
+      </div>
+    </div>
+  </div>
+
+  <div id="formCard" class="card" hidden>
+    <h3 style="margin:0 0 6px">ข้อมูลสำหรับออกใบกำกับภาษีเต็มรูป</h3>
+    <div class="hint" id="windowHint"></div>
+    <label for="buyerName">ชื่อบุคคล / ชื่อบริษัท *</label>
+    <input id="buyerName" placeholder="เช่น บจก.ตัวอย่าง จำกัด หรือ นายสมชาย ใจดี">
+
+    <label for="buyerTaxId">เลขประจำตัวผู้เสียภาษี 13 หลัก *</label>
+    <input id="buyerTaxId" inputmode="numeric" maxlength="13" placeholder="ตัวเลข 13 หลัก (ไม่ต้องมีขีด)">
+    <div class="hint" id="taxHint"></div>
+
+    <label for="branchType">ประเภทสาขา *</label>
+    <select id="branchType">
+      <option value="hq">สำนักงานใหญ่ (00000)</option>
+      <option value="branch">สาขา (ระบุเลขสาขา 5 หลัก)</option>
+    </select>
+
+    <div id="branchNoWrap" hidden>
+      <label for="branchNo">เลขสาขา (5 หลัก) *</label>
+      <input id="branchNo" inputmode="numeric" maxlength="5" placeholder="เช่น 00001">
+    </div>
+
+    <label for="buyerAddr">ที่อยู่ตามทะเบียนภาษี *</label>
+    <textarea id="buyerAddr" rows="3" placeholder="บ้านเลขที่ ถนน ตำบล/แขวง อำเภอ/เขต จังหวัด รหัสไปรษณีย์"></textarea>
+
+    <label for="buyerPhone">เบอร์โทรศัพท์ (ไม่บังคับ)</label>
+    <input id="buyerPhone" inputmode="tel" placeholder="08x-xxx-xxxx">
+
+    <label for="buyerEmail">อีเมล (ไม่บังคับ)</label>
+    <input id="buyerEmail" type="email" placeholder="name@company.com">
+
+    <div style="margin-top:14px">
+      <button class="btn green" id="submitBtn" type="button">✅ ยืนยันออกใบกำกับภาษีเต็มรูป</button>
+    </div>
+  </div>
+
+  <div id="doneCard" class="card" hidden>
+    <h3 style="margin:0 0 8px;color:#15803d">✅ ออกใบกำกับภาษีเต็มรูปแล้ว</h3>
+    <div class="row"><span>เลขที่ใบกำกับภาษีเต็มรูป</span><strong id="txNo"></strong></div>
+    <div class="row"><span>ผู้ซื้อ</span><span id="txBuyer"></span></div>
+    <div class="row"><span>เลขผู้เสียภาษี</span><span id="txTaxId"></span></div>
+    <div style="margin-top:12px">
+      <a class="btn" id="pdfLink" target="_blank" rel="noopener">📄 ดาวน์โหลดไฟล์ PDF</a>
+      <a class="btn sec" id="printLink" target="_blank" rel="noopener">🖨️ เปิดหน้าพิมพ์ A4</a>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var token = decodeURIComponent(location.pathname.split("/").pop() || "");
+
+  function money(n) { return Number(n || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function showMsg(text, kind) {
+    var b = $("alertBox");
+    if (!text) { b.hidden = true; return; }
+    b.hidden = false; b.className = "msg " + (kind || "ok"); b.textContent = text;
+  }
+  function checkThaiTaxId(raw) {
+    var d = String(raw || "").replace(/[^0-9]/g, "");
+    if (d.length !== 13) return false;
+    var sum = 0;
+    for (var i = 0; i < 12; i++) sum += parseInt(d[i], 10) * (13 - i);
+    return ((11 - (sum % 11)) % 10) === parseInt(d[12], 10);
+  }
+
+  function showIssued(tx) {
+    $("formCard").hidden = true;
+    $("doneCard").hidden = false;
+    $("txNo").textContent = tx.tax_invoice_no;
+    $("txBuyer").textContent = tx.buyer_name;
+    $("txTaxId").textContent = tx.buyer_tax_id + " (" + tx.buyer_branch_label + ")";
+    $("pdfLink").href = "/api/public/tax-invoice/" + encodeURIComponent(token) + ".pdf";
+    $("printLink").href = "/api/public/tax-invoice/" + encodeURIComponent(token) + "/print";
+  }
+
+  $("branchType").addEventListener("change", function () {
+    $("branchNoWrap").hidden = $("branchType").value !== "branch";
+  });
+  $("buyerTaxId").addEventListener("input", function () {
+    var v = $("buyerTaxId").value.replace(/[^0-9]/g, "");
+    $("buyerTaxId").value = v;
+    if (!v) { $("taxHint").textContent = ""; return; }
+    if (v.length < 13) { $("taxHint").textContent = "กรอกแล้ว " + v.length + "/13 หลัก"; return; }
+    $("taxHint").textContent = checkThaiTaxId(v) ? "✅ เลขประจำตัวผู้เสียภาษีถูกต้อง" : "❌ เลขประจำตัวผู้เสียภาษีไม่ถูกต้อง";
+  });
+
+  $("submitBtn").addEventListener("click", async function () {
+    var tid = $("buyerTaxId").value.trim();
+    if (!checkThaiTaxId(tid)) { showMsg("เลขประจำตัวผู้เสียภาษี 13 หลักไม่ถูกต้อง กรุณาตรวจสอบอีกครั้ง", "err"); return; }
+    try {
+      $("submitBtn").disabled = true;
+      var r = await fetch("/api/public/tax-invoice/" + encodeURIComponent(token), {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          buyer_name: $("buyerName").value.trim(),
+          buyer_tax_id: tid,
+          buyer_branch_type: $("branchType").value,
+          buyer_branch_no: $("branchNo").value.trim(),
+          buyer_address: $("buyerAddr").value.trim(),
+          buyer_phone: $("buyerPhone").value.trim(),
+          buyer_email: $("buyerEmail").value.trim()
+        })
+      });
+      var d = await r.json().catch(function () { return {}; });
+      if (!r.ok) throw new Error(d.detail || ("HTTP " + r.status));
+      showMsg("ออกใบกำกับภาษีเต็มรูปเรียบร้อยแล้ว สามารถดาวน์โหลด PDF ได้ทันที", "ok");
+      showIssued(d.tax_invoice);
+    } catch (e) { showMsg(e.message, "err"); }
+    finally { $("submitBtn").disabled = false; }
+  });
+
+  fetch("/api/public/tax-invoice/" + encodeURIComponent(token), { cache: "no-store" })
+    .then(function (r) { return r.json().then(function (d) { if (!r.ok) throw new Error(d.detail || "ไม่พบใบเสร็จ"); return d; }); })
+    .then(function (d) {
+      var rc = d.receipt;
+      $("summaryBox").hidden = false;
+      $("rcNo").textContent = rc.receipt_no;
+      $("rcDate").textContent = (rc.created_at || "").replace("T", " ").slice(0, 16);
+      $("rcBranch").textContent = rc.branch_label || "-";
+      $("rcGrand").textContent = money(rc.grand_total) + " บาท";
+      var box = $("rcItems"); box.replaceChildren();
+      (rc.items || []).forEach(function (it) {
+        var row = document.createElement("div"); row.className = "item";
+        row.innerHTML = "<span>" + it.name + " x " + it.qty + "</span><strong>" + money(it.line_total) + "</strong>";
+        box.appendChild(row);
+      });
+      if (d.tax_invoice) {
+        showIssued(d.tax_invoice);
+        return;
+      }
+      if (!d.eligible) {
+        showMsg(d.reason || "ไม่สามารถออกใบกำกับภาษีเต็มรูปได้", "warn");
+        return;
+      }
+      $("windowHint").textContent = "ขอใบกำกับภาษีเต็มรูปได้ 1 ครั้งภายใน " + d.window_days + " วันนับจากวันซื้อ";
+      $("formCard").hidden = false;
+    })
+    .catch(function (e) { showMsg(e.message, "err"); });
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,303 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>📋 รายการใบเสร็จ POS &amp; ปิดยอดเงินสด</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; overflow-x: auto; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: nowrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .adminnav-inner a.active, .adminnav-inner a:hover { background: #1e40af; color: #fff; }
+  .wrap { max-width: 1200px; margin: 14px auto; padding: 0 12px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 12px; }
+  .kpi { background: #fff; border-radius: 10px; padding: 12px; border: 1px solid #e2e8f0; }
+  .kpi .lbl { font-size: 12px; color: #64748b; }
+  .kpi .val { font-size: 20px; font-weight: 700; color: #1e3a8a; margin-top: 3px; }
+  .filters { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 8px; align-items: end; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 3px; }
+  input, select, textarea { width: 100%; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; font-family: inherit; }
+  .btn { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 12.5px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 4px; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { padding: 8px 6px; border-bottom: 1px solid #e2e8f0; text-align: left; vertical-align: top; }
+  th { background: #f8fafc; font-weight: 700; color: #334155; }
+  .badge { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .b-ok { background: #dcfce7; color: #166534; }
+  .b-void { background: #fee2e2; color: #991b1b; }
+  .b-tx { background: #dbeafe; color: #1e40af; }
+  .tbl-wrap { overflow-x: auto; }
+  dialog { border: 0; border-radius: 12px; max-width: 480px; width: 92vw; padding: 16px; box-shadow: 0 10px 30px rgba(0,0,0,.2); }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>📋 รายการใบเสร็จ POS &amp; ปิดยอดขายเงินสด</h1>
+    <div class="row">
+      <a class="btn primary" href="/pos">🧾 เปิดหน้าขาย POS</a>
+      <a class="btn" href="/admin/pos-settings">🎨 ออกแบบใบเสร็จ</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบ</h3>
+    <div class="filters">
+      <div><label for="uName">ชื่อผู้ใช้</label><input id="uName"></div>
+      <div><label for="uPass">รหัสผ่าน</label><input id="uPass" type="password"></div>
+      <div><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+    </div>
+  </section>
+
+  <section id="mainApp" hidden>
+    <div class="kpis" id="kpiGrid"></div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:8px">
+        <h3 style="margin:0">📊 ปิดยอดขายเงินสดประจำวัน</h3>
+        <div class="row">
+          <input id="closeDate" type="date" style="width:auto">
+          <button class="btn" id="loadCloseBtn" type="button">ดูยอดวัน</button>
+        </div>
+      </div>
+      <div id="closeBreakdown" style="font-size:13px;color:#334155"></div>
+    </div>
+
+    <div class="card">
+      <div class="filters">
+        <div><label for="fFrom">ตั้งแต่</label><input id="fFrom" type="date"></div>
+        <div><label for="fTo">ถึง</label><input id="fTo" type="date"></div>
+        <div><label for="fBranch">สาขา</label><input id="fBranch" placeholder="เช่น BKK"></div>
+        <div><label for="fCashier">แคชเชียร์</label><input id="fCashier" placeholder="ชื่อผู้ขาย"></div>
+        <div><label for="fStatus">สถานะ</label><select id="fStatus"><option value="">ทั้งหมด</option><option value="active">ปกติ</option><option value="void">ยกเลิกแล้ว</option></select></div>
+        <div><label for="fSearch">ค้นหาเลขที่/ลูกค้า</label><input id="fSearch" placeholder="RC-..."></div>
+        <div class="row">
+          <button class="btn primary" id="searchBtn" type="button">ค้นหา</button>
+          <a class="btn green" id="exportBtn" href="/api/pos/export.xlsx">📥 Excel</a>
+        </div>
+      </div>
+    </div>
+
+    <div class="card tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>เลขที่ใบเสร็จ</th>
+            <th>วันเวลา / สาขา</th>
+            <th>แคชเชียร์ / ลูกค้า</th>
+            <th style="text-align:right">ยอดสุทธิ</th>
+            <th>สถานะ / ใบกำกับเต็มรูป</th>
+            <th>จัดการ</th>
+          </tr>
+        </thead>
+        <tbody id="salesBody"></tbody>
+      </table>
+    </div>
+  </section>
+</div>
+
+<dialog id="taxDlg">
+  <h3 style="margin:0 0 8px">ออกใบกำกับภาษีเต็มรูป (เจ้าหน้าที่)</h3>
+  <div id="taxDlgSub" style="font-size:13px;color:#475569;margin-bottom:8px"></div>
+  <label>ชื่อบุคคล/บริษัท *</label><input id="mBuyerName">
+  <label style="margin-top:6px">เลขผู้เสียภาษี 13 หลัก *</label><input id="mBuyerTax" maxlength="13">
+  <label style="margin-top:6px">สาขา</label>
+  <select id="mBranchType"><option value="hq">สำนักงานใหญ่ (00000)</option><option value="branch">สาขา</option></select>
+  <label style="margin-top:6px">เลขสาขา (ถ้าเป็นสาขา)</label><input id="mBranchNo" maxlength="5" placeholder="00001">
+  <label style="margin-top:6px">ที่อยู่ *</label><textarea id="mBuyerAddr" rows="2"></textarea>
+  <div class="row" style="margin-top:12px;justify-content:flex-end">
+    <button class="btn" id="mCancelBtn" type="button">ปิด</button>
+    <button class="btn primary" id="mSubmitBtn" type="button">ออกใบกำกับภาษีเต็มรูป</button>
+  </div>
+</dialog>
+
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var CSRF = { "X-Requested-With": "stockbot-admin" };
+  var activeSaleNo = "";
+
+  function money(n) { return Number(n || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function showMsg(text, kind) {
+    var b = $("alertBox");
+    if (!text) { b.hidden = true; return; }
+    b.hidden = false; b.className = "msg " + (kind || "ok"); b.textContent = text;
+  }
+  async function api(url, opts) {
+    var init = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts || {});
+    init.headers = Object.assign({}, CSRF, init.headers || {});
+    if (init.body && typeof init.body === "object") {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(init.body);
+    }
+    var r = await fetch(url, init);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { var e = new Error(d.detail || ("HTTP " + r.status)); e.status = r.status; throw e; }
+    return d;
+  }
+
+  function qs() {
+    var p = new URLSearchParams();
+    if ($("fFrom").value) p.set("date_from", $("fFrom").value);
+    if ($("fTo").value) p.set("date_to", $("fTo").value);
+    if ($("fBranch").value.trim()) p.set("branch_code", $("fBranch").value.trim());
+    if ($("fCashier").value.trim()) p.set("cashier", $("fCashier").value.trim());
+    if ($("fStatus").value) p.set("status", $("fStatus").value);
+    if ($("fSearch").value.trim()) p.set("q", $("fSearch").value.trim());
+    return p.toString();
+  }
+
+  async function loadClose() {
+    var dt = $("closeDate").value;
+    var res = await api("/api/pos/daily-close" + (dt ? ("?date=" + encodeURIComponent(dt)) : ""));
+    var d = res.summary || {};
+    $("closeDate").value = d.date || "";
+    var kpis = [
+      { lbl: "ยอดขายเงินสด (" + (d.date || "") + ")", val: "฿" + money(d.total_cash) },
+      { lbl: "จำนวนบิลปกติ / ยกเลิก", val: (d.active_count || 0) + " / " + (d.void_count || 0) },
+      { lbl: "มูลค่าก่อน VAT", val: "฿" + money(d.vat_base) },
+      { lbl: "ภาษีมูลค่าเพิ่ม 7%", val: "฿" + money(d.vat_amount) }
+    ];
+    var g = $("kpiGrid"); g.replaceChildren();
+    kpis.forEach(function (k) {
+      var el = document.createElement("div"); el.className = "kpi";
+      el.innerHTML = '<div class="lbl">' + k.lbl + '</div><div class="val">' + k.val + '</div>';
+      g.appendChild(el);
+    });
+    var parts = [];
+    if (d.by_branch && d.by_branch.length) {
+      parts.push("<strong>แยกตามสาขา:</strong> " + d.by_branch.map(function (b) { return (b.branch_label || b.branch_code) + " (" + b.count + " บิล · ฿" + money(b.total) + ")"; }).join(" | "));
+    }
+    if (d.by_cashier && d.by_cashier.length) {
+      parts.push("<strong>แยกตามแคชเชียร์:</strong> " + d.by_cashier.map(function (c) { return c.cashier + " (" + c.count + " บิล · ฿" + money(c.total) + ")"; }).join(" | "));
+    }
+    $("closeBreakdown").innerHTML = parts.length ? parts.join("<br>") : "ยังไม่มีรายการขายเงินสดในวันนี้";
+  }
+
+  async function loadSales() {
+    var q = qs();
+    $("exportBtn").href = "/api/pos/export.xlsx" + (q ? ("?" + q) : "");
+    var d = await api("/api/pos/sales" + (q ? ("?" + q) : ""));
+    var tb = $("salesBody"); tb.replaceChildren();
+    (d.items || []).forEach(function (s) {
+      var tr = document.createElement("tr");
+      var stBadge = s.status === "void"
+        ? '<span class="badge b-void">ยกเลิก</span>'
+        : '<span class="badge b-ok">ปกติ</span>';
+      var txBadge = s.full_tax_invoice_no
+        ? '<div style="margin-top:4px"><span class="badge b-tx">เต็มรูป: ' + s.full_tax_invoice_no + '</span></div>'
+        : '';
+      tr.innerHTML =
+        '<td><strong>' + s.receipt_no + '</strong></td>' +
+        '<td>' + String(s.created_at || "").replace("T", " ").slice(0, 16) + '<br><span style="color:#64748b">' + s.branch_code + ' / ' + s.warehouse_code + '</span></td>' +
+        '<td>' + (s.cashier_name || "-") + '<br><span style="color:#64748b">' + (s.customer_name || "-") + '</span></td>' +
+        '<td style="text-align:right;font-weight:700">฿' + money(s.grand_total) + '</td>' +
+        '<td>' + stBadge + txBadge + '</td>' +
+        '<td class="act"></td>';
+      var act = tr.querySelector(".act");
+      var wrap = document.createElement("div"); wrap.className = "row";
+
+      var aPrint = document.createElement("a"); aPrint.className = "btn sm"; aPrint.target = "_blank";
+      aPrint.href = "/api/pos/sales/" + encodeURIComponent(s.sale_id) + "/receipt?copy=1"; aPrint.textContent = "🖨️ พิมพ์สำเนา";
+      wrap.appendChild(aPrint);
+
+      var aPdf = document.createElement("a"); aPdf.className = "btn sm"; aPdf.target = "_blank";
+      aPdf.href = "/api/pos/sales/" + encodeURIComponent(s.sale_id) + "/receipt.pdf?copy=1"; aPdf.textContent = "📄 PDF";
+      wrap.appendChild(aPdf);
+
+      if (s.full_tax_invoice_no) {
+        var aTx = document.createElement("a"); aTx.className = "btn sm primary"; aTx.target = "_blank";
+        aTx.href = "/api/public/tax-invoice/" + encodeURIComponent(s.public_token) + ".pdf"; aTx.textContent = "🧾 เต็มรูป PDF";
+        wrap.appendChild(aTx);
+        var bReset = document.createElement("button"); bReset.type = "button"; bReset.className = "btn sm"; bReset.textContent = "ปลดล็อกขอใหม่";
+        bReset.addEventListener("click", async function () {
+          if (!confirm("ปลดล็อกให้ลูกค้าขอใบกำกับภาษีเต็มรูปใหม่สำหรับ " + s.receipt_no + " ?")) return;
+          try { await api("/api/pos/sales/" + encodeURIComponent(s.sale_id) + "/tax-invoice/reset", { method: "POST" }); showMsg("ปลดล็อกแล้ว", "ok"); loadSales(); }
+          catch (e) { showMsg(e.message, "err"); }
+        });
+        wrap.appendChild(bReset);
+      } else if (s.status !== "void") {
+        var bTx = document.createElement("button"); bTx.type = "button"; bTx.className = "btn sm primary"; bTx.textContent = "ออกเต็มรูป";
+        bTx.addEventListener("click", function () {
+          activeSaleNo = s.sale_id;
+          $("taxDlgSub").textContent = "อ้างอิงใบเสร็จ " + s.receipt_no + " ยอด ฿" + money(s.grand_total);
+          $("taxDlg").showModal();
+        });
+        wrap.appendChild(bTx);
+
+        var bVoid = document.createElement("button"); bVoid.type = "button"; bVoid.className = "btn sm danger"; bVoid.textContent = "ยกเลิกบิล";
+        bVoid.addEventListener("click", async function () {
+          var reason = prompt("ระบุเหตุผลการยกเลิกใบเสร็จ " + s.receipt_no + ":");
+          if (!reason || !reason.trim()) return;
+          try {
+            await api("/api/pos/sales/" + encodeURIComponent(s.sale_id) + "/void", { method: "POST", body: { reason: reason.trim() } });
+            showMsg("ยกเลิกใบเสร็จ " + s.receipt_no + " และคืนสต็อกแล้ว", "ok");
+            await Promise.all([loadSales(), loadClose()]);
+          } catch (e) { showMsg(e.message, "err"); }
+        });
+        wrap.appendChild(bVoid);
+      }
+
+      act.appendChild(wrap);
+      tb.appendChild(tr);
+    });
+  }
+
+  async function boot() {
+    try {
+      await Promise.all([loadClose(), loadSales()]);
+      $("loginCard").hidden = true; $("mainApp").hidden = false;
+    } catch (e) {
+      if (e.status === 401) { $("loginCard").hidden = false; $("mainApp").hidden = true; }
+      else showMsg(e.message, "err");
+    }
+  }
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", { method: "POST", body: { username: $("uName").value.trim(), password: $("uPass").value } });
+      showMsg(""); await boot(); if (window.refreshAdminNav) window.refreshAdminNav();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+  $("searchBtn").addEventListener("click", loadSales);
+  $("loadCloseBtn").addEventListener("click", loadClose);
+  $("mCancelBtn").addEventListener("click", function () { $("taxDlg").close(); });
+  $("mSubmitBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/pos/sales/" + encodeURIComponent(activeSaleNo) + "/tax-invoice", {
+        method: "POST",
+        body: {
+          buyer_name: $("mBuyerName").value.trim(),
+          buyer_tax_id: $("mBuyerTax").value.trim(),
+          buyer_branch_type: $("mBranchType").value,
+          buyer_branch_no: $("mBranchNo").value.trim(),
+          buyer_address: $("mBuyerAddr").value.trim()
+        }
+      });
+      $("taxDlg").close();
+      showMsg("ออกใบกำกับภาษีเต็มรูปเรียบร้อยแล้ว", "ok");
+      await loadSales();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>

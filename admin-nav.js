@@ -6,7 +6,7 @@
     if (!data || !data.ok) return;
     window.__ME_PERMS__ = data;
     // Pages whose own code does not populate a user header use the shared identity.
-    if (/^\/admin\/(attendance|guide|secretary|chat-archive|backup)\/?$/.test(window.location.pathname || "") && data.user) {
+    if (/^(\/pos|\/admin\/(attendance|guide|secretary|chat-archive|backup|pos|pos-settings))\/?$/.test(window.location.pathname || "") && data.user) {
       var sharedWho = document.getElementById("whoAmI");
       if (sharedWho) {
         sharedWho.textContent = (data.user.full_name || data.user.username || "") +

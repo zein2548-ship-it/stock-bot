@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf, chat_archive, backup_system
+from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf, chat_archive, backup_system, pos, pos_render
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1039,6 +1039,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/secretary", "🤵 เลขาส่วนตัว AI", "เซ็นเอกสาร 2 ฝ่าย, ตั้งเตือน, ความจำ AI และกลุ่มงาน LINE", ("ai.secretary", "admin.users")),
             ("/admin/chat-archive", "🗂️ คลังแชท", "ค้นหาข้อความ รูปภาพ และไฟล์จากกลุ่มงาน LINE", ("chat.archive.view",)),
             ("/admin/backup", "💾 สำรองข้อมูล", "สำรองฐานข้อมูล Excel และซอร์สโค้ดโปรแกรม", ("admin.audit", "admin.users")),
+            ("/pos", "🧾 ขายหน้าร้าน POS", "ขายเงินสด ออกใบกำกับภาษีอย่างย่อ และตัดสต็อกทันที", ("pos.sell",)),
+            ("/admin/pos", "📋 รายการใบเสร็จ POS", "ค้นหาใบเสร็จ พิมพ์ซ้ำ ยกเลิก สรุปปิดยอด และออกใบกำกับเต็มรูป", ("pos.sell", "pos.void", "pos.settings")),
+            ("/admin/pos-settings", "🎨 ออกแบบใบเสร็จ POS", "ตั้งค่าขนาดกระดาษ 80/58mm, ภ.พ.06, QR และคูปองท้ายใบเสร็จ", ("pos.settings",)),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -3086,6 +3089,376 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         except backup_system.BackupError as exc:
             raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
         return JSONResponse(report, headers={"Cache-Control": "no-store"})
+
+    # -------------------------------------------------------------- UO-68: POS Cash Sales, Receipts & Full Tax Invoice
+    async def _require_pos_user(request: Request, *feats: str) -> dict[str, Any]:
+        user = await _require_session_user_uo67(request)
+        await permissions.ensure_loaded()
+        if user.get("role") == "admin":
+            return user
+        if not feats or any(permissions.can(user, f) for f in feats):
+            return user
+        raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์ใช้งานระบบขายหน้าร้าน POS")
+
+    @app.get("/pos", response_class=HTMLResponse)
+    async def pos_page() -> HTMLResponse:
+        html = (STATIC_DIR / "pos.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/admin/pos", response_class=HTMLResponse)
+    async def admin_pos_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-pos.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/admin/pos-settings", response_class=HTMLResponse)
+    async def admin_pos_settings_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-pos-settings.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/pos/bootstrap")
+    async def api_pos_bootstrap(request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.sell", "pos.void", "pos.settings")
+        await branches.ensure_loaded()
+        vis_br = branches.visible_branch_codes(user)
+        br_list = [
+            {"code": b["code"], "name": b["name"], "tax_branch_no": b.get("tax_branch_no") or ""}
+            for b in branches.list_branches()
+            if vis_br is None or b["code"] in vis_br
+        ]
+        vis_wh = permissions.visible_warehouse_codes(user)
+        wh_rows = await db.fetch_all("SELECT id, code, name FROM warehouses WHERE is_active ORDER BY code ASC")
+        wh_list = [
+            {"id": int(w["id"]), "code": w["code"], "name": w["name"]}
+            for w in (wh_rows or [])
+            if not db.is_quarantine_warehouse(w["code"])
+            and (vis_wh is None or w["code"].upper() in {x.upper() for x in vis_wh})
+        ]
+        cfg = await pos.get_pos_settings()
+        return JSONResponse({
+            "ok": True,
+            "branches": br_list,
+            "warehouses": wh_list,
+            "settings": cfg,
+            "caps": {
+                "canSell": user.get("role") == "admin" or permissions.can(user, "pos.sell"),
+                "canVoid": user.get("role") == "admin" or permissions.can(user, "pos.void"),
+                "canSettings": user.get("role") == "admin" or permissions.can(user, "pos.settings"),
+            },
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/catalog")
+    async def api_pos_catalog(request: Request, warehouse_code: str, search: str | None = None, limit: int = 30) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.sell", "pos.settings")
+        try:
+            items = await pos.pos_catalog(user, warehouse_code, search, limit)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/pos/sales")
+    async def api_pos_create_sale(request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.sell")
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง")
+        try:
+            sale = await pos.create_cash_sale(body, user)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({
+            "ok": True,
+            "sale": sale,
+            "receipt_url": f"/api/pos/sales/{sale['sale_id']}/receipt",
+            "receipt_pdf_url": f"/api/pos/sales/{sale['sale_id']}/receipt.pdf",
+            "receipt_png_url": f"/api/pos/sales/{sale['sale_id']}/receipt.png",
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/sales")
+    async def api_pos_list_sales(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        branch_code: str | None = None,
+        cashier: str | None = None,
+        status: str | None = None,
+        q: str | None = None,
+    ) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.sell", "pos.void", "pos.settings")
+        items = await pos.list_sales(
+            user, date_from=date_from, date_to=date_to, branch_code=branch_code,
+            cashier=cashier, status=status, q=q,
+        )
+        return JSONResponse({"ok": True, "items": items}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/daily-close")
+    async def api_pos_daily_close(request: Request, date: str | None = None, branch_code: str | None = None) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.sell", "pos.void", "pos.settings")
+        summ = await pos.daily_close_summary(user, target_date=date, branch_code=branch_code)
+        return JSONResponse({"ok": True, "summary": summ}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/export.xlsx")
+    async def api_pos_export_xlsx(
+        request: Request,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        branch_code: str | None = None,
+        status: str | None = None,
+    ) -> Response:
+        user = await _require_pos_user(request, "pos.sell", "pos.void", "pos.settings")
+        items = await pos.list_sales(user, date_from=date_from, date_to=date_to, branch_code=branch_code, status=status, limit=5000)
+        data = pos.export_sales_xlsx(items)
+        return Response(
+            data,
+            media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": 'attachment; filename="pos-receipts.xlsx"', "Cache-Control": "no-store"},
+        )
+
+    async def _load_sale_for_render(sale_id: str, request: Request) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], dict[str, str], str]:
+        await _require_pos_user(request, "pos.sell", "pos.void", "pos.settings")
+        sale = await pos.get_sale(sale_id)
+        if not sale:
+            raise HTTPException(status_code=404, detail="ไม่พบใบเสร็จนี้")
+        cfg = await pos.get_pos_settings()
+        profile = await quotes.get_profile()
+        await branches.ensure_loaded()
+        binfo = branches.branch_print_info(sale.get("branch_code"), profile)
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        return sale, cfg, profile, binfo, base
+
+    @app.get("/api/pos/sales/{sale_id}/receipt", response_class=HTMLResponse)
+    async def api_pos_receipt_html(sale_id: str, request: Request, copy: int = 0, auto: int = 0) -> HTMLResponse:
+        sale, cfg, profile, binfo, base = await _load_sale_for_render(sale_id, request)
+        html = pos_render.render_thermal_receipt_html(sale, cfg, profile, binfo, copy=bool(copy), base_url=base, auto_print=bool(auto))
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/sales/{sale_id}/receipt.pdf")
+    async def api_pos_receipt_pdf(sale_id: str, request: Request, copy: int = 0) -> Response:
+        sale, cfg, profile, binfo, base = await _load_sale_for_render(sale_id, request)
+        data = pos_render.render_thermal_receipt_image(sale, cfg, profile, binfo, copy=bool(copy), base_url=base, as_pdf=True)
+        return Response(
+            data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{sale["receipt_no"]}.pdf"', "Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/pos/sales/{sale_id}/receipt.png")
+    async def api_pos_receipt_png(sale_id: str, request: Request, copy: int = 0) -> Response:
+        sale, cfg, profile, binfo, base = await _load_sale_for_render(sale_id, request)
+        data = pos_render.render_thermal_receipt_image(sale, cfg, profile, binfo, copy=bool(copy), base_url=base, as_pdf=False)
+        return Response(
+            data,
+            media_type="image/png",
+            headers={"Content-Disposition": f'inline; filename="{sale["receipt_no"]}.png"', "Cache-Control": "no-store"},
+        )
+
+    @app.post("/api/pos/sales/{sale_id}/void")
+    async def api_pos_void_sale(sale_id: str, request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.void")
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        try:
+            updated = await pos.void_sale(sale_id, str((body or {}).get("reason") or ""), user)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "sale": updated}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/pos/sales/{sale_id}/tax-invoice")
+    async def api_pos_admin_issue_tax_invoice(sale_id: str, request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.settings")
+        _check_admin_csrf(request)
+        sale = await pos.get_sale(sale_id)
+        if not sale:
+            raise HTTPException(status_code=404, detail="ไม่พบใบเสร็จนี้")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        try:
+            tx = await pos.issue_full_tax_invoice(sale, body or {}, issued_via="admin", actor=user)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "tax_invoice": tx}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/pos/sales/{sale_id}/tax-invoice/reset")
+    async def api_pos_reset_tax_invoice(sale_id: str, request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.settings")
+        _check_admin_csrf(request)
+        try:
+            updated = await pos.reset_tax_invoice_lock(sale_id, user)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "sale": updated}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/pos/settings")
+    async def api_pos_get_settings(request: Request) -> JSONResponse:
+        await _require_pos_user(request, "pos.settings")
+        cfg = await pos.get_pos_settings()
+        profile = await quotes.get_profile()
+        await branches.ensure_loaded()
+        return JSONResponse({
+            "ok": True,
+            "settings": cfg,
+            "profile": profile,
+            "branches": branches.list_branches(),
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/pos/settings")
+    async def api_pos_put_settings(request: Request) -> JSONResponse:
+        user = await _require_pos_user(request, "pos.settings")
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        try:
+            cfg = await pos.save_pos_settings(body or {}, user)
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "settings": cfg}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/pos/settings/preview", response_class=HTMLResponse)
+    async def api_pos_settings_preview(request: Request) -> HTMLResponse:
+        await _require_pos_user(request, "pos.settings")
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        cfg = dict(await pos.get_pos_settings())
+        if isinstance(body, dict):
+            cfg.update(body)
+        profile = await quotes.get_profile()
+        await branches.ensure_loaded()
+        binfo = branches.branch_print_info("HQ", profile)
+        sample_sale = {
+            "sale_id": "PREVIEW",
+            "receipt_no": "RC-HQ-2701-0001",
+            "public_token": "preview-token-sample",
+            "branch_code": "HQ",
+            "branch_label": binfo["display_title"],
+            "pos_id": cfg.get("pos_id") or "POS-01",
+            "rd_approval_no": cfg.get("rd_approval_no") or "",
+            "cashier_name": "ตัวอย่าง แคชเชียร์",
+            "customer_name": "ลูกค้าหน้าร้าน",
+            "customer_phone": "081-234-5678",
+            "items": [
+                {"sku": "65156", "name": "ชักโครกชิ้นเดียว รุ่นไฮเฟล", "qty": 1, "unit": "ชุด", "unit_price": 3950.0, "discount_amount": 0.0, "line_total": 3950.0},
+                {"sku": "RONDA", "name": "โถปัสสาวะ LASUMO รอนด้า", "qty": 2, "unit": "ชุด", "unit_price": 980.0, "discount_amount": 100.0, "line_total": 1860.0},
+            ],
+            "subtotal": 5910.0,
+            "bill_discount_amount": 10.0,
+            "grand_total": 5800.0,
+            "vat_base": 5420.56,
+            "vat_amount": 379.44,
+            "cash_received": 6000.0,
+            "change_amount": 200.0,
+            "coupons": pos._generate_coupons(cfg, "RC-HQ-2701-0001"),
+            "status": "active",
+            "created_at": pos._now_iso(),
+        }
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        html = pos_render.render_thermal_receipt_html(sample_sale, cfg, profile, binfo, base_url=base)
+        return HTMLResponse(html, headers={"Cache-Control": "no-store"})
+
+    # Public customer self-service full tax invoice
+    @app.get("/tax-invoice/{token}", response_class=HTMLResponse)
+    async def public_tax_invoice_page(token: str) -> HTMLResponse:
+        html = (STATIC_DIR / "public-tax-invoice.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/public/tax-invoice/{token}.pdf")
+    async def public_tax_invoice_pdf(token: str) -> Response:
+        sale = await pos.find_sale_by_token(token)
+        if not sale or not sale.get("tax_invoice_id"):
+            raise HTTPException(status_code=404, detail="ไม่พบใบกำกับภาษีเต็มรูปสำหรับลิงก์นี้")
+        tx = await pos.get_tax_invoice(str(sale["tax_invoice_id"]))
+        if not tx:
+            raise HTTPException(status_code=404, detail="ไม่พบข้อมูลใบกำกับภาษีเต็มรูป")
+        profile = await quotes.get_profile()
+        await branches.ensure_loaded()
+        binfo = branches.branch_print_info(tx.get("branch_code"), profile)
+        data = pos_render.render_full_tax_invoice_pdf(tx, profile, binfo)
+        return Response(
+            data,
+            media_type="application/pdf",
+            headers={"Content-Disposition": f'inline; filename="{tx["tax_invoice_no"]}.pdf"', "Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/public/tax-invoice/{token}/print", response_class=HTMLResponse)
+    async def public_tax_invoice_print(token: str) -> HTMLResponse:
+        sale = await pos.find_sale_by_token(token)
+        if not sale or not sale.get("tax_invoice_id"):
+            raise HTTPException(status_code=404, detail="ไม่พบใบกำกับภาษีเต็มรูปสำหรับลิงก์นี้")
+        tx = await pos.get_tax_invoice(str(sale["tax_invoice_id"]))
+        if not tx:
+            raise HTTPException(status_code=404, detail="ไม่พบข้อมูลใบกำกับภาษีเต็มรูป")
+        profile = await quotes.get_profile()
+        await branches.ensure_loaded()
+        binfo = branches.branch_print_info(tx.get("branch_code"), profile)
+        return HTMLResponse(pos_render.render_full_tax_invoice_html(tx, profile, binfo), headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/public/tax-invoice/{token}")
+    async def public_tax_invoice_info(token: str) -> JSONResponse:
+        sale = await pos.find_sale_by_token(token)
+        if not sale:
+            raise HTTPException(status_code=404, detail="ไม่พบใบเสร็จนี้ หรือลิงก์ไม่ถูกต้อง")
+        cfg = await pos.get_pos_settings()
+        ok, err = pos.check_tax_invoice_eligibility(sale, cfg, is_admin=False)
+        tx = await pos.get_tax_invoice(str(sale["tax_invoice_id"])) if sale.get("tax_invoice_id") else None
+        summary = {
+            "receipt_no": sale["receipt_no"],
+            "created_at": sale["created_at"],
+            "branch_label": sale.get("branch_label"),
+            "items": [{"sku": i.get("sku"), "name": i.get("name"), "qty": i.get("qty"), "unit": i.get("unit"), "line_total": i.get("line_total")} for i in (sale.get("items") or [])],
+            "vat_base": sale.get("vat_base"),
+            "vat_amount": sale.get("vat_amount"),
+            "grand_total": sale.get("grand_total"),
+            "status": sale.get("status"),
+        }
+        return JSONResponse({
+            "ok": True,
+            "receipt": summary,
+            "eligible": ok,
+            "reason": err,
+            "window_days": int(cfg.get("tax_invoice_window_days") or 3),
+            "tax_invoice": tx,
+        }, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/public/tax-invoice/{token}")
+    async def public_tax_invoice_submit(token: str, request: Request) -> JSONResponse:
+        client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "") or "-").split(",")[0].strip()
+        try:
+            pos.check_public_rate_limit(f"ip:{client_ip}")
+            pos.check_public_rate_limit(f"tok:{token}")
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        sale = await pos.find_sale_by_token(token)
+        if not sale:
+            raise HTTPException(status_code=404, detail="ไม่พบใบเสร็จนี้ หรือลิงก์ไม่ถูกต้อง")
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        base = _web_base(request.app.state.settings) or str(request.base_url).rstrip("/")
+        try:
+            tx = await pos.issue_full_tax_invoice(
+                sale, body or {}, issued_via="self_service", line=request.app.state.line, base_url=base
+            )
+        except pos.PosError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({
+            "ok": True,
+            "tax_invoice": tx,
+            "pdf_url": f"/api/public/tax-invoice/{token}.pdf",
+            "print_url": f"/api/public/tax-invoice/{token}/print",
+        }, headers={"Cache-Control": "no-store"})
 
     # -------------------------------------------------------------- UO-57: E-Signature & Personal Secretary Web/API
     async def _require_sec_web_user(request: Request, *, allow_quote: bool = False) -> dict[str, Any]:
@@ -16873,6 +17246,12 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("chat.archive.view",)
     if p == "/admin/backup" or p.startswith("/api/admin/backup"):
         return ("admin.audit", "admin.users")
+    if p == "/pos" or p == "/api/pos/bootstrap" or p == "/api/pos/catalog" or p == "/api/pos/daily-close":
+        return ("pos.sell", "pos.void", "pos.settings")
+    if p == "/admin/pos" or p.startswith("/api/pos/sales") or p == "/api/pos/export.xlsx":
+        return ("pos.sell", "pos.void", "pos.settings")
+    if p == "/admin/pos-settings" or p.startswith("/api/pos/settings"):
+        return ("pos.settings",)
     if p.startswith("/api/secretary/esign"):
         return ("ai.secretary", "quote.use")
     if p.startswith("/api/secretary"):

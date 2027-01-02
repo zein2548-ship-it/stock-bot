@@ -1,0 +1,378 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🧾 ขายหน้าร้าน POS (เงินสด)</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; overflow-x: auto; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: nowrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .adminnav-inner a.active, .adminnav-inner a:hover { background: #1e40af; color: #fff; }
+  .wrap { max-width: 1180px; margin: 12px auto; padding: 0 10px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .layout { display: grid; grid-template-columns: 1.15fr 1fr; gap: 12px; }
+  @media (max-width: 820px) { .layout { grid-template-columns: 1fr; } }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 3px; }
+  input, select { width: 100%; padding: 9px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .btn { padding: 9px 14px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 13px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; justify-content: center; gap: 5px; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn.sm { padding: 5px 9px; font-size: 12px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .prod-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(145px, 1fr)); gap: 8px; margin-top: 10px; max-height: 460px; overflow-y: auto; }
+  .prod { border: 1px solid #e2e8f0; border-radius: 10px; padding: 8px; cursor: pointer; display: flex; flex-direction: column; gap: 4px; background: #fff; text-align: left; }
+  .prod:hover { border-color: #1e40af; background: #eff6ff; }
+  .prod img { width: 100%; height: 84px; object-fit: cover; border-radius: 6px; background: #f1f5f9; }
+  .prod .pname { font-size: 12.5px; font-weight: 700; line-height: 1.3; }
+  .prod .pmeta { font-size: 11px; color: #64748b; }
+  .prod .pprice { font-size: 14px; font-weight: 700; color: #1e3a8a; margin-top: auto; }
+  .cart-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 10px; margin-bottom: 8px; }
+  .cart-top { display: flex; justify-content: space-between; gap: 8px; align-items: flex-start; }
+  .sum-box { background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 10px; padding: 10px; margin-top: 10px; }
+  .sum-line { display: flex; justify-content: space-between; font-size: 13px; margin: 3px 0; }
+  .sum-line.grand { font-size: 19px; font-weight: 700; color: #1e3a8a; border-top: 1px solid #cbd5e1; padding-top: 6px; margin-top: 6px; }
+  .quick-cash { display: flex; gap: 6px; flex-wrap: wrap; margin: 6px 0; }
+  .quick-cash button { padding: 5px 10px; border-radius: 999px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; font-size: 12px; cursor: pointer; }
+  .muted { color: #64748b; font-size: 12px; }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🧾 ขายหน้าร้าน POS (เงินสด)</h1>
+    <div class="row">
+      <a class="btn sm" href="/admin/pos">📋 รายการใบเสร็จ &amp; ปิดยอด</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบเพื่อขายหน้าร้าน POS</h3>
+    <div class="grid2">
+      <div><label for="uName">ชื่อผู้ใช้</label><input id="uName" autocomplete="username"></div>
+      <div><label for="uPass">รหัสผ่าน</label><input id="uPass" type="password" autocomplete="current-password"></div>
+    </div>
+    <div style="margin-top:10px"><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+  </section>
+
+  <section id="posApp" hidden>
+    <div class="card">
+      <div class="grid2">
+        <div>
+          <label for="branchSel">สาขา</label>
+          <select id="branchSel"></select>
+        </div>
+        <div>
+          <label for="whSel">คลังสินค้าที่ตัดสต็อก</label>
+          <select id="whSel"></select>
+        </div>
+      </div>
+    </div>
+
+    <div class="layout">
+      <!-- LEFT: BARCODE + CATALOG -->
+      <div>
+        <div class="card">
+          <label for="barcodeInput">📷 สแกนบาร์โค้ด / ค้นหาสินค้า (กด Enter เพื่อหยิบลงตะกร้าทันที)</label>
+          <div class="row">
+            <input id="barcodeInput" style="flex:1" placeholder="ยิงบาร์โค้ด หรือพิมพ์รหัส SKU / ชื่อสินค้า" autocomplete="off">
+            <button class="btn primary" id="searchBtn" type="button">ค้นหา</button>
+          </div>
+          <div id="prodGrid" class="prod-grid"></div>
+        </div>
+      </div>
+
+      <!-- RIGHT: CART + PAYMENT -->
+      <div>
+        <div class="card">
+          <div class="row" style="justify-content:space-between;margin-bottom:8px">
+            <h3 style="margin:0">🛒 รายการขายเงินสด</h3>
+            <button class="btn sm" id="clearCartBtn" type="button">ล้างตะกร้า</button>
+          </div>
+          <div id="cartList"></div>
+
+          <div class="grid2" style="margin-top:10px">
+            <div>
+              <label for="billDiscType">ส่วนลดท้ายบิล</label>
+              <select id="billDiscType"><option value="amount">บาท (฿)</option><option value="percent">เปอร์เซ็นต์ (%)</option></select>
+            </div>
+            <div>
+              <label for="billDiscVal">มูลค่าส่วนลด</label>
+              <input id="billDiscVal" type="number" min="0" step="0.01" value="0">
+            </div>
+          </div>
+
+          <div class="grid2" style="margin-top:8px">
+            <div><label for="custName">ชื่อลูกค้า (ไม่บังคับ)</label><input id="custName" placeholder="ลูกค้าหน้าร้าน"></div>
+            <div><label for="custPhone">เบอร์โทรลูกค้า (ไม่บังคับ)</label><input id="custPhone" placeholder="08x-xxx-xxxx"></div>
+          </div>
+
+          <div class="sum-box">
+            <div class="sum-line"><span>รวมสินค้า</span><span id="sumSub">0.00</span></div>
+            <div class="sum-line"><span>ส่วนลดท้ายบิล</span><span id="sumDisc">0.00</span></div>
+            <div class="sum-line grand"><span>ยอดสุทธิ (รวม VAT 7%)</span><span id="sumGrand">0.00 บาท</span></div>
+            <div class="sum-line muted"><span>มูลค่าก่อน VAT / ภาษีมูลค่าเพิ่ม 7%</span><span id="sumVat">0.00 / 0.00</span></div>
+          </div>
+
+          <div style="margin-top:10px">
+            <label for="cashIn">💵 รับเงินสด (บาท)</label>
+            <input id="cashIn" type="number" min="0" step="0.01" placeholder="กรอกจำนวนเงินที่รับ">
+            <div class="quick-cash" id="quickCash">
+              <button type="button" data-exact="1">พอดี</button>
+              <button type="button" data-add="100">+100</button>
+              <button type="button" data-add="500">+500</button>
+              <button type="button" data-add="1000">+1,000</button>
+            </div>
+            <div class="sum-line" style="font-size:16px;font-weight:700;color:#15803d">
+              <span>เงินทอน</span><span id="changeOut">0.00 บาท</span>
+            </div>
+          </div>
+
+          <div style="margin-top:12px">
+            <button class="btn green" id="confirmBtn" type="button" style="width:100%;padding:12px;font-size:16px">✅ ยืนยันขายเงินสด &amp; ออกใบเสร็จ</button>
+          </div>
+        </div>
+
+        <div id="doneCard" class="card" hidden>
+          <h3 style="margin:0 0 6px;color:#15803d">✅ ออกใบเสร็จเรียบร้อย</h3>
+          <div id="doneMeta" style="font-size:14px;margin-bottom:10px"></div>
+          <div class="row">
+            <a class="btn primary" id="donePrint" target="_blank" rel="noopener">🖨️ พิมพ์ใบเสร็จความร้อน</a>
+            <a class="btn" id="donePdf" target="_blank" rel="noopener">📄 เปิด PDF (LINE iOS)</a>
+            <button class="btn green" id="newSaleBtn" type="button">➕ ขายบิลใหม่</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var CSRF = { "X-Requested-With": "stockbot-admin" };
+  var state = { catalog: [], cart: [] };
+
+  function money(n) { return Number(n || 0).toLocaleString("th-TH", { minimumFractionDigits: 2, maximumFractionDigits: 2 }); }
+  function showMsg(text, kind) {
+    var b = $("alertBox");
+    if (!text) { b.hidden = true; return; }
+    b.hidden = false; b.className = "msg " + (kind || "ok"); b.textContent = text;
+  }
+  async function api(url, opts) {
+    var init = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts || {});
+    init.headers = Object.assign({}, CSRF, init.headers || {});
+    if (init.body && typeof init.body === "object") {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(init.body);
+    }
+    var r = await fetch(url, init);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { var e = new Error(d.detail || ("HTTP " + r.status)); e.status = r.status; throw e; }
+    return d;
+  }
+
+  function addToCart(p) {
+    var existing = state.cart.find(function (c) { return c.product_id === p.id; });
+    if (existing) {
+      if (existing.qty + 1 > p.available_qty) { showMsg("สต็อกพร้อมขายไม่พอ (" + p.available_qty + ")", "err"); return; }
+      existing.qty += 1;
+    } else {
+      if (p.available_qty <= 0) { showMsg("สินค้า " + p.sku + " หมดสต็อกในคลังนี้", "err"); return; }
+      state.cart.push({
+        product_id: p.id, sku: p.sku, name: p.name, unit: p.unit || "ชิ้น",
+        unit_price: Number(p.sale_price || 0), qty: 1, max_qty: p.available_qty,
+        discount_type: "amount", discount_value: 0
+      });
+    }
+    showMsg("");
+    renderCart();
+  }
+
+  function calcTotals() {
+    var sub = 0, lineDisc = 0;
+    state.cart.forEach(function (it) {
+      var gross = it.unit_price * it.qty;
+      var d = it.discount_type === "percent" ? (gross * it.discount_value / 100) : Math.min(gross, it.discount_value);
+      sub += gross;
+      lineDisc += d;
+    });
+    var afterLine = Math.max(0, sub - lineDisc);
+    var bt = $("billDiscType").value;
+    var bv = Math.max(0, Number($("billDiscVal").value || 0));
+    var bDisc = bt === "percent" ? (afterLine * Math.min(100, bv) / 100) : Math.min(afterLine, bv);
+    var grand = Math.max(0, Math.round((afterLine - bDisc) * 100) / 100);
+    var vBase = Math.round((grand / 1.07) * 100) / 100;
+    var vAmt = Math.round((grand - vBase) * 100) / 100;
+    return { sub: sub, lineDisc: lineDisc, bDisc: bDisc, grand: grand, vBase: vBase, vAmt: vAmt };
+  }
+
+  function updateSummary() {
+    var t = calcTotals();
+    $("sumSub").textContent = money(t.sub - t.lineDisc);
+    $("sumDisc").textContent = "-" + money(t.bDisc);
+    $("sumGrand").textContent = money(t.grand) + " บาท";
+    $("sumVat").textContent = money(t.vBase) + " / " + money(t.vAmt);
+    var cash = Number($("cashIn").value || 0);
+    var chg = Math.max(0, cash - t.grand);
+    $("changeOut").textContent = money(chg) + " บาท";
+  }
+
+  function renderCart() {
+    var box = $("cartList");
+    box.replaceChildren();
+    if (!state.cart.length) {
+      var em = document.createElement("div"); em.className = "muted"; em.textContent = "ยังไม่มีสินค้าในตะกร้า — ยิงบาร์โค้ดหรือแตะสินค้าด้านซ้าย";
+      box.appendChild(em);
+    }
+    state.cart.forEach(function (it, idx) {
+      var row = document.createElement("div");
+      row.className = "cart-item";
+      row.innerHTML =
+        '<div class="cart-top"><div><strong>' + it.sku + '</strong> · ' + it.name +
+        '<div class="muted">฿' + money(it.unit_price) + ' / ' + it.unit + ' (พร้อมขาย ' + it.max_qty + ')</div></div>' +
+        '<button type="button" class="btn sm danger rm">ลบ</button></div>' +
+        '<div class="row" style="margin-top:6px">' +
+          '<button type="button" class="btn sm dec">-</button>' +
+          '<input type="number" class="qty" min="1" max="' + it.max_qty + '" value="' + it.qty + '" style="width:68px;text-align:center">' +
+          '<button type="button" class="btn sm inc">+</button>' +
+          '<span class="muted">ลดรายการ(฿)</span>' +
+          '<input type="number" class="ld" min="0" step="0.01" value="' + it.discount_value + '" style="width:86px">' +
+        '</div>';
+      row.querySelector(".rm").addEventListener("click", function () { state.cart.splice(idx, 1); renderCart(); });
+      row.querySelector(".dec").addEventListener("click", function () { it.qty = Math.max(1, it.qty - 1); renderCart(); });
+      row.querySelector(".inc").addEventListener("click", function () { if (it.qty < it.max_qty) { it.qty += 1; renderCart(); } });
+      row.querySelector(".qty").addEventListener("change", function (e) { it.qty = Math.max(1, Math.min(it.max_qty, parseInt(e.target.value || "1", 10))); renderCart(); });
+      row.querySelector(".ld").addEventListener("input", function (e) { it.discount_value = Math.max(0, Number(e.target.value || 0)); updateSummary(); });
+      box.appendChild(row);
+    });
+    updateSummary();
+  }
+
+  function renderCatalog(items) {
+    state.catalog = items || [];
+    var grid = $("prodGrid");
+    grid.replaceChildren();
+    state.catalog.forEach(function (p) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "prod";
+      if (p.image_url) {
+        var im = document.createElement("img"); im.src = p.image_url; im.alt = p.name; btn.appendChild(im);
+      }
+      var nm = document.createElement("div"); nm.className = "pname"; nm.textContent = p.name; btn.appendChild(nm);
+      var mt = document.createElement("div"); mt.className = "pmeta"; mt.textContent = p.sku + " · คงเหลือ " + p.available_qty; btn.appendChild(mt);
+      var pr = document.createElement("div"); pr.className = "pprice"; pr.textContent = "฿" + money(p.sale_price); btn.appendChild(pr);
+      btn.addEventListener("click", function () { addToCart(p); });
+      grid.appendChild(btn);
+    });
+  }
+
+  async function loadCatalog(exactAutoAdd) {
+    var wh = $("whSel").value;
+    if (!wh) return;
+    var q = $("barcodeInput").value.trim();
+    var d = await api("/api/pos/catalog?warehouse_code=" + encodeURIComponent(wh) + "&search=" + encodeURIComponent(q) + "&limit=30");
+    renderCatalog(d.items || []);
+    if (exactAutoAdd && q && d.items && d.items.length) {
+      var exact = d.items.find(function (p) { return p.barcode === q || String(p.sku || "").toUpperCase() === q.toUpperCase(); });
+      if (exact) {
+        addToCart(exact);
+        $("barcodeInput").value = "";
+      }
+    }
+  }
+
+  async function boot() {
+    try {
+      var b = await api("/api/pos/bootstrap");
+      $("loginCard").hidden = true;
+      $("posApp").hidden = false;
+      var bs = $("branchSel"); bs.replaceChildren();
+      (b.branches || []).forEach(function (x) {
+        var o = document.createElement("option"); o.value = x.code; o.textContent = x.name + " (" + x.code + ")"; bs.appendChild(o);
+      });
+      var ws = $("whSel"); ws.replaceChildren();
+      (b.warehouses || []).forEach(function (x) {
+        var o = document.createElement("option"); o.value = x.code; o.textContent = x.code + " · " + x.name; ws.appendChild(o);
+      });
+      renderCart();
+      await loadCatalog(false);
+    } catch (e) {
+      if (e.status === 401) { $("loginCard").hidden = false; $("posApp").hidden = true; }
+      else showMsg(e.message, "err");
+    }
+  }
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", { method: "POST", body: { username: $("uName").value.trim(), password: $("uPass").value } });
+      showMsg(""); await boot(); if (window.refreshAdminNav) window.refreshAdminNav();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+  $("whSel").addEventListener("change", function () { state.cart = []; renderCart(); loadCatalog(false); });
+  $("searchBtn").addEventListener("click", function () { loadCatalog(false); });
+  $("barcodeInput").addEventListener("keydown", function (e) { if (e.key === "Enter") { e.preventDefault(); loadCatalog(true); } });
+  $("billDiscType").addEventListener("change", updateSummary);
+  $("billDiscVal").addEventListener("input", updateSummary);
+  $("cashIn").addEventListener("input", updateSummary);
+  $("clearCartBtn").addEventListener("click", function () { state.cart = []; renderCart(); });
+  $("quickCash").addEventListener("click", function (e) {
+    if (e.target.tagName !== "BUTTON") return;
+    if (e.target.dataset.exact) { $("cashIn").value = calcTotals().grand.toFixed(2); }
+    else if (e.target.dataset.add) { $("cashIn").value = (Number($("cashIn").value || 0) + Number(e.target.dataset.add)).toFixed(2); }
+    updateSummary();
+  });
+
+  $("confirmBtn").addEventListener("click", async function () {
+    if (!state.cart.length) { showMsg("กรุณาเลือกสินค้าก่อนยืนยันการขาย", "err"); return; }
+    var t = calcTotals();
+    var cash = Number($("cashIn").value || 0);
+    if (cash < t.grand) { showMsg("กรุณากรอกเงินสดที่รับไม่น้อยกว่ายอดสุทธิ ฿" + money(t.grand), "err"); return; }
+    try {
+      $("confirmBtn").disabled = true;
+      var res = await api("/api/pos/sales", {
+        method: "POST",
+        body: {
+          branch_code: $("branchSel").value,
+          warehouse_code: $("whSel").value,
+          customer_name: $("custName").value.trim(),
+          customer_phone: $("custPhone").value.trim(),
+          bill_discount_type: $("billDiscType").value,
+          bill_discount_value: Number($("billDiscVal").value || 0),
+          cash_received: cash,
+          items: state.cart
+        }
+      });
+      var s = res.sale;
+      showMsg("บันทึกขายเงินสดเรียบร้อย เลขที่ " + s.receipt_no, "ok");
+      $("doneCard").hidden = false;
+      $("doneMeta").textContent = "เลขที่ " + s.receipt_no + " · ยอดสุทธิ ฿" + money(s.grand_total) + " · รับเงิน ฿" + money(s.cash_received) + " · ทอน ฿" + money(s.change_amount);
+      $("donePrint").href = res.receipt_url + "?auto=1";
+      $("donePdf").href = res.receipt_pdf_url;
+      state.cart = []; $("cashIn").value = ""; $("billDiscVal").value = "0"; $("custName").value = ""; $("custPhone").value = "";
+      renderCart();
+      await loadCatalog(false);
+    } catch (e) { showMsg(e.message, "err"); }
+    finally { $("confirmBtn").disabled = false; }
+  });
+
+  $("newSaleBtn").addEventListener("click", function () { $("doneCard").hidden = true; $("barcodeInput").focus(); });
+
+  boot();
+})();
+</script>
+</body>
+</html>

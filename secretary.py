@@ -2613,6 +2613,10 @@ def build_secretary_shortcuts(user: dict[str, Any], *, base_url: str = "") -> li
 
     items.append({"icon": "👥", "label": "กลุ่มงาน", "sub": "สรุปแชท/หาลิงก์", "text": "วิธีใช้กลุ่มงาน"})
 
+    if is_admin or permissions.can(user, "pos.sell"):
+        items.append({"icon": "🧾", "label": "ขายหน้าร้าน POS", "sub": "ขายเงินสด/พิมพ์ใบเสร็จ", "text": "ขายหน้าร้าน"})
+        items.append({"icon": "💵", "label": "สรุปขายหน้าร้าน", "sub": "ยอดขายเงินสดวันนี้", "text": "สรุปขายหน้าร้าน"})
+
     if is_admin or permissions.can(user, "chat.archive.view"):
         items.append({"icon": "🗂️", "label": "คลังแชท", "sub": "ค้นแชท/รูป/ไฟล์", "text": "คลังแชท"})
 
@@ -2720,6 +2724,53 @@ async def try_handle_line_text(
         if user.get("role") == "admin" or permissions.can(user, "ai.secretary"):
             return None
         return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้เปิดสิทธิ์ 'เลขาส่วนตัว AI' (ai.secretary) กรุณาให้ผู้ดูแลระบบเปิดสิทธิ์ที่หน้า 🔐 สิทธิ์การใช้งาน")]
+
+    # 0a. POS cash sale & daily close commands
+    if raw in ("ขายหน้าร้าน", "pos", "POS", "เปิด POS", "เปิด pos", "เครื่องคิดเงิน"):
+        await permissions.ensure_loaded()
+        if user.get("role") != "admin" and not permissions.can(user, "pos.sell"):
+            return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้เปิดสิทธิ์ 'ขายหน้าร้าน POS' (pos.sell)")]
+        pos_url = f"{base}/pos" if base.startswith("https://") else None
+        list_url = f"{base}/admin/pos" if base.startswith("https://") else None
+        if pos_url:
+            btns = [("🧾 เปิดหน้าขายหน้าร้าน POS", pos_url)]
+            if list_url:
+                btns.append(("📋 รายการใบเสร็จ & ปิดยอด", list_url))
+            return [flex.secretary_info_card(
+                "🧾 ขายหน้าร้าน POS (เงินสด)",
+                "ออกใบเสร็จรับเงิน / ใบกำกับภาษีอย่างย่อ และตัดสต็อกอัตโนมัติ",
+                [
+                    "สแกนบาร์โค้ดหรือค้นหาสินค้า ตัดสต็อกทันทีตามคลังที่เลือก",
+                    "รองรับพิมพ์ใบเสร็จ 80mm / 58mm, PDF และ QR ขอใบกำกับเต็มรูปออนไลน์",
+                ],
+                uri_buttons=btns,
+            )]
+        return [flex.text_message("🧾 เปิดหน้าขายหน้าร้าน POS ได้ที่ /pos ครับ")]
+
+    if raw in ("สรุปขายหน้าร้าน", "ปิดยอดขายหน้าร้าน", "ยอดขายหน้าร้านวันนี้", "สรุป POS", "สรุป pos"):
+        await permissions.ensure_loaded()
+        if user.get("role") != "admin" and not permissions.can(user, "pos.sell"):
+            return [flex.text_message("⛔ บัญชีนี้ไม่มีสิทธิ์ดูสรุปขายหน้าร้าน (pos.sell)")]
+        from app import pos
+        summ = await pos.daily_close_summary(user)
+        lines = [
+            f"วันที่: {summ['date']}",
+            f"ยอดขายเงินสดสุทธิ: ฿{summ['total_cash']:,.2f} ({summ['active_count']} บิล)",
+            f"มูลค่าก่อน VAT: ฿{summ['vat_base']:,.2f} · VAT 7%: ฿{summ['vat_amount']:,.2f}",
+        ]
+        if summ["void_count"]:
+            lines.append(f"บิลยกเลิก: {summ['void_count']} บิล (฿{summ['void_amount']:,.2f})")
+        for br in summ["by_branch"][:5]:
+            lines.append(f"• สาขา {br['branch_label']}: ฿{br['total']:,.2f} ({br['count']} บิล)")
+        for cs in summ["by_cashier"][:5]:
+            lines.append(f"• แคชเชียร์ {cs['cashier']}: ฿{cs['total']:,.2f} ({cs['count']} บิล)")
+        uri_btns = [("📋 ดูรายการใบเสร็จ POS", f"{base}/admin/pos")] if base.startswith("https://") else None
+        return [flex.secretary_info_card(
+            "💵 สรุปยอดขายหน้าร้านวันนี้",
+            f"เงินสดสุทธิ ฿{summ['total_cash']:,.2f}",
+            lines,
+            uri_buttons=uri_btns,
+        )]
 
     # 0. Chat archive shortcut: คลังแชท
     if raw in ("คลังแชท", "ค้นหาคลังแชท", "chat archive"):

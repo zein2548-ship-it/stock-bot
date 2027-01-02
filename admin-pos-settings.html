@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🎨 ออกแบบใบเสร็จ POS &amp; ตั้งค่า ภ.พ.06</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; overflow-x: auto; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: nowrap; max-width: 1200px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .adminnav-inner a.active, .adminnav-inner a:hover { background: #1e40af; color: #fff; }
+  .wrap { max-width: 1220px; margin: 14px auto; padding: 0 12px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  h1 { margin: 0; font-size: 20px; color: #1e3a8a; }
+  .layout { display: grid; grid-template-columns: 1.25fr 0.95fr; gap: 14px; align-items: start; }
+  @media (max-width: 900px) { .layout { grid-template-columns: 1fr; } }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 12px; }
+  .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin: 6px 0 3px; }
+  input[type=text], input[type=number], input[type=password], select, textarea { width: 100%; padding: 8px 9px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 13.5px; font-family: inherit; }
+  .chk { display: flex; align-items: center; gap: 6px; font-size: 13px; margin: 5px 0; cursor: pointer; }
+  .btn { padding: 8px 12px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 12.5px; text-decoration: none; color: #0f172a; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn.sm { padding: 4px 8px; font-size: 11.5px; }
+  .row { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .fblock { border: 1px solid #cbd5e1; border-radius: 10px; padding: 10px; margin-bottom: 8px; background: #f8fafc; }
+  .preview-shell { display: flex; justify-content: center; background: #e2e8f0; border-radius: 12px; padding: 14px; min-height: 620px; }
+  #previewFrame { border: 0; background: #fff; box-shadow: 0 4px 16px rgba(15,23,42,.18); height: 760px; border-radius: 4px; }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🎨 ออกแบบใบเสร็จ POS &amp; ตั้งค่า ภ.พ.06</h1>
+    <div class="row">
+      <a class="btn" href="/pos">🧾 หน้าขาย POS</a>
+      <a class="btn" href="/admin/pos">📋 รายการใบเสร็จ</a>
+      <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+    </div>
+  </div>
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบผู้ดูแล</h3>
+    <div class="grid2">
+      <div><label>ชื่อผู้ใช้</label><input id="uName" type="text"></div>
+      <div><label>รหัสผ่าน</label><input id="uPass" type="password"></div>
+    </div>
+    <div style="margin-top:10px"><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+  </section>
+
+  <section id="mainApp" class="layout" hidden>
+    <div>
+      <div class="card">
+        <h3 style="margin:0 0 8px">1. ขนาดกระดาษ &amp; ข้อมูลเครื่องบันทึกการเก็บเงิน (ภ.พ.06)</h3>
+        <div class="grid2">
+          <div>
+            <label for="paperWidth">ขนาดกระดาษเครื่องพิมพ์ความร้อน</label>
+            <select id="paperWidth"><option value="80">80 มม. (มาตรฐาน POS)</option><option value="58">58 มม. (ขนาดพกพา)</option></select>
+          </div>
+          <div>
+            <label for="fontSize">ขนาดตัวอักษร</label>
+            <select id="fontSize"><option value="sm">เล็ก (S)</option><option value="md">กลาง (M · แนะนำ)</option><option value="lg">ใหญ่ (L)</option></select>
+          </div>
+          <div>
+            <label for="posId">รหัสเครื่องบันทึกการเก็บเงิน (POS ID)</label>
+            <input id="posId" type="text" placeholder="เช่น E01234567890">
+          </div>
+          <div>
+            <label for="pp06">เลขที่อนุมัติ ภ.พ.06</label>
+            <input id="pp06" type="text" placeholder="เช่น กค 0702/1234">
+          </div>
+          <div>
+            <label for="windowDays">ระยะเวลาขอใบกำกับเต็มรูปออนไลน์ (วัน)</label>
+            <input id="windowDays" type="number" min="1" max="30" value="3">
+          </div>
+          <div>
+            <label for="headerLines">ข้อความหัวใบเสร็จ (ขึ้นบรรทัดใหม่ได้)</label>
+            <textarea id="headerLines" rows="2" placeholder="เช่น ยินดีต้อนรับ / เปิดบริการทุกวัน"></textarea>
+          </div>
+        </div>
+        <div style="margin-top:8px">
+          <label class="chk"><input type="checkbox" id="showLogo"> แสดงโลโก้ร้านบนหัวใบเสร็จ</label>
+          <label class="chk"><input type="checkbox" id="showSku"> แสดงรหัสสินค้า (SKU) ในรายการ</label>
+          <label class="chk"><input type="checkbox" id="showVat"> แสดงรายละเอียดมูลค่าก่อน VAT และยอด VAT 7%</label>
+          <label class="chk"><input type="checkbox" id="showCashier"> แสดงชื่อแคชเชียร์</label>
+          <label class="chk"><input type="checkbox" id="showCustomer"> แสดงชื่อ/เบอร์ลูกค้า (เมื่อกรอก)</label>
+          <label class="chk"><input type="checkbox" id="showTaxQr"> แสดง QR ขอใบกำกับภาษีเต็มรูปออนไลน์ท้ายใบเสร็จ</label>
+          <label class="chk"><input type="checkbox" id="notifyLine"> แจ้งเตือนพนักงานทาง LINE เมื่อลูกค้าขอใบกำกับเต็มรูป</label>
+        </div>
+      </div>
+
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <h3 style="margin:0">2. เมสเสจท้ายใบเสร็จ (จัดลำดับได้)</h3>
+          <div class="row">
+            <button class="btn sm" type="button" id="addTextBtn">+ ข้อความ/คำขวัญ</button>
+            <button class="btn sm" type="button" id="addQrBtn">+ QR Code</button>
+            <button class="btn sm" type="button" id="addCouponBtn">+ คูปองส่วนลด</button>
+          </div>
+        </div>
+        <div id="footerBlocks"></div>
+      </div>
+
+      <div class="row">
+        <button class="btn primary" id="previewBtn" type="button">🔄 อัปเดตตัวอย่างใบเสร็จ</button>
+        <button class="btn green" id="saveBtn" type="button">💾 บันทึกการตั้งค่า</button>
+      </div>
+    </div>
+
+    <div>
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:8px">
+          <h3 style="margin:0">👁️ ตัวอย่างใบเสร็จขนาดจริง (<span id="pwLabel">80</span>mm)</h3>
+        </div>
+        <div class="preview-shell">
+          <iframe id="previewFrame" title="ตัวอย่างใบเสร็จ"></iframe>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var CSRF = { "X-Requested-With": "stockbot-admin" };
+  var blocks = [];
+
+  function showMsg(text, kind) {
+    var b = $("alertBox");
+    if (!text) { b.hidden = true; return; }
+    b.hidden = false; b.className = "msg " + (kind || "ok"); b.textContent = text;
+  }
+  async function api(url, opts) {
+    var init = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts || {});
+    init.headers = Object.assign({}, CSRF, init.headers || {});
+    if (init.body && typeof init.body === "object") {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(init.body);
+    }
+    var r = await fetch(url, init);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) { var e = new Error(d.detail || ("HTTP " + r.status)); e.status = r.status; throw e; }
+    return d;
+  }
+
+  function collectSettings() {
+    return {
+      paper_width: parseInt($("paperWidth").value, 10) || 80,
+      font_size: $("fontSize").value || "md",
+      pos_id: $("posId").value.trim(),
+      rd_approval_no: $("pp06").value.trim(),
+      tax_invoice_window_days: parseInt($("windowDays").value, 10) || 3,
+      header_lines: $("headerLines").value.split("\n").map(function (x) { return x.trim(); }).filter(Boolean),
+      show_logo: $("showLogo").checked,
+      show_sku: $("showSku").checked,
+      show_vat_breakdown: $("showVat").checked,
+      show_cashier: $("showCashier").checked,
+      show_customer: $("showCustomer").checked,
+      show_tax_invoice_qr: $("showTaxQr").checked,
+      notify_tax_invoice_line: $("notifyLine").checked,
+      footer_blocks: blocks
+    };
+  }
+
+  function renderBlocks() {
+    var box = $("footerBlocks"); box.replaceChildren();
+    blocks.forEach(function (blk, i) {
+      var div = document.createElement("div"); div.className = "fblock";
+      var labelMap = { text: "📝 ข้อความ / คำขวัญ / ข่าวสาร", qr: "📱 QR Code", coupon: "🎟️ คูปองส่วนลดท้ายใบเสร็จ" };
+      var head = document.createElement("div"); head.className = "row"; head.style.justifyContent = "space-between";
+      head.innerHTML = '<strong>' + (labelMap[blk.type] || blk.type) + '</strong>';
+      var btns = document.createElement("div"); btns.className = "row";
+      var up = document.createElement("button"); up.type = "button"; up.className = "btn sm"; up.textContent = "↑";
+      up.disabled = i === 0;
+      up.addEventListener("click", function () { var t = blocks[i - 1]; blocks[i - 1] = blocks[i]; blocks[i] = t; renderBlocks(); });
+      var dn = document.createElement("button"); dn.type = "button"; dn.className = "btn sm"; dn.textContent = "↓";
+      dn.disabled = i === blocks.length - 1;
+      dn.addEventListener("click", function () { var t = blocks[i + 1]; blocks[i + 1] = blocks[i]; blocks[i] = t; renderBlocks(); });
+      var rm = document.createElement("button"); rm.type = "button"; rm.className = "btn sm danger"; rm.textContent = "ลบ";
+      rm.addEventListener("click", function () { blocks.splice(i, 1); renderBlocks(); });
+      btns.append(up, dn, rm); head.appendChild(btns); div.appendChild(head);
+
+      if (blk.type === "text") {
+        var ta = document.createElement("textarea"); ta.rows = 2; ta.value = blk.text || ""; ta.placeholder = "พิมพ์คำขวัญหรือข่าวสารร้าน";
+        ta.addEventListener("input", function () { blk.text = ta.value; });
+        div.appendChild(ta);
+      } else if (blk.type === "qr") {
+        var l1 = document.createElement("input"); l1.type = "text"; l1.value = blk.caption || blk.title || ""; l1.placeholder = "คำอธิบาย QR (เช่น แอด LINE ร้าน)"; l1.style.marginTop = "6px";
+        var l2 = document.createElement("input"); l2.type = "text"; l2.value = blk.qr_value || ""; l2.placeholder = "ลิงก์ URL หรือข้อความใน QR"; l2.style.marginTop = "6px";
+        l1.addEventListener("input", function () { blk.caption = l1.value; blk.title = l1.value; });
+        l2.addEventListener("input", function () { blk.qr_value = l2.value; });
+        div.append(l1, l2);
+      } else if (blk.type === "coupon") {
+        var g = document.createElement("div"); g.className = "grid2"; g.style.marginTop = "6px";
+        g.innerHTML =
+          '<div><label>หัวข้อคูปอง</label><input type="text" class="ctitle"></div>' +
+          '<div><label>ประเภทส่วนลด</label><select class="ctype"><option value="amount">บาท (฿)</option><option value="percent">เปอร์เซ็นต์ (%)</option></select></div>' +
+          '<div><label>มูลค่าส่วนลด</label><input type="number" class="cval" min="0" step="1"></div>' +
+          '<div><label>วันหมดอายุ (วัน)</label><input type="number" class="cexp" min="1" max="365"></div>' +
+          '<div><label>Prefix รหัสคูปอง</label><input type="text" class="cprefix"></div>' +
+          '<div style="display:flex;align-items:end"><label class="chk"><input type="checkbox" class="cauto"> สร้างรหัสเฉพาะต่อใบเสร็จ</label></div>';
+        g.querySelector(".ctitle").value = blk.title || "คูปองส่วนลดครั้งถัดไป";
+        g.querySelector(".ctype").value = blk.discount_type || "amount";
+        g.querySelector(".cval").value = blk.discount_value || 50;
+        g.querySelector(".cexp").value = blk.expiry_days || 30;
+        g.querySelector(".cprefix").value = blk.prefix || "CPN";
+        g.querySelector(".cauto").checked = blk.auto_unique !== false;
+        g.querySelector(".ctitle").addEventListener("input", function (e) { blk.title = e.target.value; });
+        g.querySelector(".ctype").addEventListener("change", function (e) { blk.discount_type = e.target.value; });
+        g.querySelector(".cval").addEventListener("input", function (e) { blk.discount_value = Number(e.target.value || 0); });
+        g.querySelector(".cexp").addEventListener("input", function (e) { blk.expiry_days = parseInt(e.target.value || "30", 10); });
+        g.querySelector(".cprefix").addEventListener("input", function (e) { blk.prefix = e.target.value; });
+        g.querySelector(".cauto").addEventListener("change", function (e) { blk.auto_unique = e.target.checked; });
+        div.appendChild(g);
+      }
+      box.appendChild(div);
+    });
+  }
+
+  async function refreshPreview() {
+    var s = collectSettings();
+    $("pwLabel").textContent = String(s.paper_width);
+    $("previewFrame").style.width = s.paper_width === 58 ? "245px" : "332px";
+    var r = await fetch("/api/pos/settings/preview", {
+      method: "POST",
+      credentials: "same-origin",
+      headers: Object.assign({ "Content-Type": "application/json" }, CSRF),
+      body: JSON.stringify(s)
+    });
+    if (r.ok) {
+      $("previewFrame").srcdoc = await r.text();
+    }
+  }
+
+  function applySettings(s) {
+    $("paperWidth").value = String(s.paper_width || 80);
+    $("fontSize").value = String(s.font_size || "md");
+    $("posId").value = s.pos_id || "";
+    $("pp06").value = s.rd_approval_no || "";
+    $("windowDays").value = String(s.tax_invoice_window_days || 3);
+    $("headerLines").value = (s.header_lines || []).join("\n");
+    $("showLogo").checked = !!s.show_logo;
+    $("showSku").checked = s.show_sku !== false;
+    $("showVat").checked = !!s.show_vat_breakdown;
+    $("showCashier").checked = !!s.show_cashier;
+    $("showCustomer").checked = !!s.show_customer;
+    $("showTaxQr").checked = !!s.show_tax_invoice_qr;
+    $("notifyLine").checked = !!s.notify_tax_invoice_line;
+    blocks = Array.isArray(s.footer_blocks) ? s.footer_blocks : [];
+    renderBlocks();
+  }
+
+  async function boot() {
+    try {
+      var d = await api("/api/pos/settings");
+      $("loginCard").hidden = true; $("mainApp").hidden = false;
+      applySettings(d.settings || {});
+      await refreshPreview();
+    } catch (e) {
+      if (e.status === 401) { $("loginCard").hidden = false; $("mainApp").hidden = true; }
+      else showMsg(e.message, "err");
+    }
+  }
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", { method: "POST", body: { username: $("uName").value.trim(), password: $("uPass").value } });
+      showMsg(""); await boot(); if (window.refreshAdminNav) window.refreshAdminNav();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+  $("addTextBtn").addEventListener("click", function () { blocks.push({ type: "text", text: "ขอบคุณที่อุดหนุนครับ" }); renderBlocks(); });
+  $("addQrBtn").addEventListener("click", function () { blocks.push({ type: "qr", title: "แอด LINE ร้านค้า", caption: "แอด LINE ร้านค้า", qr_value: "https://line.me" }); renderBlocks(); });
+  $("addCouponBtn").addEventListener("click", function () {
+    blocks.push({ type: "coupon", title: "คูปองส่วนลดครั้งถัดไป", discount_type: "amount", discount_value: 50, expiry_days: 30, prefix: "CPN", auto_unique: true });
+    renderBlocks();
+  });
+  $("previewBtn").addEventListener("click", refreshPreview);
+  $("paperWidth").addEventListener("change", refreshPreview);
+  $("saveBtn").addEventListener("click", async function () {
+    try {
+      var d = await api("/api/pos/settings", { method: "PUT", body: collectSettings() });
+      applySettings(d.settings || {});
+      await refreshPreview();
+      showMsg("บันทึกการตั้งค่าใบเสร็จเรียบร้อยแล้ว", "ok");
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  boot();
+})();
+</script>
+</body>
+</html>
