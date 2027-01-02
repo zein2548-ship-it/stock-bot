@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage
+from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -129,6 +129,31 @@ async def _resolve_create_branch(user: dict[str, Any], requested: Any = None) ->
     if not default_code:
         raise _admin_error(403, "บัญชีนี้ไม่มีสิทธิ์แก้ไข/เพิ่มข้อมูลในสาขาใดเลย กรุณาติดต่อผู้ดูแลระบบ")
     return default_code
+
+
+async def _sign_pdf_response(token: str, request: Request) -> Response:
+    doc = await esign.get_by_token(token)
+    if not doc:
+        raise HTTPException(status_code=404, detail="ไม่พบเอกสารเซ็นชื่อนี้ หรือลิงก์ไม่ถูกต้อง")
+    s_pdf: Settings = request.app.state.settings
+    payload = await esign.build_public_payload(
+        doc, base_url=_web_base(s_pdf) or "",
+        env_promptpay_id=s_pdf.promptpay_id, env_promptpay_name=s_pdf.promptpay_name,
+    )
+    if payload.get("quote"):
+        data = await quote_pdf.render_quotation_pdf(payload["quote"], signatures={
+            "customer": payload.get("customer_sig"),
+            "internal": payload.get("internal_sig"),
+        })
+        name = str(payload.get("quote_no") or payload.get("doc_id") or "signed") + ".pdf"
+    else:
+        data = await quote_pdf.render_contract_pdf(payload)
+        name = str(payload.get("doc_id") or "document") + ".pdf"
+    return Response(data, media_type="application/pdf", headers={
+        "Content-Disposition": f'inline; filename="{name}"',
+        "Cache-Control": "no-store",
+        "X-Robots-Tag": "noindex, nofollow",
+    })
 
 
 def create_app(settings: Settings | None = None) -> FastAPI:
@@ -2812,7 +2837,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return user
 
     @app.get("/sign/{token}", response_class=HTMLResponse)
-    async def public_sign_page(token: str) -> HTMLResponse:
+    async def public_sign_page(token: str, request: Request):
+        if token.endswith(".pdf"):
+            return await _sign_pdf_response(token[:-4], request)
         html = esign.render_sign_page(STATIC_DIR)
         return HTMLResponse(html, headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer",
                                            "X-Robots-Tag": "noindex, nofollow"})
@@ -12776,6 +12803,125 @@ def _register_uo24(app: FastAPI) -> None:
                 or str(request.base_url).rstrip("/"))
         out["share_url"] = base + out["share_path"] if out.get("share_path") else None
         return JSONResponse({"ok": True, "quote": out}, headers={"Cache-Control": "no-store"})
+
+
+    @app.get("/q/{token}.pdf")
+    async def public_quote_pdf(token: str, request: Request) -> Response:
+        state = await quotes.find_by_token(token)
+        if not state:
+            raise HTTPException(status_code=404, detail="ไม่พบใบเสนอราคา หรือลิงก์ถูกยกเลิกแล้ว")
+        s_pdf: Settings = request.app.state.settings
+        view = await quotes.public_view(state, env_promptpay_id=s_pdf.promptpay_id, env_promptpay_name=s_pdf.promptpay_name)
+        data = await quote_pdf.render_quotation_pdf(view)
+        name = str(view.get("quote_no") or "quotation") + ".pdf"
+        return Response(data, media_type="application/pdf", headers={
+            "Content-Disposition": f'inline; filename="{name}"',
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+        })
+
+    @app.get("/sign/{token}.pdf")
+    async def public_sign_pdf(token: str, request: Request) -> Response:
+        doc = await esign.get_by_token(token)
+        if not doc:
+            raise HTTPException(status_code=404, detail="ไม่พบเอกสารเซ็นชื่อนี้ หรือลิงก์ไม่ถูกต้อง")
+        s_pdf: Settings = request.app.state.settings
+        payload = await esign.build_public_payload(
+            doc, base_url=_web_base(s_pdf) or "",
+            env_promptpay_id=s_pdf.promptpay_id, env_promptpay_name=s_pdf.promptpay_name,
+        )
+        if payload.get("quote"):
+            data = await quote_pdf.render_quotation_pdf(payload["quote"], signatures={
+                "customer": payload.get("customer_sig"),
+                "internal": payload.get("internal_sig"),
+            })
+            name = str(payload.get("quote_no") or payload.get("doc_id") or "signed") + ".pdf"
+        else:
+            data = await quote_pdf.render_contract_pdf(payload)
+            name = str(payload.get("doc_id") or "document") + ".pdf"
+        return Response(data, media_type="application/pdf", headers={
+            "Content-Disposition": f'inline; filename="{name}"',
+            "Cache-Control": "no-store",
+            "X-Robots-Tag": "noindex, nofollow",
+        })
+
+    @app.get("/my/quote-draft/{draft_id}", response_class=HTMLResponse)
+    async def quote_draft_page(draft_id: str) -> HTMLResponse:
+        html = (STATIC_DIR / "quote-draft.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    async def _draft_session_user(request: Request) -> dict[str, Any]:
+        user = await _logistics_session_user(request)
+        await permissions.ensure_loaded()
+        if not permissions.can(user, "quote.use"):
+            raise _admin_error(403, "บัญชีของคุณไม่มีสิทธิ์สร้างใบเสนอราคา")
+        return user
+
+    @app.get("/api/my/quote-draft/{draft_id}")
+    async def quote_draft_get(draft_id: str, request: Request) -> JSONResponse:
+        user = await _draft_session_user(request)
+        draft = await secretary.get_quote_draft(draft_id)
+        if not draft:
+            raise HTTPException(status_code=404, detail="ไม่พบร่างใบเสนอราคานี้")
+        try:
+            secretary._draft_owner_ok(draft, user)
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        customers = []
+        try:
+            await branches.ensure_loaded()
+            vis = branches.visible_branch_codes(user)
+            snap = await db.ar_snapshot()
+            raw = snap.get("customers") or []
+            rows = list(raw.values()) if isinstance(raw, dict) else list(raw)
+            for c in rows:
+                if not isinstance(c, dict) or c.get("deleted") or c.get("is_active") is False:
+                    continue
+                bcode = branches.normalize_branch_code(c.get("branch_code"))
+                if vis is not None and bcode not in vis:
+                    continue
+                customers.append({k: c.get(k) for k in (
+                    "customer_id", "company_name", "project_name", "contact_name", "phone",
+                    "email", "tax_id", "address",
+                )})
+        except Exception:
+            customers = []
+        return JSONResponse({"ok": True, "draft": secretary.draft_public(draft), "customers": customers},
+                            headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/my/quote-draft/{draft_id}")
+    async def quote_draft_put(draft_id: str, request: Request) -> JSONResponse:
+        user = await _draft_session_user(request)
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="ข้อมูลที่ส่งมาไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="ข้อมูลที่ส่งมาไม่ถูกต้อง")
+        try:
+            draft = await secretary.update_quote_draft(draft_id, body, user, user.get("line_user_id"))
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        except quotes.QuoteError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from None
+        return JSONResponse({"ok": True, "draft": secretary.draft_public(draft)}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/my/quote-draft/{draft_id}/confirm")
+    async def quote_draft_confirm(draft_id: str, request: Request) -> JSONResponse:
+        user = await _draft_session_user(request)
+        _check_admin_csrf(request)
+        try:
+            q = await secretary.confirm_quote_draft(draft_id, user, user.get("line_user_id"))
+            await esign.get_or_create_for_quote(q, user)
+        except secretary.SecretaryError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        base = _web_base(request.app.state.settings) or ""
+        edit = (base.rstrip("/") + "/admin/quote?id=" + str(q.get("quote_id"))) if base else "/admin/quote?id=" + str(q.get("quote_id"))
+        return JSONResponse({
+            "ok": True, "quote_id": q.get("quote_id"), "quote_no": q.get("quote_no"), "edit_url": edit,
+        }, headers={"Cache-Control": "no-store"})
+
 
     @app.get("/quote/{token}", response_class=HTMLResponse)
     async def public_quote_page(token: str) -> HTMLResponse:

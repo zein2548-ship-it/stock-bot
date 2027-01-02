@@ -11,6 +11,8 @@
     * { box-sizing: border-box; }
     [hidden] { display: none !important; }
     body { margin: 0; background: #e5e9ef; color: #1f2937; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "Noto Sans Thai", "Sarabun", sans-serif; font-size: 13.5px; line-height: 1.45; }
+    .pdf-btn { background: #fff; color: var(--navy); border: 1px solid #cbd5e1; text-decoration: none; display: inline-flex; align-items: center; }
+    .bar { flex-wrap: wrap; }
     .bar { position: sticky; top: 0; background: #fff; border-bottom: 1px solid #e5e7eb; padding: 10px 14px; display: flex; gap: 8px; justify-content: center; z-index: 3; }
     .btn { border: 0; border-radius: 10px; padding: 10px 16px; font-weight: 700; font-size: 14px; background: var(--navy); color: #fff; cursor: pointer; }
     .paper { background: #fff; max-width: 210mm; margin: 18px auto 30px; padding: 14mm 13mm; box-shadow: 0 10px 30px rgba(17,24,39,.12); }
@@ -85,6 +87,9 @@
       table.items td:first-child::before { content: "#"; color: #6b7280; font-size: 11px; font-weight: 600; }
       table.items tr > td:nth-child(3) { grid-column: 1 / -1; }
       table.items td[data-l]::before { content: attr(data-l) ": "; color: #6b7280; font-size: 11px; font-weight: 600; }
+      /* UO-66: price and discount sat in the 76px image column and overflowed into each other. */
+      table.items td[data-l] { grid-column: 1 / -1; min-width: 0; white-space: normal !important; overflow-wrap: anywhere; word-break: break-word; }
+      table.items td.r { white-space: normal !important; }
     }
     @media print {
       @page { size: A4 portrait; margin: 12mm; }
@@ -137,7 +142,11 @@
     <p style="color:#6b7280">ลิงก์นี้อาจไม่ถูกต้อง หรือถูกยกเลิก/เปลี่ยนแล้ว กรุณาติดต่อผู้เสนอราคาเพื่อขอลิงก์ใหม่</p>
   </div>
   <div id="doc" hidden>
-    <div class="bar"><button id="printBtn" class="btn" type="button">🖨️ พิมพ์ / บันทึก PDF</button></div>
+    <div class="bar">
+      <button id="printBtn" class="btn" type="button">🖨️ พิมพ์ / บันทึก PDF</button>
+      <a id="pdfBtn" class="btn pdf-btn" href="#" download>ดาวน์โหลด PDF</a>
+      <a id="extBrowser" class="btn pdf-btn" href="#" hidden>เปิดในเบราว์เซอร์</a>
+    </div>
     <article class="paper">
       <div class="ph">
         <div class="ph-left">
@@ -283,7 +292,38 @@
       }
       $("doc").hidden = false;
     }
-    $("printBtn").addEventListener("click", function () { window.print(); });
+    function pdfUrl() {
+      var token = decodeURIComponent(location.pathname.split("/").pop() || "");
+      var signing = document.body.getAttribute("data-signing") === "1";
+      return (signing ? "/sign/" : "/q/") + encodeURIComponent(token) + ".pdf";
+    }
+    function needsPdfViewer() {
+      var ua = navigator.userAgent || "";
+      if (/Line\//i.test(ua)) return true;
+      var ios = /iP(hone|ad|od)/.test(ua) || (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
+      if (!ios) return false;
+      var safari = /Safari/i.test(ua) && !/CriOS|FxiOS|EdgiOS|OPiOS|Line\//i.test(ua);
+      return !safari;
+    }
+    var pdfHref = pdfUrl();
+    $("pdfBtn").href = pdfHref;
+    if (needsPdfViewer()) {
+      $("printBtn").textContent = "📄 เปิดไฟล์ PDF";
+      $("pdfBtn").hidden = true;
+      var ext = $("extBrowser");
+      var here = location.href.split("#")[0];
+      ext.href = here + (here.indexOf("?") >= 0 ? "&" : "?") + "openExternalBrowser=1";
+      ext.hidden = false;
+      ext.target = "_blank";
+      ext.rel = "noopener";
+    }
+    $("printBtn").addEventListener("click", function () {
+      if (needsPdfViewer()) {
+        window.location.href = pdfHref;
+        return;
+      }
+      window.print();
+    });
     window.renderQuotation = render;
     if (document.body.getAttribute("data-signing") === "1") return;
     var token = decodeURIComponent(location.pathname.split("/").pop() || "");

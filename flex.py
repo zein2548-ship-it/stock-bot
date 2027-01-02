@@ -4923,7 +4923,7 @@ def secretary_menu_card(
     return _flex("เลขาส่วนตัว AI", bubble)
 
 
-def quote_draft_preview_card(draft: dict[str, Any]) -> dict[str, Any]:
+def quote_draft_preview_card(draft: dict[str, Any], edit_url: str | None = None) -> dict[str, Any]:
     """Flex preview of a DRAFT quotation with product thumbnails & Confirm/Edit/Cancel buttons (<30KB)."""
     did = str(draft.get("draft_id") or "")
     cust = draft.get("customer") or {}
@@ -5005,10 +5005,17 @@ def quote_draft_preview_card(draft: dict[str, Any]) -> dict[str, Any]:
                 },
             ],
         },
-        {
-            "type": "button", "style": "secondary", "height": "sm",
-            "action": {"type": "message", "label": "✏️ แก้ไขร่าง", "text": f"วิธีแก้ร่าง {did}"},
-        },
+        (
+            {
+                "type": "button", "style": "secondary", "height": "sm",
+                "action": {"type": "uri", "label": "✏️ แก้ไขในฟอร์ม", "uri": edit_url},
+            }
+            if edit_url and str(edit_url).startswith("https://")
+            else {
+                "type": "button", "style": "secondary", "height": "sm",
+                "action": {"type": "message", "label": "✏️ แก้ไขร่าง", "text": f"วิธีแก้ร่าง {did}"},
+            }
+        ),
     ]
 
     bubble = {

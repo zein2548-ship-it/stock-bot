@@ -163,6 +163,10 @@ _QUOTE_SYSTEM_PROMPT = (
     'customer_name="ร้านกาแฟบ้านสวน", items=[{"query":"รอนด้า","qty":5}], discount_pct=5\n'
     "- ถ้าระบุ 'รวม vat' หรือ 'รวมแวท' ให้ vat_mode='include', ถ้า 'ไม่รวม vat' ให้ 'exclude', ถ้า 'ไม่มี vat' ให้ 'none'\n"
     "- ห้ามเดาราคาเอง ถ้าผู้ใช้ไม่ได้บอกราคาต่อหน่วยให้ใส่ unit_price: null\n"
+    "- ชื่อลูกค้าต้องไม่รวมชื่อสินค้า รุ่นสินค้า แบรนด์ หรือรหัส SKU "
+    "เช่น 'ทำใบเสนอราคา บจก.ภูมิใจ ไฮเฟล 1 ชุด' ถ้าไฮเฟลเป็นรุ่นของสินค้า ให้ customer_name='บจก.ภูมิใจ' "
+    "และใส่ไฮเฟลไว้ใน items เท่านั้น\n"
+    "- ถ้าชื่อลูกค้าตรงกับลูกค้าในระบบ ให้ใช้ชื่อลูกค้านั้นโดยไม่ต่อท้ายด้วยชื่อสินค้า\n"
 )
 
 
@@ -356,6 +360,117 @@ def _score_product_match(query: str, prod: dict[str, Any]) -> int:
     return int(60 * hits / len(tokens))
 
 
+
+_PRODUCT_STOP = {
+    "รุ่น", "ขนาด", "สี", "แบบ", "ชุด", "ชิ้น", "กล่อง", "อัน", "ใบ", "ตัว", "ถุง",
+    "และ", "the", "for", "with",
+}
+
+
+def _product_terms(products: list[dict[str, Any]], items: list[dict[str, Any]] | None = None) -> set[str]:
+    terms: set[str] = set()
+
+    def add(value: Any) -> None:
+        text = str(value or "").strip().lower()
+        if len(text) < 2 or text in _PRODUCT_STOP:
+            return
+        terms.add(text)
+        if text.startswith("รุ่น") and len(text) > len("รุ่น"):
+            terms.add(text[len("รุ่น"):])
+
+    for p in products or []:
+        add(p.get("sku"))
+        add(p.get("brand"))
+        for tok in re.split(r"[\s\-_/(),]+", str(p.get("name") or "")):
+            add(tok)
+    for it in items or []:
+        add(it.get("sku"))
+        add(it.get("brand"))
+        add(it.get("query"))
+        for tok in re.split(r"[\s\-_/(),]+", str(it.get("name") or "")):
+            add(tok)
+    return terms
+
+
+def _token_is_product(token: str, terms: set[str]) -> bool:
+    t = token.strip().lower().strip(".,:;()[]")
+    if len(t) < 2 or t in _PRODUCT_STOP:
+        return False
+    if t in terms:
+        return True
+    if t.startswith("รุ่น") and t[len("รุ่น"):] in terms:
+        return True
+    return False
+
+
+async def _visible_ar_names(user: dict[str, Any]) -> list[str]:
+    names: list[str] = []
+    try:
+        await branches.ensure_loaded()
+        vis = branches.visible_branch_codes(user)
+        snap = await db.ar_snapshot()
+        raw = snap.get("customers") or []
+        custs = list(raw.values()) if isinstance(raw, dict) else list(raw)
+        for c in custs:
+            if not isinstance(c, dict) or c.get("deleted") or c.get("is_active") is False:
+                continue
+            bcode = branches.normalize_branch_code(c.get("branch_code"))
+            if vis is not None and bcode not in vis:
+                continue
+            for key in ("company_name", "name", "project_name", "contact_name"):
+                val = str(c.get(key) or "").strip()
+                if val:
+                    names.append(val)
+    except Exception:
+        log.debug("customer list skipped", exc_info=True)
+    return names
+
+
+async def refine_customer_name(
+    customer_name: str,
+    user: dict[str, Any],
+    products: list[dict[str, Any]],
+    items: list[dict[str, Any]] | None = None,
+) -> str:
+    """Drop product/model/SKU/brand tokens that leaked into the customer name."""
+    name = _clean_text(customer_name, 160)
+    if not name:
+        return name
+    ar_names = await _visible_ar_names(user)
+    folded = {n.casefold(): n for n in ar_names}
+    if name.casefold() in folded:
+        return folded[name.casefold()]
+
+    tokens = name.split()
+    best_prefix = ""
+    for i in range(len(tokens) - 1, 0, -1):
+        prefix = " ".join(tokens[:i])
+        if prefix.casefold() in folded:
+            best_prefix = folded[prefix.casefold()]
+            break
+    if not best_prefix:
+        low = name.casefold()
+        for ar in sorted(ar_names, key=len, reverse=True):
+            al = ar.casefold()
+            if al and low.startswith(al) and len(name) > len(ar) and name[len(ar)].isspace():
+                best_prefix = ar
+                break
+    if best_prefix:
+        return best_prefix
+
+    terms = _product_terms(products, items)
+    cut = None
+    for i, tok in enumerate(tokens):
+        if i == 0:
+            continue
+        if _token_is_product(tok, terms):
+            cut = i
+            break
+    if cut is not None:
+        return " ".join(tokens[:cut]).strip()
+    return name
+
+
 async def match_customer_for_draft(customer_name: str, user: dict[str, Any]) -> dict[str, Any]:
     """Match customer against existing AR/project customers (branch-scoped), or return new customer dict."""
     name = _clean_text(customer_name, 160)
@@ -419,6 +534,64 @@ async def _save_quote_draft(draft: dict[str, Any], user: dict[str, Any], line_us
     )
 
 
+
+_QTY_ONLY = re.compile(
+    r"^\d+(?:\.\d+)?\s*(?:ชุด|ชิ้น|กล่อง|อัน|ใบ|ตัว|ถุง|แพ็ค|ลัง)?$",
+    re.I,
+)
+
+
+def _recover_product_from_customer(
+    original: str,
+    cleaned: str,
+    raw_items: list[dict[str, Any]],
+    products: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """If the customer swallowed a product/model, put that text back on a weak item query."""
+    orig = _clean_text(original, 160)
+    clean = _clean_text(cleaned, 160)
+    if not orig or not clean or orig.casefold() == clean.casefold():
+        return raw_items
+    if not orig.casefold().startswith(clean.casefold()):
+        return raw_items
+    stripped = orig[len(clean):].strip(" -–")
+    if not stripped:
+        return raw_items
+    terms = _product_terms(products, raw_items)
+    if not any(_token_is_product(tok, terms) for tok in stripped.split()):
+        return raw_items
+
+    def weak(query: str) -> bool:
+        q = (query or "").strip()
+        if not q or _QTY_ONLY.match(q):
+            return True
+        best = 0
+        for p in products:
+            best = max(best, _score_product_match(q, p))
+        return best < 40
+
+    items = [dict(it) for it in raw_items if isinstance(it, dict)]
+    if not items:
+        qty = 1.0
+        m = re.match(r"^(\d+(?:\.\d+)?)", stripped)
+        return [{"query": stripped, "qty": qty, "unit_price": None, "discount_pct": 0.0}]
+    changed = False
+    for it in items:
+        q = str(it.get("query") or "").strip()
+        if not weak(q):
+            continue
+        m = re.match(r"^(\d+(?:\.\d+)?)\s*(?:ชุด|ชิ้น|กล่อง|อัน|ใบ|ตัว|ถุง|แพ็ค|ลัง)?$", q)
+        if m:
+            try:
+                it["qty"] = float(m.group(1))
+            except (TypeError, ValueError):
+                pass
+        it["query"] = stripped
+        changed = True
+        break
+    return items if changed else raw_items
+
+
 async def create_quote_draft(
     text: str,
     user: dict[str, Any],
@@ -446,6 +619,11 @@ async def create_quote_draft(
         )
 
     products = await _load_active_products()
+    raw_customer = extracted.get("customer_name") or ""
+    cleaned_customer = await refine_customer_name(
+        raw_customer, user, products, list(raw_items)
+    )
+    raw_items = _recover_product_from_customer(raw_customer, cleaned_customer, raw_items, products)
     matched_items: list[dict[str, Any]] = []
     ambiguous: list[dict[str, Any]] = []
     unmatched: list[str] = []
@@ -512,7 +690,12 @@ async def create_quote_draft(
     dval = extracted.get("discount_pct", 0) if dtype == "percent" else extracted.get("discount_amount", 0)
     vat_mode = extracted.get("vat_mode") or "exclude"
     totals = quotes.compute_totals(cleaned, dtype, dval, vat_mode)
-    customer = await match_customer_for_draft(extracted.get("customer_name") or "", user)
+    customer_name = cleaned_customer
+    if matched_items:
+        customer_name = await refine_customer_name(
+            cleaned_customer, user, products, matched_items + list(raw_items)
+        )
+    customer = await match_customer_for_draft(customer_name, user)
 
     draft_id = "QD" + secrets.token_hex(3).upper()
     draft: dict[str, Any] = {
@@ -588,6 +771,8 @@ async def confirm_quote_draft(
     }
     if draft.get("notes"):
         fields["notes"] = draft["notes"]
+    if draft.get("payment_terms"):
+        fields["payment_terms"] = draft["payment_terms"]
     if dc.get("customer_id"):
         fields["customer_id"] = str(dc["customer_id"])
     created = await quotes.create_quote(fields, user)
@@ -598,6 +783,169 @@ async def confirm_quote_draft(
     updated_draft["confirmed_at"] = _now_iso()
     await _save_quote_draft(updated_draft, user, line_user_id)
     return created
+
+
+
+def draft_public(draft: dict[str, Any]) -> dict[str, Any]:
+    """Draft fields safe to show in the edit form. Never includes cost."""
+    cust = draft.get("customer") if isinstance(draft.get("customer"), dict) else {}
+    items = []
+    for it in draft.get("items") or []:
+        if not isinstance(it, dict):
+            continue
+        items.append({
+            "product_id": it.get("product_id"),
+            "sku": it.get("sku"),
+            "name": it.get("name"),
+            "brand": it.get("brand"),
+            "unit": it.get("unit"),
+            "qty": it.get("qty"),
+            "unit_price": it.get("unit_price"),
+            "discount_type": it.get("discount_type") or "percent",
+            "discount_value": it.get("discount_value") or 0,
+            "line_total": it.get("line_total"),
+            "image_url": it.get("image_url"),
+        })
+    return {
+        "draft_id": draft.get("draft_id"),
+        "status": draft.get("status"),
+        "branch_code": draft.get("branch_code"),
+        "branch_label": draft.get("branch_label"),
+        "customer": {
+            "customer_id": cust.get("customer_id") or draft.get("customer_id"),
+            "name": cust.get("name") or cust.get("company_name") or "",
+            "company_name": cust.get("company_name") or cust.get("name") or "",
+            "project_name": cust.get("project_name") or "",
+            "contact_name": cust.get("contact_name") or "",
+            "phone": cust.get("phone") or "",
+            "email": cust.get("email") or "",
+            "address": cust.get("address") or "",
+            "tax_id": cust.get("tax_id") or "",
+        },
+        "items": items,
+        "discount_type": draft.get("discount_type") or "amount",
+        "discount_value": draft.get("discount_value") or 0,
+        "vat_mode": draft.get("vat_mode") or "exclude",
+        "payment_terms": draft.get("payment_terms") or "",
+        "notes": draft.get("notes") or "",
+        "subtotal": draft.get("subtotal"),
+        "discount_amount": draft.get("discount_amount"),
+        "vat_amount": draft.get("vat_amount"),
+        "grand_total": draft.get("grand_total"),
+        "quote_id": draft.get("quote_id"),
+        "quote_no": draft.get("quote_no"),
+    }
+
+
+def _draft_owner_ok(draft: dict[str, Any], user: dict[str, Any]) -> None:
+    if int(draft.get("user_id") or 0) != int(user["id"]) and user.get("role") != "admin":
+        raise SecretaryError("⛔ ไม่มีสิทธิ์แก้ไขร่างนี้", 403)
+
+
+async def update_quote_draft(draft_id: str, fields: dict[str, Any], user: dict[str, Any],
+                             line_user_id: str | None) -> dict[str, Any]:
+    await permissions.ensure_loaded()
+    await branches.ensure_loaded()
+    if not permissions.can(user, "quote.use"):
+        raise SecretaryError("⛔ บัญชีของคุณไม่มีสิทธิ์สร้างใบเสนอราคา", 403)
+    draft = await get_quote_draft(draft_id)
+    if not draft:
+        raise SecretaryError("ไม่พบร่างใบเสนอราคานี้ครับ", 404)
+    _draft_owner_ok(draft, user)
+    if draft.get("status") != "pending":
+        raise SecretaryError("ร่างนี้ยืนยันหรือยกเลิกไปแล้ว แก้ไขไม่ได้ครับ")
+    bcode = branches.normalize_branch_code(draft.get("branch_code"))
+    if not branches.can_branch(user, bcode, "edit"):
+        raise SecretaryError("⛔ คุณไม่มีสิทธิ์แก้ไขใบเสนอราคาในสาขานี้", 403)
+
+    products = {int(p["id"]): p for p in await _load_active_products()}
+    raw_items = fields.get("items")
+    if not isinstance(raw_items, list) or not raw_items:
+        raise SecretaryError("กรุณาคงรายการสินค้าอย่างน้อย 1 รายการ")
+    built = []
+    for raw in raw_items[:50]:
+        if not isinstance(raw, dict):
+            continue
+        try:
+            pid = int(raw.get("product_id"))
+        except (TypeError, ValueError):
+            raise SecretaryError("รายการสินค้าไม่ถูกต้อง") from None
+        prod = products.get(pid)
+        if not prod:
+            raise SecretaryError("ไม่พบสินค้าบางรายการ หรือสินค้าถูกปิดใช้งาน")
+        try:
+            qty = float(raw.get("qty") or 0)
+        except (TypeError, ValueError):
+            raise SecretaryError("จำนวนไม่ถูกต้อง") from None
+        if qty <= 0:
+            raise SecretaryError("จำนวนต้องมากกว่า 0")
+        dtype = str(raw.get("discount_type") or "percent")
+        if dtype not in ("percent", "amount"):
+            dtype = "percent"
+        try:
+            dval = float(raw.get("discount_value") or 0)
+        except (TypeError, ValueError):
+            dval = 0.0
+        price = prod.get("sale_price")
+        if raw.get("unit_price") not in (None, ""):
+            try:
+                price = float(raw.get("unit_price"))
+            except (TypeError, ValueError):
+                price = prod.get("sale_price")
+        built.append({
+            "product_id": pid,
+            "sku": prod.get("sku"),
+            "name": prod.get("name"),
+            "brand": prod.get("brand"),
+            "unit": prod.get("unit") or "ชิ้น",
+            "qty": qty,
+            "unit_price": _money(price),
+            "discount_type": dtype,
+            "discount_value": max(0.0, dval),
+            "image_url": prod.get("image_url"),
+        })
+    cleaned = quotes.clean_items(built)
+    dtype = str(fields.get("discount_type") or draft.get("discount_type") or "percent")
+    if dtype not in ("percent", "amount"):
+        dtype = "percent"
+    try:
+        dval = float(fields.get("discount_value") if fields.get("discount_value") is not None else draft.get("discount_value") or 0)
+    except (TypeError, ValueError):
+        dval = 0.0
+    vat = str(fields.get("vat_mode") or draft.get("vat_mode") or "exclude")
+    if vat not in ("exclude", "include", "none"):
+        raise SecretaryError("รูปแบบ VAT ไม่ถูกต้อง")
+    totals = quotes.compute_totals(cleaned, dtype, dval, vat)
+
+    cust_in = fields.get("customer") if isinstance(fields.get("customer"), dict) else {}
+    customer = dict(draft.get("customer") or {})
+    for key in ("company_name", "project_name", "contact_name", "phone", "email", "address", "tax_id", "customer_id"):
+        if key in cust_in:
+            customer[key] = _clean_text(cust_in.get(key) or "", 300) or None
+    if cust_in.get("company_name") or cust_in.get("name"):
+        customer["name"] = _clean_text(cust_in.get("company_name") or cust_in.get("name") or "", 200)
+        customer["company_name"] = customer["name"]
+    if not customer.get("customer_id"):
+        customer.pop("customer_id", None)
+
+    updated = dict(draft)
+    updated.update({
+        "customer": customer,
+        "items": cleaned,
+        "discount_type": dtype,
+        "discount_value": dval,
+        "vat_mode": vat,
+        "notes": _clean_text(fields.get("notes") if "notes" in fields else draft.get("notes") or "", 500),
+        "payment_terms": _clean_text(fields.get("payment_terms") if "payment_terms" in fields else draft.get("payment_terms") or "", 500),
+        "subtotal": totals["subtotal"],
+        "discount_amount": totals["overall_discount_amount"],
+        "vat_amount": totals["vat_amount"],
+        "grand_total": totals["grand_total"],
+        "updated_at": _now_iso(),
+        "ambiguous": [],
+    })
+    await _save_quote_draft(updated, user, line_user_id)
+    return updated
 
 
 async def cancel_quote_draft(draft_id: str, user: dict[str, Any], line_user_id: str | None) -> dict[str, Any]:
@@ -2274,6 +2622,30 @@ def build_secretary_shortcuts(user: dict[str, Any], *, base_url: str = "") -> li
 # ==================================================================
 # 9. LINE COMMAND ROUTER & FILE/IMAGE HANDLERS
 # ==================================================================
+
+
+def _created_quote_edit_messages(q: dict[str, Any], user: dict[str, Any], base: str) -> list[dict[str, Any]]:
+    from app import flex
+    if not base.startswith("https://") or not q.get("quote_id"):
+        return []
+    if not (user.get("role") == "admin" or permissions.can(user, "quote.use")):
+        return []
+    url = base.rstrip("/") + "/admin/quote?id=" + str(q["quote_id"])
+    return [flex.secretary_info_card(
+        "✏️ แก้ไขใบเสนอราคา",
+        str(q.get("quote_no") or ""),
+        ["เปิดฟอร์มใบเสนอราคาเพื่อแก้ไขข้อมูลหลังสร้างแล้ว"],
+        uri_buttons=[("✏️ แก้ไขในฟอร์ม", url)],
+    )]
+
+
+def _draft_edit_url(base: str, draft: dict[str, Any]) -> str | None:
+    did = str(draft.get("draft_id") or "")
+    if base.startswith("https://") and did:
+        return base.rstrip("/") + "/my/quote-draft/" + did
+    return None
+
+
 async def try_handle_line_text(
     text: str,
     user: dict[str, Any],
@@ -2354,7 +2726,7 @@ async def try_handle_line_text(
             return deny
         try:
             draft = await create_quote_draft(raw, user, line_user_id, settings)
-            return [flex.quote_draft_preview_card(draft)]
+            return [flex.quote_draft_preview_card(draft, edit_url=_draft_edit_url(base, draft))]
         except SecretaryError as exc:
             return [flex.text_message("⚠️ " + exc.message)]
 
@@ -2362,7 +2734,7 @@ async def try_handle_line_text(
     if m_pick:
         try:
             draft = await swap_draft_product(m_pick.group(1), m_pick.group(3).strip(), int(m_pick.group(2)), user, line_user_id)
-            return [flex.quote_draft_preview_card(draft)]
+            return [flex.quote_draft_preview_card(draft, edit_url=_draft_edit_url(base, draft))]
         except SecretaryError as exc:
             return [flex.text_message("⚠️ " + exc.message)]
 
@@ -2381,7 +2753,7 @@ async def try_handle_line_text(
                     f"ส่งให้ลูกค้าเซ็นพิมพ์: ส่งเซ็น {q['quote_no']}"
                 ),
                 flex.esign_card(doc, customer_url=cust_url, internal_url=int_url),
-            ]
+            ] + _created_quote_edit_messages(q, user, base)
         except SecretaryError as exc:
             return [flex.text_message("⚠️ " + exc.message)]
 
@@ -2393,7 +2765,17 @@ async def try_handle_line_text(
         except SecretaryError as exc:
             return [flex.text_message("⚠️ " + exc.message)]
 
-    if raw.startswith("วิธีแก้ร่าง"):
+    m_edit = re.match(r"^วิธีแก้ร่าง\s+(QD[A-Z0-9]+)$", raw, re.I)
+    if m_edit:
+        did = m_edit.group(1).upper()
+        url = _draft_edit_url(base, {"draft_id": did})
+        if url:
+            return [flex.secretary_info_card(
+                "✏️ แก้ไขร่างใบเสนอราคา",
+                "เปิดฟอร์มเพื่อแก้ลูกค้า รายการสินค้า ส่วนลด และเงื่อนไข",
+                ["หรือพิมพ์คำสั่งใหม่ เช่น ทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 8 ชุด ลด 10%"],
+                uri_buttons=[("✏️ แก้ไขในฟอร์ม", url)],
+            )]
         return [flex.text_message("✏️ หากต้องการแก้ไข สามารถพิมพ์คำสั่งใหม่ได้เลย เช่น:\nทำใบเสนอราคา ร้านกาแฟบ้านสวน รอนด้า 8 ชุด ลด 10%")]
 
     # 3. E-Signature commands: ส่งเซ็น <ref>, เซ็น <ref>, เซ็นเอกสาร
