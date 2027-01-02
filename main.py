@@ -23,7 +23,7 @@ from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
-from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf
+from app import warehouse_admin, stock_breakdown, ai_agent, attendance, branches, db, esign, exports, flex, imports, kpi, ocr, permissions, promptpay, quotes, sales_suite, secretary, storage, quote_pdf, chat_archive, backup_system
 from app.config import ConfigError, Settings, get_settings
 from app.line_client import LineApiError, LineClient, LineContentTooLarge
 from app.parser import THAI_DIGITS, Command, parse_message, validate_ref_no
@@ -1037,6 +1037,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             ("/admin/branches", "🏢 สาขาบริษัท", "จัดการสาขาของบริษัทและสิทธิ์การเข้าถึงแต่ละสาขา", ("admin.users", "admin.permissions")),
             ("/admin/ai", "🤖 ผู้ช่วย AI", "ตั้งค่า ทดสอบ และดูสถิติผู้ช่วย AI ภาษาธรรมชาติ", ("admin.users", "admin.permissions")),
             ("/admin/secretary", "🤵 เลขาส่วนตัว AI", "เซ็นเอกสาร 2 ฝ่าย, ตั้งเตือน, ความจำ AI และกลุ่มงาน LINE", ("ai.secretary", "admin.users")),
+            ("/admin/chat-archive", "🗂️ คลังแชท", "ค้นหาข้อความ รูปภาพ และไฟล์จากกลุ่มงาน LINE", ("chat.archive.view",)),
+            ("/admin/backup", "💾 สำรองข้อมูล", "สำรองฐานข้อมูล Excel และซอร์สโค้ดโปรแกรม", ("admin.audit", "admin.users")),
             ("/admin/users", "👥 ผู้ใช้และสิทธิ์ใช้งาน", "จัดการบัญชีผู้ใช้ กลุ่ม และสิทธิ์การเข้าถึง", ("admin.users", "admin.permissions")),
             ("/admin/warehouses", "🏬 จัดการคลังสินค้า", "เพิ่มหรือแก้ไขข้อมูลคลังสินค้า", ("admin.warehouses",)),
             ("/admin/audit", "📜 ประวัติการใช้งานระบบ", "ตรวจสอบบันทึกการใช้งานและสำรองข้อมูล", ("admin.audit",)),
@@ -2807,13 +2809,283 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             base_url=base,
         )
         rem_res = await secretary.run_due_reminders(request.app.state.line, trigger="cron")
-        return JSONResponse({**res, "reminders": rem_res}, headers={"Cache-Control": "no-store"})
+        purge_res = await chat_archive.purge_expired_archives(s)
+        return JSONResponse({**res, "reminders": rem_res, "archive_purge": purge_res}, headers={"Cache-Control": "no-store"})
 
     @app.get("/cron/reminders")
     @app.post("/cron/reminders")
     async def cron_reminders(request: Request) -> JSONResponse:
         res = await secretary.run_due_reminders(request.app.state.line, trigger="cron")
+        purge_res = await chat_archive.purge_expired_archives(request.app.state.settings)
+        return JSONResponse({**res, "archive_purge": purge_res}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/cron/backup")
+    @app.post("/cron/backup")
+    async def cron_backup(request: Request, force: bool = False) -> JSONResponse:
+        res = await backup_system.run_weekly_cron_backup(request.app.state.settings, force=force)
         return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    # -------------------------------------------------------------- UO-67: LINE Chat Archive & Backup System
+    async def _require_session_user_uo67(request: Request) -> dict[str, Any]:
+        token = request.cookies.get(ADMIN_COOKIE)
+        user = None
+        if token and len(token) <= 256:
+            try:
+                user = await db.get_web_session_user(hash_token(token))
+            except Exception:
+                user = None
+        if not user or not user.get("is_active", True):
+            raise HTTPException(status_code=401, detail="กรุณาเข้าสู่ระบบก่อนใช้งาน")
+        return user
+
+    async def _require_archive_user(request: Request) -> dict[str, Any]:
+        user = await _require_session_user_uo67(request)
+        await permissions.ensure_loaded()
+        if user.get("role") != "admin" and not permissions.can(user, "chat.archive.view"):
+            raise HTTPException(status_code=403, detail="⛔ บัญชีนี้ไม่มีสิทธิ์ดูคลังแชท (chat.archive.view)")
+        return user
+
+    async def _require_strict_admin_uo67(request: Request) -> dict[str, Any]:
+        user = await _require_session_user_uo67(request)
+        if user.get("role") != "admin":
+            raise HTTPException(status_code=403, detail="⛔ เฉพาะผู้ดูแลระบบ (admin) เท่านั้น")
+        return user
+
+    @app.get("/admin/chat-archive", response_class=HTMLResponse)
+    async def admin_chat_archive_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-chat-archive.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/chat-archive/search")
+    async def api_chat_archive_search(
+        request: Request,
+        group_id: str | None = None,
+        sender: str | None = None,
+        date_from: str | None = None,
+        date_to: str | None = None,
+        keyword: str | None = None,
+        msg_type: str | None = None,
+        limit: int = 50,
+        offset: int = 0,
+    ) -> JSONResponse:
+        user = await _require_archive_user(request)
+        try:
+            res = await chat_archive.search_messages(
+                user,
+                group_id=group_id or None,
+                sender=sender or None,
+                date_from=date_from or None,
+                date_to=date_to or None,
+                keyword=keyword or None,
+                msg_type=msg_type or None,
+                limit=limit,
+                offset=offset,
+            )
+        except chat_archive.ChatArchiveError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        usage = await chat_archive.get_storage_usage() if user.get("role") == "admin" else None
+        return JSONResponse(
+            {"ok": True, **res, "is_admin": user.get("role") == "admin", "usage": usage},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/chat-archive/media/{archive_id}")
+    async def api_chat_archive_media(
+        archive_id: str,
+        request: Request,
+        kind: str = "full",
+        download: int = 0,
+        format: str = "redirect",
+    ) -> Response:
+        user = await _require_archive_user(request)
+        item = await chat_archive.get_archive_item(archive_id)
+        if not item:
+            raise HTTPException(status_code=404, detail="ไม่พบไฟล์ในคลังแชท")
+        try:
+            await chat_archive.check_item_access(user, item)
+        except chat_archive.ChatArchiveError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+
+        obj_path = item.get("thumb_path") if kind == "thumb" and item.get("thumb_path") else item.get("storage_path")
+        if not obj_path:
+            raise HTTPException(status_code=404, detail="ไฟล์นี้ไม่ได้จัดเก็บใน Storage")
+
+        client_ip = (request.headers.get("x-forwarded-for") or (request.client.host if request.client else "") or "-").split(",")[0].strip()
+        action = "download_media" if download else ("view_thumb" if kind == "thumb" else "view_media")
+        await chat_archive.record_audit(action, user, archive_id=archive_id, group_id=item.get("group_id"), ip=client_ip)
+
+        dl_name = (item.get("file_name") or f"{archive_id}") if download else None
+        try:
+            signed_url = await storage.create_signed_url(
+                request.app.state.settings,
+                obj_path,
+                expires_in=chat_archive.SIGNED_URL_EXPIRES_SECONDS,
+                bucket=item.get("storage_bucket"),
+                download=dl_name,
+            )
+        except storage.StorageError as exc:
+            raise HTTPException(status_code=502, detail=str(exc)) from None
+
+        if format == "json":
+            return JSONResponse(
+                {"ok": True, "url": signed_url, "expires_in": chat_archive.SIGNED_URL_EXPIRES_SECONDS},
+                headers={"Cache-Control": "no-store"},
+            )
+        return Response(status_code=302, headers={"Location": signed_url, "Cache-Control": "no-store"})
+
+    @app.get("/api/chat-archive/config")
+    async def api_chat_archive_config(request: Request) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        await permissions.ensure_loaded()
+        groups = await chat_archive.list_group_configs()
+        dms = await chat_archive.list_dm_configs()
+        usage = await chat_archive.get_storage_usage()
+        audit = await chat_archive.list_audit(100)
+        perm_groups = permissions.list_groups() if hasattr(permissions, "list_groups") else []
+        users_rows = await db.fetch_all("SELECT id, username, full_name, role, is_active FROM users ORDER BY id ASC")
+        return JSONResponse(
+            {
+                "ok": True,
+                "groups": groups,
+                "dms": dms,
+                "usage": usage,
+                "audit": audit,
+                "perm_groups": perm_groups,
+                "users": [dict(u) for u in (users_rows or [])],
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.put("/api/chat-archive/groups/{group_id}")
+    async def api_chat_archive_save_group(group_id: str, request: Request) -> JSONResponse:
+        user = await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง")
+        try:
+            cfg, pushed = await chat_archive.save_group_config(
+                group_id, body, user, line=request.app.state.line, send_pdpa_push=True
+            )
+        except chat_archive.ChatArchiveError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "group": cfg, "pdpa_pushed": pushed}, headers={"Cache-Control": "no-store"})
+
+    @app.put("/api/chat-archive/dm/{user_id}")
+    async def api_chat_archive_save_dm(user_id: int, request: Request) -> JSONResponse:
+        user = await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        try:
+            body = await request.json()
+        except Exception:
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง") from None
+        if not isinstance(body, dict):
+            raise HTTPException(status_code=400, detail="รูปแบบข้อมูลไม่ถูกต้อง")
+        try:
+            cfg = await chat_archive.save_dm_config(user_id, body, user)
+        except chat_archive.ChatArchiveError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "dm": cfg}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/chat-archive/purge")
+    async def api_chat_archive_purge(request: Request) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        res = await chat_archive.purge_expired_archives(request.app.state.settings)
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/chat-archive/audit")
+    async def api_chat_archive_audit(request: Request, limit: int = 100) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        return JSONResponse({"ok": True, "items": await chat_archive.list_audit(limit)}, headers={"Cache-Control": "no-store"})
+
+    @app.get("/admin/backup", response_class=HTMLResponse)
+    async def admin_backup_page() -> HTMLResponse:
+        html = (STATIC_DIR / "admin-backup.html").read_text(encoding="utf-8")
+        return HTMLResponse(html, headers={"Cache-Control": "no-store", "X-Robots-Tag": "noindex, nofollow"})
+
+    @app.get("/api/admin/backup/list")
+    async def api_backup_list(request: Request) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        items = await backup_system.list_backups()
+        return JSONResponse(
+            {"ok": True, "items": items, "status": backup_system.get_job_status(), "max_keep": backup_system.MAX_KEEP_BACKUPS},
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/api/admin/backup/status")
+    async def api_backup_status(request: Request) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        return JSONResponse({"ok": True, "status": backup_system.get_job_status()}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/backup/run")
+    async def api_backup_run(request: Request, sync: int = 0) -> JSONResponse:
+        user = await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        if sync:
+            try:
+                meta = await backup_system.run_backup_now(request.app.state.settings, user, trigger="manual")
+            except backup_system.BackupError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+            return JSONResponse({"ok": True, "backup": meta, "status": backup_system.get_job_status()}, headers={"Cache-Control": "no-store"})
+        res = backup_system.start_backup_background(request.app.state.settings, user, trigger="manual")
+        return JSONResponse(res, headers={"Cache-Control": "no-store"})
+
+    @app.get("/api/admin/backup/{backup_id}/download")
+    async def api_backup_download(backup_id: str, request: Request) -> Response:
+        await _require_strict_admin_uo67(request)
+        items = await backup_system.list_backups()
+        target = next((x for x in items if x.get("backup_id") == backup_id), None)
+        if not target:
+            raise HTTPException(status_code=404, detail="ไม่พบไฟล์สำรองนี้")
+        fname = str(target.get("filename") or f"{backup_id}.zip")
+        if target.get("storage_path") and getattr(request.app.state.settings, "storage_upload_enabled", False):
+            try:
+                signed = await storage.create_signed_url(
+                    request.app.state.settings,
+                    target["storage_path"],
+                    expires_in=300,
+                    bucket=target.get("storage_bucket"),
+                    download=fname,
+                )
+                return Response(status_code=302, headers={"Location": signed, "Cache-Control": "no-store"})
+            except storage.StorageError:
+                pass
+        lp = backup_system.LOCAL_BACKUP_DIR / f"{backup_id}.zip"
+        if not lp.is_file():
+            raise HTTPException(status_code=404, detail="ไม่พบไฟล์สำรองในพื้นที่จัดเก็บ")
+        return Response(
+            lp.read_bytes(),
+            media_type="application/zip",
+            headers={
+                "Content-Disposition": f'attachment; filename="{fname}"',
+                "Cache-Control": "no-store",
+            },
+        )
+
+    @app.delete("/api/admin/backup/{backup_id}")
+    async def api_backup_delete(backup_id: str, request: Request) -> JSONResponse:
+        user = await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        try:
+            await backup_system.delete_backup(backup_id, request.app.state.settings, user)
+        except backup_system.BackupError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse({"ok": True, "deleted": backup_id}, headers={"Cache-Control": "no-store"})
+
+    @app.post("/api/admin/backup/validate")
+    async def api_backup_validate(request: Request) -> JSONResponse:
+        await _require_strict_admin_uo67(request)
+        _check_admin_csrf(request)
+        data = await request.body()
+        try:
+            report = backup_system.validate_backup_zip(data)
+        except backup_system.BackupError as exc:
+            raise HTTPException(status_code=exc.status_code, detail=exc.message) from None
+        return JSONResponse(report, headers={"Cache-Control": "no-store"})
 
     # -------------------------------------------------------------- UO-57: E-Signature & Personal Secretary Web/API
     async def _require_sec_web_user(request: Request, *, allow_quote: bool = False) -> dict[str, Any]:
@@ -5637,7 +5909,7 @@ def parse_group_prefix(message: dict[str, Any], bot_user_id: str | None = None) 
 
 def _group_exempt_command(text: str) -> bool:
     text = text.strip()
-    return text in ("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "สรุปกลุ่ม") or text.startswith("หาลิงก์")
+    return text in ("เปิดกลุ่มงาน", "ปิดกลุ่มงาน", "เปิดคลังแชท", "ปิดคลังแชท", "สรุปกลุ่ม") or text.startswith("หาลิงก์")
 
 
 def group_usage_card() -> dict[str, Any]:
@@ -5882,6 +6154,11 @@ async def _handle_group_tracked(event: dict[str, Any], s: Settings, line: Any) -
 async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> list[dict[str, Any]]:
     source = event.get("source") or {}
     if source.get("type") not in ("group", "room"):
+        if event.get("type") == "message" and source.get("type") == "user":
+            try:
+                await chat_archive.archive_line_event(event, s, line)
+            except Exception:
+                log.debug("dm chat archive skipped", exc_info=True)
         return await _handle_line_event(event, s, line)
 
     etype = event.get("type")
@@ -5895,6 +6172,10 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
     kind = message.get("type")
     if kind == "text":
         await _record_group_text(event, s, line)
+        try:
+            await chat_archive.archive_line_event(event, s, line)
+        except Exception:
+            log.debug("group text archive skipped", exc_info=True)
         text = str(message.get("text") or "").strip()
         remainder = parse_group_prefix(message, event.get("_bot_user_id"))
         if remainder is not None:
@@ -5917,8 +6198,12 @@ async def handle_event(event: dict[str, Any], s: Settings, line: Any = None) -> 
             return await _handle_group_tracked(event, s, line)
         return []
 
-    if kind in ("image", "file"):
-        if await _group_can_continue(event):
+    if kind in ("image", "video", "audio", "file"):
+        try:
+            await chat_archive.archive_line_event(event, s, line)
+        except Exception:
+            log.debug("group media archive skipped", exc_info=True)
+        if kind in ("image", "file") and await _group_can_continue(event):
             return await _handle_group_tracked(event, s, line)
         return []
 
@@ -16584,6 +16869,10 @@ def _uo37_api_feature(method: str, path: str) -> tuple[str, ...] | None:
         return ("sales.daily_report", "kpi.view_all")
     if p == "/admin/secretary":
         return ("ai.secretary",)
+    if p == "/admin/chat-archive" or p.startswith("/api/chat-archive"):
+        return ("chat.archive.view",)
+    if p == "/admin/backup" or p.startswith("/api/admin/backup"):
+        return ("admin.audit", "admin.users")
     if p.startswith("/api/secretary/esign"):
         return ("ai.secretary", "quote.use")
     if p.startswith("/api/secretary"):

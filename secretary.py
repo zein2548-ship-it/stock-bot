@@ -2613,6 +2613,9 @@ def build_secretary_shortcuts(user: dict[str, Any], *, base_url: str = "") -> li
 
     items.append({"icon": "👥", "label": "กลุ่มงาน", "sub": "สรุปแชท/หาลิงก์", "text": "วิธีใช้กลุ่มงาน"})
 
+    if is_admin or permissions.can(user, "chat.archive.view"):
+        items.append({"icon": "🗂️", "label": "คลังแชท", "sub": "ค้นแชท/รูป/ไฟล์", "text": "คลังแชท"})
+
     if is_admin or permissions.can(user, "ai.assistant"):
         items.append({"icon": "🤖", "label": "ถาม AI", "sub": "ถามสต็อก/ยอดขาย", "text": "ถาม วันนี้มีสินค้าใกล้หมดไหม"})
 
@@ -2666,16 +2669,34 @@ async def try_handle_line_text(
 
     # Group-only admin toggle & summary commands
     if group_id:
-        if raw in ("เปิดกลุ่มงาน", "เปิดเก็บแชทกลุ่ม"):
+        if raw in ("เปิดกลุ่มงาน", "เปิดเก็บแชทกลุ่ม", "เปิดคลังแชท"):
             try:
+                from app import chat_archive
                 cfg = await set_group_enabled(group_id, True, user)
-                return [flex.text_message(f"✅ เปิดการเก็บข้อความและสรุปแชทสำหรับ {cfg['group_name']} แล้วครับ\nพิมพ์ 'สรุปกลุ่ม' หรือ 'หาลิงก์ <คำค้น>' ได้เลย")]
+                await chat_archive.save_group_config(
+                    group_id,
+                    {"enabled": True, "group_name": cfg["group_name"]},
+                    user,
+                    send_pdpa_push=False,
+                )
+                return [flex.text_message(
+                    f"✅ เปิดการเก็บข้อความ สรุปแชท และคลังแชทสำหรับ {cfg['group_name']} แล้วครับ\n"
+                    f"พิมพ์ 'สรุปกลุ่ม' หรือ 'หาลิงก์ <คำค้น>' ได้เลย\n\n"
+                    f"{chat_archive.PDPA_NOTICE_TH}"
+                )]
             except SecretaryError as exc:
                 return [flex.text_message(exc.message)]
-        if raw in ("ปิดกลุ่มงาน", "ปิดเก็บแชทกลุ่ม"):
+        if raw in ("ปิดกลุ่มงาน", "ปิดเก็บแชทกลุ่ม", "ปิดคลังแชท"):
             try:
+                from app import chat_archive
                 cfg = await set_group_enabled(group_id, False, user)
-                return [flex.text_message(f"🔕 ปิดการเก็บข้อความสำหรับ {cfg['group_name']} แล้วครับ")]
+                await chat_archive.save_group_config(
+                    group_id,
+                    {"enabled": False, "group_name": cfg["group_name"]},
+                    user,
+                    send_pdpa_push=False,
+                )
+                return [flex.text_message(f"🔕 ปิดการเก็บข้อความและคลังแชทสำหรับ {cfg['group_name']} แล้วครับ")]
             except SecretaryError as exc:
                 return [flex.text_message(exc.message)]
         if raw in ("สรุปกลุ่ม", "สรุปแชท", "สรุปแชทกลุ่ม"):
@@ -2699,6 +2720,24 @@ async def try_handle_line_text(
         if user.get("role") == "admin" or permissions.can(user, "ai.secretary"):
             return None
         return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้เปิดสิทธิ์ 'เลขาส่วนตัว AI' (ai.secretary) กรุณาให้ผู้ดูแลระบบเปิดสิทธิ์ที่หน้า 🔐 สิทธิ์การใช้งาน")]
+
+    # 0. Chat archive shortcut: คลังแชท
+    if raw in ("คลังแชท", "ค้นหาคลังแชท", "chat archive"):
+        await permissions.ensure_loaded()
+        if user.get("role") != "admin" and not permissions.can(user, "chat.archive.view"):
+            return [flex.text_message("⛔ บัญชีนี้ยังไม่ได้เปิดสิทธิ์ 'ดูและค้นหาคลังแชท LINE' (chat.archive.view)")]
+        arch_url = f"{base}/admin/chat-archive" if base.startswith("https://") else None
+        if arch_url:
+            return [flex.secretary_info_card(
+                "🗂️ คลังแชท LINE",
+                "ค้นหาข้อความ รูปภาพ และไฟล์แนบที่บันทึกไว้",
+                [
+                    "กรองตามกลุ่ม ผู้ส่ง ช่วงวันที่ ประเภทไฟล์ และคำค้นได้",
+                    "รูปภาพและไฟล์แนบเปิดดูผ่านลิงก์ปลอดภัยที่ตรวจสอบสิทธิ์ทุกครั้ง",
+                ],
+                uri_buttons=[("🗂️ เปิดคลังแชท", arch_url)],
+            )]
+        return [flex.text_message("🗂️ เปิดหน้าคลังแชทได้ที่ /admin/chat-archive ครับ")]
 
     # 1. Main secretary menu: เลขา / เลขาส่วนตัว
     if raw in ("เลขา", "เลขาส่วนตัว", "เมนูเลขา", "ai เลขา"):

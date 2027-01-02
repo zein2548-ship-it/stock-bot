@@ -211,3 +211,103 @@ def export_expense_claims(claims: Iterable[dict[str, Any]], category_th: dict[st
             _bkk_iso_text(c.get("created_at")), c.get("image_url"),
         ])
     return list(EXPENSE_HEADERS), rows
+
+
+def to_xlsx_multi(sheets: Sequence[tuple[str, Sequence[str], Iterable[Sequence[Any]]]]) -> bytes:
+    """Build a multi-sheet .xlsx workbook with no external dependencies."""
+    if not sheets:
+        sheets = [("Sheet1", ["ข้อมูล"], [])]
+    used_names: set[str] = set()
+    clean_sheets: list[tuple[str, Sequence[str], Iterable[Sequence[Any]]]] = []
+    for idx, (raw_name, headers, rows) in enumerate(sheets, start=1):
+        name = (raw_name or f"Sheet{idx}").replace("/", "-").replace(chr(92), "-").replace("*", "").replace("?", "").replace("[", "").replace("]", "").replace(":", "")[:31] or f"Sheet{idx}"
+        base = name
+        n = 2
+        while name in used_names:
+            suffix = f"_{n}"
+            name = base[:31 - len(suffix)] + suffix
+            n += 1
+        used_names.add(name)
+        clean_sheets.append((name, headers, rows))
+
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        ct_overrides = [
+            '<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>',
+            '<Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>',
+        ]
+        wb_sheets = []
+        wb_rels = [
+            '<Relationship Id="rIdStyles" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>'
+        ]
+        for idx, (sname, headers, rows) in enumerate(clean_sheets, start=1):
+            ct_overrides.append(
+                f'<Override PartName="/xl/worksheets/sheet{idx}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>'
+            )
+            wb_sheets.append(f'<sheet name="{escape(sname)}" sheetId="{idx}" r:id="rId{idx}"/>')
+            wb_rels.append(
+                f'<Relationship Id="rId{idx}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet{idx}.xml"/>'
+            )
+            row_xml = [
+                f'<row r="1">{"".join(_cell(f"{_col_letter(i)}1", h, style=1) for i, h in enumerate(headers))}</row>'
+            ]
+            for r_idx, row in enumerate(rows, start=2):
+                cells = "".join(_cell(f"{_col_letter(i)}{r_idx}", v, style=0) for i, v in enumerate(row))
+                row_xml.append(f'<row r="{r_idx}">{cells}</row>')
+            sheet_xml = (
+                '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+                '<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+                f'<sheetData>{"".join(row_xml)}</sheetData>'
+                '</worksheet>'
+            )
+            zf.writestr(f"xl/worksheets/sheet{idx}.xml", sheet_xml)
+
+        zf.writestr(
+            "[Content_Types].xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            '<Default Extension="xml" ContentType="application/xml"/>'
+            + "".join(ct_overrides)
+            + '</Types>',
+        )
+        zf.writestr(
+            "_rels/.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>'
+            '</Relationships>',
+        )
+        zf.writestr(
+            "xl/workbook.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" '
+            'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">'
+            f'<sheets>{"".join(wb_sheets)}</sheets>'
+            '</workbook>',
+        )
+        zf.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            + "".join(wb_rels)
+            + '</Relationships>',
+        )
+        zf.writestr(
+            "xl/styles.xml",
+            '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+            '<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">'
+            '<fonts count="2">'
+            '<font><sz val="11"/><name val="Calibri"/></font>'
+            '<font><b/><sz val="11"/><name val="Calibri"/></font>'
+            '</fonts>'
+            '<fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>'
+            '<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>'
+            '<cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>'
+            '<cellXfs count="2">'
+            '<xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>'
+            '<xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/>'
+            '</cellXfs>'
+            '</styleSheet>',
+        )
+    return buf.getvalue()

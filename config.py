@@ -43,6 +43,7 @@ class Settings(BaseSettings):
     supabase_url: str = Field(default="", alias="SUPABASE_URL")
     supabase_service_role_key: str = Field(default="", alias="SUPABASE_SERVICE_ROLE_KEY")
     supabase_storage_bucket: str = Field(default="product", alias="SUPABASE_STORAGE_BUCKET")
+    supabase_private_bucket: str = Field(default="", alias="SUPABASE_PRIVATE_BUCKET")
     max_upload_mb: int = Field(default=5, alias="MAX_UPLOAD_MB")
 
     # Optional: token for GET /api/admin/reports/summary via X-Report-Token (disabled when unset).
@@ -110,7 +111,7 @@ class Settings(BaseSettings):
         except ValueError:
             return "2026-12-24"
 
-    @field_validator("supabase_service_role_key", "supabase_storage_bucket")
+    @field_validator("supabase_service_role_key", "supabase_storage_bucket", "supabase_private_bucket")
     @classmethod
     def _strip_supabase_quotes(cls, v: str) -> str:
         return _clean_env_value(v)

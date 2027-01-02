@@ -1,0 +1,291 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>💾 สำรองข้อมูลระบบ — ฐานข้อมูล Excel และซอร์สโค้ด</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; overflow-x: auto; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: nowrap; max-width: 1160px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .adminnav-inner a.active, .adminnav-inner a:hover { background: #1e40af; color: #fff; }
+  .wrap { max-width: 1060px; margin: 16px auto; padding: 0 14px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 22px; color: #1e3a8a; }
+  .sub { color: #64748b; font-size: 13px; margin: 4px 0 14px; }
+  .card { background: #fff; border-radius: 12px; padding: 16px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 14px; }
+  .row { display: flex; gap: 10px; flex-wrap: wrap; align-items: center; }
+  .btn { padding: 9px 15px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 13px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 6px; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn.sm { padding: 5px 10px; font-size: 12px; }
+  .btn:disabled { opacity: .6; cursor: not-allowed; }
+  input { padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; font-family: inherit; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .prog { height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: 8px; }
+  .prog-fill { height: 100%; background: #16a34a; transition: width .3s; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid #e2e8f0; padding: 9px 8px; text-align: left; }
+  th { background: #f8fafc; color: #334155; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; }
+  .b-man { background: #dbeafe; color: #1d4ed8; }
+  .b-cron { background: #dcfce7; color: #166534; }
+  .muted { color: #64748b; font-size: 12px; }
+  ul.inc { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.65; color: #334155; }
+  ol.proc { margin: 8px 0 0; padding-left: 20px; font-size: 13px; line-height: 1.7; color: #334155; }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>💾 สำรองข้อมูลระบบ</h1>
+    <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+  </div>
+  <div class="sub">สำหรับผู้ดูแลระบบ (admin) เท่านั้น — สำรองฐานข้อมูลทั้งหมด ไฟล์ Excel แยกตามหมวด และซอร์สโค้ดโปรแกรม</div>
+
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบผู้ดูแล (admin)</h3>
+    <div class="row">
+      <input id="uName" placeholder="ชื่อผู้ใช้" autocomplete="username">
+      <input id="uPass" type="password" placeholder="รหัสผ่าน" autocomplete="current-password">
+      <button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button>
+    </div>
+  </section>
+
+  <section id="mainView" hidden>
+    <div class="card">
+      <div class="row" style="justify-content:space-between">
+        <div>
+          <h3 style="margin:0">สร้างไฟล์สำรองข้อมูลใหม่ (.zip)</h3>
+          <div class="muted">จัดเก็บสำเนาไว้บน Private Storage (เก็บล่าสุด 8 ชุด) + ตั้งสำรองอัตโนมัติรายสัปดาห์ผ่าน <code>/cron/backup</code></div>
+        </div>
+        <button class="btn green" id="runBtn" type="button">💾 สำรองข้อมูลตอนนี้</button>
+      </div>
+      <ul class="inc">
+        <li><strong>ฐานข้อมูลเต็มรูปแบบ (db/*.json):</strong> สินค้า, รูปภาพ, หมวดหมู่, คลัง, สต็อก, การเคลื่อนไหว, การจอง, ผู้ใช้ (ไม่รวม session และไม่รวมรหัสผ่าน plaintext), และบันทึกทั้งหมด (ลูกค้า/ลูกหนี้, เจ้าหนี้/PO, บัญชี/OCR, ค่าใช้จ่าย, ใบเสนอราคา, สิทธิ์, สาขา, โปรโมชั่น)</li>
+        <li><strong>ไฟล์ Excel อ่านง่าย 7 หมวด (excel/*.xlsx):</strong> ลูกค้า/ลูกหนี้, เจ้าหนี้/PO, บัญชี/การเงิน, ค่าใช้จ่ายส่วนตัว, ใบเสนอราคา, สินค้า/สต็อก, ผู้ใช้/สิทธิ์</li>
+        <li><strong>ซอร์สโค้ดโปรแกรม (code/):</strong> <code>app/</code>, <code>static/</code>, <code>Dockerfile</code>, <code>requirements.txt</code> (ตัดไฟล์ <code>.env</code> และกุญแจลับออกทั้งหมด)</li>
+        <li><strong>manifest.json:</strong> จำนวนแถว รายชื่อไฟล์ และค่า SHA-256 สำหรับตรวจสอบความสมบูรณ์</li>
+      </ul>
+      <div id="jobBox" style="margin-top:12px" hidden>
+        <div class="row" style="justify-content:space-between">
+          <strong id="jobStage">กำลังเตรียมงาน...</strong>
+          <span id="jobPct" class="muted">0%</span>
+        </div>
+        <div class="prog"><div id="jobFill" class="prog-fill" style="width:0%"></div></div>
+      </div>
+    </div>
+
+    <div class="card">
+      <div class="row" style="justify-content:space-between;margin-bottom:10px">
+        <h3 style="margin:0">📦 รายการไฟล์สำรองล่าสุด (เก็บสูงสุด 8 ชุด)</h3>
+        <button class="btn sm" id="refreshBtn" type="button">🔄 รีเฟรช</button>
+      </div>
+      <div style="overflow-x:auto">
+        <table>
+          <thead>
+            <tr><th>รหัสสำรอง</th><th>เวลาสร้าง (UTC+7)</th><th>ที่มา</th><th>ขนาด</th><th>เนื้อหา</th><th>จัดการ</th></tr>
+          </thead>
+          <tbody id="backupBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 6px">🔍 ตรวจสอบไฟล์สำรอง (ไม่แก้ไขข้อมูลจริง)</h3>
+      <div class="muted" style="margin-bottom:10px">อัปโหลดไฟล์ <code>.zip</code> เพื่อตรวจโครงสร้าง ความสมบูรณ์ของ ZIP และค่า SHA-256 ของทุกไฟล์</div>
+      <div class="row">
+        <input id="valFile" type="file" accept=".zip">
+        <button class="btn primary" id="valBtn" type="button">🔍 ตรวจสอบไฟล์สำรอง</button>
+      </div>
+      <div id="valResult" style="margin-top:10px" hidden></div>
+    </div>
+
+    <div class="card">
+      <h3 style="margin:0 0 6px">📖 ขั้นตอนการกู้คืนข้อมูล (Restore Procedure)</h3>
+      <div class="muted">เพื่อความปลอดภัย ระบบไม่ทำการเขียนทับฐานข้อมูลอัตโนมัติ ให้ดำเนินการตามขั้นตอนนี้เมื่อจำเป็น:</div>
+      <ol class="proc">
+        <li>ดาวน์โหลดไฟล์สำรอง <code>backup-YYYYMMDD-HHMMSS-*.zip</code> และกด <strong>ตรวจสอบไฟล์สำรอง</strong> เพื่อให้แน่ใจว่า SHA-256 ถูกต้องครบถ้วน</li>
+        <li>แตกไฟล์ <code>code/</code> เพื่อนำไป Deploy บน Render หรือเซิร์ฟเวอร์สำรอง พร้อมตั้งค่า Environment Variables (<code>DATABASE_URL</code>, <code>LINE_*</code>, <code>SUPABASE_*</code>) ใหม่ใน Dashboard</li>
+        <li>สร้างฐานข้อมูล PostgreSQL ใหม่แล้วรันสคริปต์โครงสร้าง <code>code/sql/001_schema.sql</code></li>
+        <li>นำเข้าข้อมูลจากโฟลเดอร์ <code>db/*.json</code> ตามลำดับตาราง (<code>categories → warehouses → users → products → product_images → user_warehouses → inventory → stock_movements → reservations → chatbot_logs</code>) และรีเซ็ต Sequence ของแต่ละตาราง</li>
+        <li>หากต้องการดูข้อมูลฉุกเฉินทันทีโดยไม่เปิดเซิร์ฟเวอร์ สามารถเปิดไฟล์ในโฟลเดอร์ <code>excel/*.xlsx</code> ด้วย Excel หรือ Google Sheets ได้เลย</li>
+      </ol>
+    </div>
+  </section>
+</div>
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var CSRF = { "X-Requested-With": "stockbot-admin" };
+  var pollTimer = null;
+
+  function showMsg(text, kind) {
+    var box = $("alertBox");
+    if (!text) { box.hidden = true; return; }
+    box.hidden = false;
+    box.className = "msg " + (kind || "ok");
+    box.textContent = text;
+  }
+
+  async function api(url, opts) {
+    var init = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts || {});
+    init.headers = Object.assign({}, CSRF, init.headers || {});
+    if (init.body && typeof init.body === "object" && !(init.body instanceof Blob)) {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(init.body);
+    }
+    var r = await fetch(url, init);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      var err = new Error(d.detail || ("HTTP " + r.status));
+      err.status = r.status;
+      throw err;
+    }
+    return d;
+  }
+
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1048576).toFixed(2) + " MB";
+  }
+
+  function renderJob(st) {
+    if (!st || (!st.running && st.stage === "idle")) { $("jobBox").hidden = true; return; }
+    $("jobBox").hidden = false;
+    $("jobStage").textContent = st.stage || "";
+    $("jobPct").textContent = (st.progress || 0) + "%";
+    $("jobFill").style.width = (st.progress || 0) + "%";
+    $("runBtn").disabled = !!st.running;
+    if (st.error) showMsg("เกิดข้อผิดพลาด: " + st.error, "err");
+  }
+
+  function renderList(items) {
+    var body = $("backupBody");
+    body.replaceChildren();
+    if (!items.length) {
+      var tr = document.createElement("tr");
+      var td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "muted";
+      td.textContent = "ยังไม่มีไฟล์สำรองข้อมูล กดปุ่ม \"สำรองข้อมูลตอนนี้\" เพื่อเริ่มสำรองชุดแรก";
+      tr.appendChild(td);
+      body.appendChild(tr);
+      return;
+    }
+    items.forEach(function (it) {
+      var tr = document.createElement("tr");
+      var rowsTotal = Object.values(it.table_counts || {}).reduce(function (a, b) { return a + Number(b || 0); }, 0);
+      tr.innerHTML =
+        '<td><strong>' + it.backup_id + '</strong></td>' +
+        '<td>' + (it.created_at || "").replace("T", " ").slice(0, 19) + '</td>' +
+        '<td><span class="badge ' + (it.trigger === "cron" ? "b-cron" : "b-man") + '">' + (it.trigger === "cron" ? "อัตโนมัติ (cron)" : "สั่งสำรองเอง") + '</span></td>' +
+        '<td>' + fmtSize(it.size_bytes) + '</td>' +
+        '<td class="muted">' + rowsTotal + ' แถว · ' + (it.excel_count || 0) + ' Excel · ' + (it.code_files_count || 0) + ' ไฟล์โค้ด</td>' +
+        '<td><div class="row">' +
+          '<a class="btn sm primary" href="/api/admin/backup/' + encodeURIComponent(it.backup_id) + '/download">⬇️ ดาวน์โหลด</a>' +
+          '<button class="btn sm danger del-btn" type="button">ลบ</button>' +
+        '</div></td>';
+      tr.querySelector(".del-btn").addEventListener("click", async function () {
+        if (!confirm("ต้องการลบไฟล์สำรอง " + it.backup_id + " ใช่หรือไม่?")) return;
+        try {
+          await api("/api/admin/backup/" + encodeURIComponent(it.backup_id), { method: "DELETE" });
+          showMsg("ลบไฟล์สำรอง " + it.backup_id + " เรียบร้อยแล้ว", "ok");
+          await load();
+        } catch (e) { showMsg(e.message, "err"); }
+      });
+      body.appendChild(tr);
+    });
+  }
+
+  async function pollStatus() {
+    clearTimeout(pollTimer);
+    try {
+      var d = await api("/api/admin/backup/status");
+      renderJob(d.status);
+      if (d.status && d.status.running) {
+        pollTimer = setTimeout(pollStatus, 1000);
+      } else {
+        await load();
+      }
+    } catch (_) {}
+  }
+
+  async function load() {
+    try {
+      var d = await api("/api/admin/backup/list");
+      $("loginCard").hidden = true;
+      $("mainView").hidden = false;
+      renderList(d.items || []);
+      renderJob(d.status);
+      if (d.status && d.status.running) pollTimer = setTimeout(pollStatus, 1000);
+    } catch (e) {
+      if (e.status === 401) {
+        $("loginCard").hidden = false;
+        $("mainView").hidden = true;
+      } else {
+        showMsg(e.message, "err");
+      }
+    }
+  }
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", { method: "POST", body: { username: $("uName").value.trim(), password: $("uPass").value } });
+      showMsg("");
+      await load();
+      if (window.refreshAdminNav) window.refreshAdminNav();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("runBtn").addEventListener("click", async function () {
+    try {
+      showMsg("กำลังเริ่มสำรองข้อมูลในเบื้องหลัง...", "ok");
+      var d = await api("/api/admin/backup/run", { method: "POST", body: {} });
+      renderJob(d.status);
+      pollTimer = setTimeout(pollStatus, 800);
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  $("refreshBtn").addEventListener("click", function () { load(); });
+
+  $("valBtn").addEventListener("click", async function () {
+    var f = $("valFile").files[0];
+    if (!f) { showMsg("กรุณาเลือกไฟล์ .zip ก่อนตรวจสอบ", "err"); return; }
+    try {
+      var res = await api("/api/admin/backup/validate", {
+        method: "POST",
+        headers: { "Content-Type": "application/zip" },
+        body: f
+      });
+      var box = $("valResult");
+      box.hidden = false;
+      box.className = "msg " + (res.valid ? "ok" : "err");
+      var lines = [
+        (res.valid ? "✅ ไฟล์สำรองสมบูรณ์ ตรวจสอบผ่านทั้งหมด" : "❌ พบปัญหาในไฟล์สำรอง"),
+        "รหัส: " + (res.backup_id || "-") + " · สร้างเมื่อ: " + (res.created_at || "-"),
+        "ตรวจ SHA-256 ผ่าน: " + res.verified_checksums + " ไฟล์ · Excel: " + res.excel_count + " ไฟล์ · โค้ด: " + res.code_files_count + " ไฟล์"
+      ];
+      if (res.errors && res.errors.length) lines.push("ข้อผิดพลาด: " + res.errors.join("; "));
+      if (res.warnings && res.warnings.length) lines.push("คำเตือน: " + res.warnings.join("; "));
+      box.textContent = lines.join("\n");
+      box.style.whiteSpace = "pre-line";
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+
+  load();
+})();
+</script>
+</body>
+</html>

@@ -1,0 +1,574 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>🗂️ คลังแชท LINE — ค้นหาข้อความ รูปภาพ และไฟล์</title>
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Sarabun", "Noto Sans Thai", sans-serif; background: #f1f5f9; color: #0f172a; }
+  nav.adminnav { background: #0f172a; padding: 10px 14px; overflow-x: auto; }
+  .adminnav-inner { display: flex; gap: 8px; flex-wrap: nowrap; max-width: 1160px; margin: 0 auto; }
+  .adminnav-inner a { color: #cbd5e1; text-decoration: none; font-size: 13px; padding: 6px 10px; border-radius: 6px; white-space: nowrap; }
+  .adminnav-inner a.active, .adminnav-inner a:hover { background: #1e40af; color: #fff; }
+  .wrap { max-width: 1060px; margin: 14px auto; padding: 0 12px 48px; }
+  .hdr { display: flex; justify-content: space-between; align-items: center; gap: 8px; flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 21px; color: #1e3a8a; }
+  .sub { color: #64748b; font-size: 13px; margin: 4px 0 12px; }
+  .card { background: #fff; border-radius: 12px; padding: 14px; box-shadow: 0 2px 8px rgba(15,23,42,.06); margin-bottom: 14px; }
+  .tabs { display: flex; gap: 8px; flex-wrap: wrap; margin-bottom: 12px; }
+  .tab { padding: 8px 13px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 13px; }
+  .tab.active { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .panel { display: none; }
+  .panel.active { display: block; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 8px; }
+  label { display: block; font-size: 12px; font-weight: 700; color: #334155; margin-bottom: 3px; }
+  input, select { width: 100%; padding: 8px 10px; border: 1px solid #cbd5e1; border-radius: 8px; font-size: 14px; font-family: inherit; background: #fff; }
+  .btn { padding: 8px 13px; border-radius: 8px; border: 1px solid #cbd5e1; background: #fff; font-weight: 700; cursor: pointer; font-size: 13px; text-decoration: none; color: #0f172a; display: inline-flex; align-items: center; gap: 5px; }
+  .btn.primary { background: #1e40af; color: #fff; border-color: #1e40af; }
+  .btn.green { background: #16a34a; color: #fff; border-color: #16a34a; }
+  .btn.danger { background: #dc2626; color: #fff; border-color: #dc2626; }
+  .btn.sm { padding: 5px 9px; font-size: 12px; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .msg { padding: 10px 12px; border-radius: 8px; margin-bottom: 10px; font-size: 13px; }
+  .msg.ok { background: #dcfce7; color: #166534; }
+  .msg.err { background: #fee2e2; color: #991b1b; }
+  .msg.warn { background: #fef3c7; color: #92400e; }
+  .usage-bar { height: 10px; background: #e2e8f0; border-radius: 999px; overflow: hidden; margin-top: 6px; }
+  .usage-fill { height: 100%; background: #2563eb; transition: width .2s; }
+  .usage-fill.warn { background: #d97706; }
+  .usage-fill.crit { background: #dc2626; }
+  .tl-item { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin-bottom: 10px; background: #fff; }
+  .tl-top { display: flex; justify-content: space-between; gap: 8px; flex-wrap: wrap; font-size: 12px; color: #475569; margin-bottom: 6px; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700; background: #e2e8f0; color: #1e293b; }
+  .badge.img { background: #dbeafe; color: #1d4ed8; }
+  .badge.vid { background: #ede9fe; color: #6d28d9; }
+  .badge.fil { background: #fef3c7; color: #92400e; }
+  .badge.aud { background: #dcfce7; color: #166534; }
+  .badge.skip { background: #fee2e2; color: #991b1b; }
+  .tl-text { white-space: pre-wrap; word-break: break-word; font-size: 14px; line-height: 1.5; margin: 4px 0 8px; }
+  .thumb { max-width: 160px; max-height: 160px; border-radius: 8px; border: 1px solid #cbd5e1; object-fit: cover; display: block; margin-bottom: 6px; cursor: pointer; }
+  .cfg-box { border: 1px solid #e2e8f0; border-radius: 10px; padding: 12px; margin-bottom: 12px; }
+  .chips { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 6px; }
+  .chip { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; background: #f8fafc; border: 1px solid #cbd5e1; border-radius: 999px; padding: 4px 10px; cursor: pointer; }
+  .chip input { width: auto; margin: 0; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { border-bottom: 1px solid #e2e8f0; padding: 8px 6px; text-align: left; }
+  th { background: #f8fafc; color: #334155; }
+  .muted { color: #64748b; font-size: 12px; }
+</style>
+</head>
+<body>
+<nav class="adminnav"><div class="adminnav-inner"></div></nav>
+<div class="wrap">
+  <div class="hdr">
+    <h1>🗂️ คลังแชท LINE</h1>
+    <span id="whoAmI" style="font-size:13px;color:#475569;font-weight:700"></span>
+  </div>
+  <div class="sub">ค้นหาข้อความ รูปภาพ วิดีโอ เสียง และไฟล์จากกลุ่มงาน LINE (เปิดดูผ่านลิงก์ปลอดภัยพร้อมบันทึกประวัติการเข้าถึง)</div>
+
+  <div id="alertBox" class="msg" hidden></div>
+
+  <section id="loginCard" class="card" hidden>
+    <h3 style="margin:0 0 10px">เข้าสู่ระบบเพื่อดูคลังแชท</h3>
+    <div class="grid">
+      <div><label for="uName">ชื่อผู้ใช้</label><input id="uName" autocomplete="username"></div>
+      <div><label for="uPass">รหัสผ่าน</label><input id="uPass" type="password" autocomplete="current-password"></div>
+    </div>
+    <div style="margin-top:10px"><button class="btn primary" id="loginBtn" type="button">เข้าสู่ระบบ</button></div>
+  </section>
+
+  <section id="mainView" hidden>
+    <div id="usageCard" class="card" hidden>
+      <div class="row" style="justify-content:space-between">
+        <div><strong>พื้นที่จัดเก็บคลังแชท (ประมาณการ)</strong> <span id="usageText" class="muted"></span></div>
+        <span id="usageBadge" class="badge"></span>
+      </div>
+      <div class="usage-bar"><div id="usageFill" class="usage-fill" style="width:0%"></div></div>
+      <div id="usageWarn" class="msg warn" style="margin-top:8px;margin-bottom:0" hidden></div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab active" data-tab="search" type="button">🔍 ค้นหาและไทม์ไลน์</button>
+      <button class="tab" data-tab="settings" id="tabBtnSettings" type="button" hidden>⚙️ ตั้งค่ากลุ่ม &amp; สิทธิ์</button>
+      <button class="tab" data-tab="audit" id="tabBtnAudit" type="button" hidden>📜 ประวัติเปิดดู/ดาวน์โหลด</button>
+    </div>
+
+    <!-- TAB 1: SEARCH & TIMELINE -->
+    <div id="tab-search" class="panel active">
+      <div class="card">
+        <div class="grid">
+          <div>
+            <label for="fGroup">กลุ่ม / แชท</label>
+            <select id="fGroup"><option value="">ทั้งหมดที่มีสิทธิ์</option></select>
+          </div>
+          <div>
+            <label for="fType">ประเภท</label>
+            <select id="fType">
+              <option value="">ทุกประเภท</option>
+              <option value="text">ข้อความ</option>
+              <option value="image">รูปภาพ</option>
+              <option value="video">วิดีโอ</option>
+              <option value="file">ไฟล์แนบ</option>
+              <option value="audio">เสียง</option>
+            </select>
+          </div>
+          <div>
+            <label for="fSender">ผู้ส่ง</label>
+            <input id="fSender" placeholder="ชื่อผู้ส่งหรือ username">
+          </div>
+          <div>
+            <label for="fKeyword">คำค้นหา</label>
+            <input id="fKeyword" placeholder="ข้อความหรือชื่อไฟล์">
+          </div>
+          <div>
+            <label for="fFrom">ตั้งแต่วันที่</label>
+            <input id="fFrom" type="date">
+          </div>
+          <div>
+            <label for="fTo">ถึงวันที่</label>
+            <input id="fTo" type="date">
+          </div>
+        </div>
+        <div class="row" style="margin-top:10px">
+          <button class="btn primary" id="searchBtn" type="button">🔍 ค้นหา</button>
+          <button class="btn" id="resetBtn" type="button">ล้างตัวกรอง</button>
+          <span id="resultCount" class="muted"></span>
+        </div>
+      </div>
+      <div id="timeline"></div>
+    </div>
+
+    <!-- TAB 2: ADMIN SETTINGS -->
+    <div id="tab-settings" class="panel">
+      <div class="card">
+        <div class="row" style="justify-content:space-between">
+          <div>
+            <h3 style="margin:0">⚙️ ตั้งค่าคลังแชทรายกลุ่ม LINE</h3>
+            <div class="muted">เมื่อเปิดบันทึกกลุ่มใหม่ ระบบจะส่งแจ้งเตือน PDPA เข้ากลุ่มอัตโนมัติ</div>
+          </div>
+          <button class="btn danger sm" id="purgeBtn" type="button">🧹 ล้างข้อมูลหมดอายุตอนนี้</button>
+        </div>
+        <div id="groupSettingsList" style="margin-top:12px"></div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin:0 0 6px">💬 บันทึกแชท 1:1 กับบอท (รายบุคคล)</h3>
+        <div class="muted" style="margin-bottom:10px">ค่าเริ่มต้นปิดไว้ เปิดเฉพาะผู้ใช้ที่ได้รับอนุญาตเท่านั้น</div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr><th>ผู้ใช้</th><th>เปิดเก็บ 1:1</th><th>ประเภทที่เก็บ</th><th>เก็บกี่วัน</th><th>บันทึก</th></tr>
+            </thead>
+            <tbody id="dmSettingsBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 3: AUDIT LOG -->
+    <div id="tab-audit" class="panel">
+      <div class="card">
+        <div class="row" style="justify-content:space-between;margin-bottom:10px">
+          <h3 style="margin:0">📜 ประวัติการเปิดดู / ดาวน์โหลดสื่อในคลังแชท</h3>
+          <button class="btn sm" id="refreshAuditBtn" type="button">🔄 รีเฟรช</button>
+        </div>
+        <div style="overflow-x:auto">
+          <table>
+            <thead>
+              <tr><th>เวลา</th><th>ผู้ใช้</th><th>การกระทำ</th><th>รหัสไฟล์/กลุ่ม</th><th>IP</th></tr>
+            </thead>
+            <tbody id="auditBody"></tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+<script src="/static/admin-nav.js"></script>
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var CSRF = { "X-Requested-With": "stockbot-admin" };
+  var state = { isAdmin: false, scopes: [], permGroups: [], users: [] };
+
+  function showMsg(text, kind) {
+    var box = $("alertBox");
+    if (!text) { box.hidden = true; return; }
+    box.hidden = false;
+    box.className = "msg " + (kind || "ok");
+    box.textContent = text;
+  }
+
+  async function api(url, opts) {
+    var init = Object.assign({ credentials: "same-origin", cache: "no-store" }, opts || {});
+    init.headers = Object.assign({}, CSRF, init.headers || {});
+    if (init.body && typeof init.body === "object") {
+      init.headers["Content-Type"] = "application/json";
+      init.body = JSON.stringify(init.body);
+    }
+    var r = await fetch(url, init);
+    var d = await r.json().catch(function () { return {}; });
+    if (!r.ok) {
+      var err = new Error(d.detail || ("HTTP " + r.status));
+      err.status = r.status;
+      throw err;
+    }
+    return d;
+  }
+
+  function fmtSize(n) {
+    n = Number(n || 0);
+    if (!n) return "";
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    return (n / 1048576).toFixed(2) + " MB";
+  }
+
+  function typeBadge(t) {
+    var map = {
+      text: ["ข้อความ", ""],
+      image: ["รูปภาพ", "img"],
+      video: ["วิดีโอ", "vid"],
+      file: ["ไฟล์", "fil"],
+      audio: ["เสียง", "aud"]
+    };
+    var p = map[t] || [t, ""];
+    var s = document.createElement("span");
+    s.className = "badge " + p[1];
+    s.textContent = p[0];
+    return s;
+  }
+
+  function renderUsage(u) {
+    if (!u) { $("usageCard").hidden = true; return; }
+    $("usageCard").hidden = false;
+    $("usageText").textContent = u.total_mb + " MB / " + u.limit_mb + " MB (" + u.file_count + " ไฟล์, " + u.msg_count + " ข้อความ)";
+    $("usageBadge").textContent = u.pct + "%";
+    var fill = $("usageFill");
+    fill.style.width = Math.min(100, u.pct) + "%";
+    fill.className = "usage-fill" + (u.critical ? " crit" : (u.warn ? " warn" : ""));
+    if (u.critical || u.warn) {
+      $("usageWarn").hidden = false;
+      $("usageWarn").textContent = u.critical
+        ? "⚠️ พื้นที่จัดเก็บใกล้เต็ม 1 GB แล้ว แนะนำให้ลดจำนวนวันเก็บหรือล้างข้อมูลหมดอายุ"
+        : "⚠️ พื้นที่จัดเก็บเกิน 80% ของโควต้า 1 GB แล้ว";
+    } else {
+      $("usageWarn").hidden = true;
+    }
+  }
+
+  function renderTimeline(items, total) {
+    $("resultCount").textContent = "พบ " + total + " รายการ (แสดง " + items.length + " รายการ)";
+    var box = $("timeline");
+    box.replaceChildren();
+    if (!items.length) {
+      var empty = document.createElement("div");
+      empty.className = "card muted";
+      empty.textContent = "ไม่พบข้อความหรือไฟล์ที่ตรงกับเงื่อนไข";
+      box.appendChild(empty);
+      return;
+    }
+    items.forEach(function (it) {
+      var el = document.createElement("div");
+      el.className = "tl-item";
+      var top = document.createElement("div");
+      top.className = "tl-top";
+      var left = document.createElement("div");
+      left.appendChild(typeBadge(it.msg_type));
+      var who = document.createElement("strong");
+      who.style.marginLeft = "6px";
+      who.textContent = it.sender + (it.username ? " (@" + it.username + ")" : "");
+      left.appendChild(who);
+      var grp = document.createElement("span");
+      grp.style.marginLeft = "6px";
+      grp.textContent = "· " + it.group_name;
+      left.appendChild(grp);
+      top.appendChild(left);
+      var ts = document.createElement("span");
+      ts.textContent = (it.ts || "").replace("T", " ").slice(0, 19);
+      top.appendChild(ts);
+      el.appendChild(top);
+
+      if (it.text) {
+        var tx = document.createElement("div");
+        tx.className = "tl-text";
+        tx.textContent = it.text;
+        el.appendChild(tx);
+      }
+      if (it.skipped) {
+        var sk = document.createElement("span");
+        sk.className = "badge skip";
+        sk.textContent = "ข้ามไฟล์: " + (it.skip_reason || "เกินขนาดกำหนด");
+        el.appendChild(sk);
+      }
+      if (it.thumb_url) {
+        var img = document.createElement("img");
+        img.className = "thumb";
+        img.src = it.thumb_url;
+        img.alt = it.file_name || "รูปภาพ";
+        img.addEventListener("click", function () { window.open(it.media_url, "_blank", "noopener"); });
+        el.appendChild(img);
+      }
+      if (it.file_name || it.has_media) {
+        var act = document.createElement("div");
+        act.className = "row";
+        if (it.file_name) {
+          var fn = document.createElement("span");
+          fn.className = "muted";
+          fn.textContent = "📎 " + it.file_name + (it.file_size ? " (" + fmtSize(it.file_size) + ")" : "");
+          act.appendChild(fn);
+        }
+        if (it.has_media) {
+          var view = document.createElement("a");
+          view.className = "btn sm primary";
+          view.href = it.media_url;
+          view.target = "_blank";
+          view.rel = "noopener";
+          view.textContent = it.msg_type === "image" ? "🖼️ ดูภาพเต็ม" : "👁️ เปิดดู";
+          act.appendChild(view);
+
+          var dl = document.createElement("a");
+          dl.className = "btn sm";
+          dl.href = it.download_url;
+          dl.target = "_blank";
+          dl.rel = "noopener";
+          dl.textContent = "⬇️ ดาวน์โหลด";
+          act.appendChild(dl);
+        }
+        el.appendChild(act);
+      }
+      box.appendChild(el);
+    });
+  }
+
+  async function doSearch() {
+    var qs = new URLSearchParams();
+    if ($("fGroup").value) qs.set("group_id", $("fGroup").value);
+    if ($("fType").value) qs.set("msg_type", $("fType").value);
+    if ($("fSender").value.trim()) qs.set("sender", $("fSender").value.trim());
+    if ($("fKeyword").value.trim()) qs.set("keyword", $("fKeyword").value.trim());
+    if ($("fFrom").value) qs.set("date_from", $("fFrom").value);
+    if ($("fTo").value) qs.set("date_to", $("fTo").value);
+    var d = await api("/api/chat-archive/search?" + qs.toString());
+    state.isAdmin = !!d.is_admin;
+    if (state.isAdmin) {
+      $("tabBtnSettings").hidden = false;
+      $("tabBtnAudit").hidden = false;
+    }
+    var sel = $("fGroup");
+    var cur = sel.value;
+    sel.replaceChildren();
+    var opt0 = document.createElement("option");
+    opt0.value = "";
+    opt0.textContent = "ทั้งหมดที่มีสิทธิ์";
+    sel.appendChild(opt0);
+    (d.scopes || []).forEach(function (sc) {
+      var o = document.createElement("option");
+      o.value = sc.group_id;
+      o.textContent = sc.label;
+      sel.appendChild(o);
+    });
+    sel.value = cur;
+    renderUsage(d.usage);
+    renderTimeline(d.items || [], d.total || 0);
+  }
+
+  function renderAdminConfig(d) {
+    renderUsage(d.usage);
+    state.permGroups = d.perm_groups || [];
+    state.users = d.users || [];
+    var box = $("groupSettingsList");
+    box.replaceChildren();
+    if (!(d.groups || []).length) {
+      box.innerHTML = '<div class="muted">ยังไม่มีกลุ่มงาน LINE (พิมพ์ "เปิดกลุ่มงาน" ในกลุ่ม LINE เพื่อลงทะเบียนกลุ่ม)</div>';
+    }
+    (d.groups || []).forEach(function (g) {
+      var card = document.createElement("div");
+      card.className = "cfg-box";
+      card.innerHTML =
+        '<div class="row" style="justify-content:space-between;margin-bottom:8px">' +
+          '<div><strong>' + (g.group_name || g.group_id) + '</strong> <span class="muted">(' + g.group_id + ')</span></div>' +
+          '<label style="display:inline-flex;align-items:center;gap:6px;margin:0"><input type="checkbox" class="g-en" style="width:auto"' + (g.enabled ? " checked" : "") + '> เปิดบันทึกคลังแชท</label>' +
+        '</div>' +
+        '<div class="chips">' +
+          '<label class="chip"><input type="checkbox" class="g-text"' + (g.store_text ? " checked" : "") + '> ข้อความ</label>' +
+          '<label class="chip"><input type="checkbox" class="g-img"' + (g.store_image ? " checked" : "") + '> รูปภาพ</label>' +
+          '<label class="chip"><input type="checkbox" class="g-vid"' + (g.store_video ? " checked" : "") + '> วิดีโอ</label>' +
+          '<label class="chip"><input type="checkbox" class="g-fil"' + (g.store_file ? " checked" : "") + '> ไฟล์</label>' +
+          '<label class="chip"><input type="checkbox" class="g-aud"' + (g.store_audio ? " checked" : "") + '> เสียง</label>' +
+        '</div>' +
+        '<div class="grid" style="margin-top:8px">' +
+          '<div><label>ผู้ส่งที่บันทึก</label><select class="g-snd"><option value="all">ทุกคนในกลุ่ม</option><option value="registered">เฉพาะผู้ใช้ที่ลงทะเบียน</option></select></div>' +
+          '<div><label>เก็บไว้กี่วัน (Retention)</label><input type="number" class="g-ret" min="1" max="3650" value="' + (g.retention_days || 365) + '"></div>' +
+        '</div>' +
+        '<div style="margin-top:8px"><label>🔐 กลุ่มสิทธิ์ที่ดูคลังแชทกลุ่มนี้ได้ (admin ดูได้เสมอ)</label><div class="chips g-ag"></div></div>' +
+        '<div style="margin-top:8px"><label>👤 ผู้ใช้เฉพาะรายที่ดูได้</label><div class="chips g-au"></div></div>' +
+        '<div class="row" style="margin-top:10px"><button class="btn primary sm g-save" type="button">บันทึกการตั้งค่ากลุ่ม</button><span class="muted g-pdpa">' + (g.pdpa_notified_at ? "แจ้ง PDPA แล้ว: " + g.pdpa_notified_at.slice(0, 16) : "ยังไม่เคยแจ้ง PDPA") + '</span></div>';
+      card.querySelector(".g-snd").value = g.senders_mode || "all";
+
+      var agBox = card.querySelector(".g-ag");
+      var curAg = new Set(g.access_groups || []);
+      state.permGroups.forEach(function (pg) {
+        var lbl = document.createElement("label");
+        lbl.className = "chip";
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = pg.id;
+        cb.checked = curAg.has(pg.id);
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(" " + (pg.name || pg.id)));
+        agBox.appendChild(lbl);
+      });
+
+      var auBox = card.querySelector(".g-au");
+      var curAu = new Set((g.access_users || []).map(Number));
+      state.users.forEach(function (u) {
+        var lbl = document.createElement("label");
+        lbl.className = "chip";
+        var cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = String(u.id);
+        cb.checked = curAu.has(Number(u.id));
+        lbl.appendChild(cb);
+        lbl.appendChild(document.createTextNode(" " + (u.full_name || u.username)));
+        auBox.appendChild(lbl);
+      });
+
+      card.querySelector(".g-save").addEventListener("click", async function () {
+        try {
+          var ag = Array.from(agBox.querySelectorAll("input:checked")).map(function (x) { return x.value; });
+          var au = Array.from(auBox.querySelectorAll("input:checked")).map(function (x) { return Number(x.value); });
+          var res = await api("/api/chat-archive/groups/" + encodeURIComponent(g.group_id), {
+            method: "PUT",
+            body: {
+              group_name: g.group_name,
+              enabled: card.querySelector(".g-en").checked,
+              store_text: card.querySelector(".g-text").checked,
+              store_image: card.querySelector(".g-img").checked,
+              store_video: card.querySelector(".g-vid").checked,
+              store_file: card.querySelector(".g-fil").checked,
+              store_audio: card.querySelector(".g-aud").checked,
+              senders_mode: card.querySelector(".g-snd").value,
+              retention_days: Number(card.querySelector(".g-ret").value || 365),
+              access_groups: ag,
+              access_users: au
+            }
+          });
+          showMsg("บันทึกการตั้งค่ากลุ่มเรียบร้อย" + (res.pdpa_pushed ? " (ส่งแจ้งเตือน PDPA เข้ากลุ่มแล้ว)" : ""), "ok");
+          await loadConfig();
+        } catch (e) { showMsg(e.message, "err"); }
+      });
+      box.appendChild(card);
+    });
+
+    // DM settings table
+    var dmBody = $("dmSettingsBody");
+    dmBody.replaceChildren();
+    (d.dms || []).forEach(function (u) {
+      var tr = document.createElement("tr");
+      tr.innerHTML =
+        '<td><strong>' + (u.full_name || u.username) + '</strong> <span class="muted">(@' + u.username + ')</span></td>' +
+        '<td><input type="checkbox" class="dm-en" style="width:auto"' + (u.enabled ? " checked" : "") + '></td>' +
+        '<td><label class="chip"><input type="checkbox" class="dm-t"' + (u.store_text ? " checked" : "") + '> ข้อความ</label> ' +
+            '<label class="chip"><input type="checkbox" class="dm-i"' + (u.store_image ? " checked" : "") + '> รูป</label> ' +
+            '<label class="chip"><input type="checkbox" class="dm-f"' + (u.store_file ? " checked" : "") + '> ไฟล์</label></td>' +
+        '<td><input type="number" class="dm-ret" style="width:80px" min="1" max="3650" value="' + (u.retention_days || 365) + '"></td>' +
+        '<td><button class="btn sm primary dm-save" type="button">บันทึก</button></td>';
+      tr.querySelector(".dm-save").addEventListener("click", async function () {
+        try {
+          await api("/api/chat-archive/dm/" + u.user_id, {
+            method: "PUT",
+            body: {
+              enabled: tr.querySelector(".dm-en").checked,
+              store_text: tr.querySelector(".dm-t").checked,
+              store_image: tr.querySelector(".dm-i").checked,
+              store_file: tr.querySelector(".dm-f").checked,
+              retention_days: Number(tr.querySelector(".dm-ret").value || 365)
+            }
+          });
+          showMsg("บันทึกการตั้งค่าแชท 1:1 ของ " + u.username + " แล้ว", "ok");
+        } catch (e) { showMsg(e.message, "err"); }
+      });
+      dmBody.appendChild(tr);
+    });
+
+    // Audit table
+    var ab = $("auditBody");
+    ab.replaceChildren();
+    (d.audit || []).forEach(function (a) {
+      var tr = document.createElement("tr");
+      [
+        (a.ts || "").replace("T", " ").slice(0, 19),
+        (a.full_name || a.username || "-"),
+        a.action || "-",
+        (a.archive_id || a.group_id || a.detail || "-"),
+        a.ip || "-"
+      ].forEach(function (val) {
+        var td = document.createElement("td");
+        td.textContent = val;
+        tr.appendChild(td);
+      });
+      ab.appendChild(tr);
+    });
+  }
+
+  async function loadConfig() {
+    if (!state.isAdmin) return;
+    var d = await api("/api/chat-archive/config");
+    renderAdminConfig(d);
+  }
+
+  async function boot() {
+    try {
+      await doSearch();
+      $("loginCard").hidden = true;
+      $("mainView").hidden = false;
+      if (state.isAdmin) await loadConfig();
+    } catch (e) {
+      if (e.status === 401) {
+        $("loginCard").hidden = false;
+        $("mainView").hidden = true;
+      } else {
+        showMsg(e.message, "err");
+      }
+    }
+  }
+
+  document.querySelectorAll(".tab").forEach(function (btn) {
+    btn.addEventListener("click", function () {
+      document.querySelectorAll(".tab").forEach(function (b) { b.classList.remove("active"); });
+      document.querySelectorAll(".panel").forEach(function (p) { p.classList.remove("active"); });
+      btn.classList.add("active");
+      $("tab-" + btn.getAttribute("data-tab")).classList.add("active");
+      if (btn.getAttribute("data-tab") !== "search") loadConfig().catch(function () {});
+    });
+  });
+
+  $("loginBtn").addEventListener("click", async function () {
+    try {
+      await api("/api/admin/login", { method: "POST", body: { username: $("uName").value.trim(), password: $("uPass").value } });
+      showMsg("");
+      await boot();
+      if (window.refreshAdminNav) window.refreshAdminNav();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+  $("searchBtn").addEventListener("click", function () { doSearch().catch(function (e) { showMsg(e.message, "err"); }); });
+  $("resetBtn").addEventListener("click", function () {
+    ["fGroup", "fType", "fSender", "fKeyword", "fFrom", "fTo"].forEach(function (id) { $(id).value = ""; });
+    doSearch().catch(function () {});
+  });
+  $("purgeBtn").addEventListener("click", async function () {
+    try {
+      var res = await api("/api/chat-archive/purge", { method: "POST", body: {} });
+      showMsg("ล้างข้อมูลหมดอายุแล้ว: ลบ " + res.deleted_rows + " ข้อความ / " + res.deleted_files + " ไฟล์", "ok");
+      await loadConfig();
+    } catch (e) { showMsg(e.message, "err"); }
+  });
+  $("refreshAuditBtn").addEventListener("click", function () { loadConfig().catch(function () {}); });
+
+  boot();
+})();
+</script>
+</body>
+</html>

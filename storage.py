@@ -5,6 +5,7 @@ The service role key is used ONLY server-side and is never returned to the brows
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import threading
 from contextlib import ExitStack, contextmanager
@@ -88,6 +89,7 @@ IMAGE_LIMITS: dict[str, tuple[int, int]] = {
     "attendance": (1600, 80),
     "rma": (1600, 80),
     "logistics": (1600, 80),
+    "archive": (1600, 80),
 }
 MAX_OPTIMIZE_BYTES = 20 * 1024 * 1024
 MAX_IMAGE_PIXELS = 50_000_000
@@ -1034,3 +1036,157 @@ async def upload_esign_document(
         log.warning("supabase storage esign doc upload failed: status=%s", resp.status_code)
         raise StorageError(f"อัปโหลดเอกสารไม่สำเร็จ (รหัส {resp.status_code})")
     return public_url_prefix(settings) + enc_path, path, mime
+
+
+# ------------------------------------------------------------------ UO-67: Private storage (chat archive & backups)
+PRIVATE_UPLOAD_TIMEOUT_SECONDS = 120.0
+
+
+def private_bucket(settings: Any) -> str:
+    raw = (getattr(settings, "supabase_private_bucket", "") or "").strip().strip(chr(34) + chr(39) + " ").strip("/")
+    # Never fall back to the public product bucket: archives/backups hold private data.
+    return raw or "private-archive"
+
+
+def make_thumbnail(data: bytes, max_side: int = 320, quality: int = 75) -> bytes:
+    """Create a small JPEG thumbnail from raw image bytes using Pillow."""
+    from PIL import Image, ImageOps
+    if not data:
+        raise StorageError("ไฟล์รูปภาพว่างเปล่า")
+    with _IMAGE_LOCK:
+        with Image.open(io.BytesIO(data)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode not in ("RGB", "L"):
+                bg = Image.new("RGB", im.size, (255, 255, 255))
+                if im.mode in ("RGBA", "LA") or "transparency" in im.info:
+                    rgba = im.convert("RGBA")
+                    bg.paste(rgba, mask=rgba.split()[-1])
+                else:
+                    bg.paste(im.convert("RGB"))
+                im = bg
+            else:
+                im = im.convert("RGB")
+            im.thumbnail((max_side, max_side), Image.Resampling.LANCZOS)
+            out = io.BytesIO()
+            im.save(out, format="JPEG", quality=quality, optimize=True)
+            return out.getvalue()
+
+
+async def upload_private_object(
+    settings: Any,
+    path: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+    *,
+    bucket: str | None = None,
+) -> tuple[str, str]:
+    """Upload bytes to Supabase Storage private path. Never returns a public URL."""
+    if not data:
+        raise StorageError("ไฟล์ว่างเปล่า")
+    base = (getattr(settings, "supabase_url", "") or "").rstrip("/")
+    _check_base_url(base)
+    bkt = (bucket or private_bucket(settings)).strip("/")
+    clean_path = "/".join(p for p in str(path).split("/") if p and p not in (".", ".."))
+    enc_path = "/".join(quote(p, safe="") for p in clean_path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(bkt)}/{enc_path}"
+    headers = {**_auth_headers(settings), "Content-Type": content_type or "application/octet-stream", "x-upsert": "true"}
+    try:
+        async with httpx.AsyncClient(timeout=PRIVATE_UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, content=data, headers=headers)
+    except httpx.TimeoutException as exc:
+        raise StorageError("อัปโหลดไฟล์ไม่สำเร็จ (หมดเวลาเชื่อมต่อ)") from exc
+    except httpx.HTTPError as exc:
+        raise StorageError("เชื่อมต่อ Supabase Storage ไม่สำเร็จ") from exc
+    if not (200 <= resp.status_code < 300):
+        log.warning("supabase private upload failed: status=%s path=%s", resp.status_code, clean_path)
+        raise StorageError(f"อัปโหลดไฟล์ไม่สำเร็จ (รหัส {resp.status_code})")
+    return bkt, clean_path
+
+
+async def create_signed_url(
+    settings: Any,
+    path: str,
+    *,
+    expires_in: int = 120,
+    bucket: str | None = None,
+    download: str | None = None,
+) -> str:
+    """Create a short-lived signed URL for a private Supabase Storage object."""
+    base = (getattr(settings, "supabase_url", "") or "").rstrip("/")
+    _check_base_url(base)
+    bkt = (bucket or private_bucket(settings)).strip("/")
+    clean_path = "/".join(p for p in str(path).split("/") if p and p not in (".", ".."))
+    enc_path = "/".join(quote(p, safe="") for p in clean_path.split("/"))
+    url = f"{base}/storage/v1/object/sign/{quote(bkt)}/{enc_path}"
+    payload: dict[str, Any] = {"expiresIn": max(30, min(int(expires_in), 3600))}
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.post(url, json=payload, headers=_auth_headers(settings))
+    except httpx.HTTPError as exc:
+        raise StorageError("สร้างลิงก์ดาวน์โหลดไม่สำเร็จ") from exc
+    if not (200 <= resp.status_code < 300):
+        raise StorageError(f"สร้างลิงก์ดาวน์โหลดไม่สำเร็จ (รหัส {resp.status_code})")
+    body = resp.json() if resp.content else {}
+    signed = str(body.get("signedURL") or body.get("signedUrl") or "").strip()
+    if not signed:
+        raise StorageError("ไม่ได้รับลิงก์ดาวน์โหลดจาก Storage")
+    if signed.startswith("http://") or signed.startswith("https://"):
+        full = signed
+    elif signed.startswith("/storage/v1/"):
+        full = base + signed
+    else:
+        full = base + "/storage/v1" + (signed if signed.startswith("/") else "/" + signed)
+    if download:
+        sep = "&" if "?" in full else "?"
+        full += f"{sep}download={quote(download, safe='')}"
+    return full
+
+
+async def download_private_object(
+    settings: Any,
+    path: str,
+    *,
+    bucket: str | None = None,
+) -> tuple[bytes, str]:
+    """Download bytes from a private Supabase Storage object using service-role auth."""
+    base = (getattr(settings, "supabase_url", "") or "").rstrip("/")
+    _check_base_url(base)
+    bkt = (bucket or private_bucket(settings)).strip("/")
+    clean_path = "/".join(p for p in str(path).split("/") if p and p not in (".", ".."))
+    enc_path = "/".join(quote(p, safe="") for p in clean_path.split("/"))
+    url = f"{base}/storage/v1/object/authenticated/{quote(bkt)}/{enc_path}"
+    try:
+        async with httpx.AsyncClient(timeout=PRIVATE_UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.get(url, headers=_auth_headers(settings))
+    except httpx.HTTPError as exc:
+        raise StorageError("ดาวน์โหลดไฟล์จาก Storage ไม่สำเร็จ") from exc
+    if resp.status_code == 404:
+        raise StorageError("ไม่พบไฟล์ใน Storage")
+    if not (200 <= resp.status_code < 300):
+        raise StorageError(f"ดาวน์โหลดไฟล์ไม่สำเร็จ (รหัส {resp.status_code})")
+    return resp.content, resp.headers.get("content-type", "application/octet-stream")
+
+
+async def delete_private_object(
+    settings: Any,
+    path: str | None,
+    *,
+    bucket: str | None = None,
+) -> bool:
+    """Delete a private object from Supabase Storage. Returns True if deleted or already absent."""
+    if not path:
+        return True
+    base = (getattr(settings, "supabase_url", "") or "").rstrip("/")
+    if not base.startswith("https://") or not getattr(settings, "supabase_service_role_key", ""):
+        return False
+    bkt = (bucket or private_bucket(settings)).strip("/")
+    clean_path = "/".join(p for p in str(path).split("/") if p and p not in (".", ".."))
+    enc_path = "/".join(quote(p, safe="") for p in clean_path.split("/"))
+    url = f"{base}/storage/v1/object/{quote(bkt)}/{enc_path}"
+    try:
+        async with httpx.AsyncClient(timeout=UPLOAD_TIMEOUT_SECONDS) as client:
+            resp = await client.delete(url, headers=_auth_headers(settings))
+        return resp.status_code in (200, 204, 404)
+    except Exception:
+        log.warning("supabase private delete failed: path=%s", clean_path, exc_info=True)
+        return False
